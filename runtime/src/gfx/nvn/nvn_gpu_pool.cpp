@@ -975,12 +975,12 @@ struct PresentCap {
 };
 PresentCap g_cap_new{"mirror_new_per_present"}, g_cap_chunks{"mirror_chunks_per_present"};   // render thread
 
-// [nvn] mirror_for_fast (B2, default off until A/B): the walk over the pool's chunks and spans for a copy buffer (below) runs only while
+// [nvn] mirror_for_fast (B2, default on: laptop A/B 2026-11-28 with B1): the walk over the pool's chunks and spans for a copy buffer (below) runs only while
 // some pool has one (g_have_copies). Every chunk or span with a copy buffer is in g_copies, and g_have_copies is !g_copies.empty(). Copy
 // buffers are made only on the render thread (copy_fallback), which sets the flag before it returns and is the only caller of mirror_for;
 // a clear (destroy_chunk, which can also run from deferred destroys or pool teardown) happens only once no copy is left. Read once.
 bool mirror_for_fast() {
-    static const bool on = config_get_bool("nvn", "mirror_for_fast", false);
+    static const bool on = config_get_bool("nvn", "mirror_for_fast", true);
     return on;
 }
 
@@ -1464,10 +1464,10 @@ void storage_probe(uint64_t gpu_address, uint64_t size, bool vertex) {
     g_sto_bytes[s][row] += size;
 }
 
-// [nvn] resolve_read_lean (B1, default off until A/B): a bind served by the device-local copy skips the per-page page_valid check that only
+// [nvn] resolve_read_lean (B1, default on: laptop A/B 2026-11-28 with B2): a bind served by the device-local copy skips the per-page page_valid check that only
 // counted hot-copy binds for the stats line (that count then stays 0). Read once.
 bool resolve_read_lean() {
-    static const bool on = config_get_bool("nvn", "resolve_read_lean", false);
+    static const bool on = config_get_bool("nvn", "resolve_read_lean", true);
     return on;
 }
 
