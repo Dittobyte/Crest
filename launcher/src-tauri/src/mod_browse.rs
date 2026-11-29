@@ -644,6 +644,7 @@ fn make_private_download_dir() -> Result<PathBuf, String> {
     use std::time::UNIX_EPOCH;
     let base = std::env::temp_dir();
     let pid = std::process::id();
+    #[allow(unused_mut)] // only set on unix
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
