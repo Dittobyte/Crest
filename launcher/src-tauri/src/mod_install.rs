@@ -525,7 +525,7 @@ mod tests {
         zip_of(&arc, &[("x/romfs/a:b", b"1")]);
         assert!(inspect(&mods, &arc).is_err());
         zip_of(&arc, &[("readme.txt", b"hello")]);
-        assert!(inspect(&mods, &arc).unwrap_err().contains("No mod found"));
+        assert!(matches!(inspect(&mods, &arc), Err(e) if e.contains("No mod found")));
         assert!(fs::read_dir(&mods).unwrap().flatten().next().is_none(), "no staging folder left");
         let _ = fs::remove_dir_all(&g);
     }
