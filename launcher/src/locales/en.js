@@ -91,6 +91,8 @@ export const en = {
     'mods.patchOrderEden': '[mods] exefs_order = eden: by name bytes, as on emulators',
     'mods.patchOrderLower': '[mods] exefs_order = lower: by name ignoring upper and lower case; set it to eden to order them as emulators do',
     'mods.opInspect': 'Looking into the archive...',
+    'mods.opInspectFolder': 'Looking into the folder...',
+    'mods.patchOrderCase': 'Mod names that differ only in upper and lower case can be patched in another order than this list shows.',
     'mods.opInstall': 'Installing...',
     'mods.opDownload': 'Downloading...',
     'mods.stageDownload': 'Downloading: {done} of {total}',

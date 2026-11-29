@@ -85,6 +85,8 @@
     "mods.patchOrderEden": "",
     "mods.patchOrderLower": "",
     "mods.opInspect": "",
+    "mods.opInspectFolder": "",
+    "mods.patchOrderCase": "",
     "mods.opInstall": "",
     "mods.opDownload": "",
     "mods.stageDownload": "",

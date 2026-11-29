@@ -407,7 +407,7 @@ html.game-art-settings .field .step[data-step="1"] { transform: scaleX(-1); }
 html.game-art-cursor #cursor { width: 52px; height: 52px; margin: -10px 0 0 -6px; filter: none; }
 html.game-art-cursor #cursor img { display: block; width: 100%; height: 100%; }
 html.game-art-menus .field .btn:not(.quiet) { --btn-height: 40px; }
-html.game-art-menus .card .row, html.game-art-menus .page > .row { flex-wrap: wrap; }
+html.game-art-menus .card .row, html.game-art-menus .page > .row, html.game-art-menus .page-scroll > .row { flex-wrap: wrap; }
 html.game-art-menus .btn:not(.quiet) svg { display: none; }      /* the plaque carries its own mark */
 html.game-art-menus .card .btn:not(.quiet) { --btn-height: 42px; }
 
@@ -422,7 +422,7 @@ html.game-art-menus .card .btn:not(.quiet) { --btn-height: 42px; }
 .field .hint[data-status] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.3; }
 .field .hint[data-status]:has(.status-warn) { -webkit-line-clamp: 5; }   /* room for the list of unused Streamline files */
 .page { gap: var(--space-3); }
-.page > .banner { padding: var(--space-2) var(--space-3); font-size: var(--font-size-sm); line-height: 1.35; }
+.page > .banner, .page > .page-scroll > .banner { padding: var(--space-2) var(--space-3); font-size: var(--font-size-sm); line-height: 1.35; }
 .tabs { padding-bottom: var(--space-1); }
 body[data-screen="panel"] #view { padding-top: var(--space-3); padding-bottom: var(--space-2); }
 body[data-screen="panel"] #help { min-height: 0; padding-block: var(--space-2); font-size: var(--font-size-sm); }

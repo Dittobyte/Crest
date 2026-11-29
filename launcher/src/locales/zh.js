@@ -89,6 +89,8 @@ export const zh = {
     'mods.patchOrderEden': '[mods] exefs_order = eden：按名称字节排序，与模拟器相同',
     'mods.patchOrderLower': '[mods] exefs_order = lower：按名称排序且不区分大小写；设为 eden 可与模拟器的顺序一致',
     'mods.opInspect': '正在查看压缩包……',
+    'mods.opInspectFolder': '正在查看文件夹……',
+    'mods.patchOrderCase': '仅大小写不同的模组名称，其补丁顺序可能与此列表不同。',
     'mods.opInstall': '正在安装……',
     'mods.opDownload': '正在下载……',
     'mods.stageDownload': '正在下载：{done} / {total}',

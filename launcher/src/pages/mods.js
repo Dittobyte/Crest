@@ -38,7 +38,8 @@ export async function render(el, ctx) {
   let detail = null; // { item, data, loading, error }
   let op = null; // a long step under way ('inspect', 'install', 'download'): shown with a progress bar (mods_progress)
   let opTimer = null;
-  let dl = null; // { file_id, done, total } while a file downloads
+  let lastView = '';
+  let dl = null; // { file_id } while a file downloads
 
   async function load() {
     try {
@@ -154,7 +155,7 @@ export async function render(el, ctx) {
     const path = await api(kind === 'archive' ? 'mods_pick_archive' : 'mods_pick_folder').catch((e) => (toast(errText(e), 'error'), null));
     if (!path) return;
     busy = true;
-    startOp('inspect');
+    startOp(kind === 'archive' ? 'inspect' : 'folder');
     draw();
     try {
       preview = await api('mods_inspect', { path });
@@ -227,6 +228,10 @@ export async function render(el, ctx) {
       return;
     }
     const tops = snap.mods.filter((m) => m.top_level).map((m) => m.folder);
+    // the redraw replaces the scroll area: keep where the player had scrolled to (a new tab or view starts at the top)
+    const view = `${tab}:${detail ? detail.item.id : ''}`;
+    const keep = view === lastView ? el.querySelector('.page-scroll')?.scrollTop || 0 : 0;
+    lastView = view;
     el.innerHTML = `
       <div class="page">
         ${browseOn ? tabsBar() : ''}
@@ -238,6 +243,8 @@ export async function render(el, ctx) {
         </div>
       </div>`;
     refreshIcons();
+    const sc = el.querySelector('.page-scroll');
+    if (sc && keep) sc.scrollTop = keep;
     wire(tops);
     if (tab === 1) wireBrowse();
     if (op) el.querySelector('.work-card')?.scrollIntoView({ block: 'nearest' });
@@ -250,7 +257,7 @@ export async function render(el, ctx) {
 
   // ---- a long step's progress ----
 
-  const OP_TEXT = { inspect: 'mods.opInspect', install: 'mods.opInstall', download: 'mods.opDownload' };
+  const OP_TEXT = { inspect: 'mods.opInspect', folder: 'mods.opInspectFolder', install: 'mods.opInstall', download: 'mods.opDownload' };
   let lastProgress = null;
 
   function progressText(p) {
@@ -308,7 +315,13 @@ export async function render(el, ctx) {
   function introText(patches) {
     const first = snap.priority === 'first';
     let s = t(first ? 'mods.introFirst' : 'mods.introLast');
-    if (patches) s += ` ${t(first ? 'mods.patchOrderFirst' : 'mods.patchOrderLast', { how: t(snap.exefs_order === 'eden' ? 'mods.patchOrderEden' : 'mods.patchOrderLower') })}`;
+    const eden = snap.exefs_order === 'eden';
+    if (patches) {
+      s += ` ${t(first ? 'mods.patchOrderFirst' : 'mods.patchOrderLast', { how: t(eden ? 'mods.patchOrderEden' : 'mods.patchOrderLower') })}`;
+      // the list sorts by name bytes with `first` and ignoring case with `last`: with the other patch order, names that differ
+      // only in upper and lower case can be patched in another order than the list shows
+      if (first !== eden) s += ` ${t('mods.patchOrderCase')}`;
+    }
     return s;
   }
 
@@ -481,7 +494,7 @@ export async function render(el, ctx) {
 
   async function download(f) {
     const item = detail.item;
-    dl = { file_id: f.id, done: 0, total: f.size_bytes || 0 };
+    dl = { file_id: f.id };
     busy = true;
     startOp('download');
     draw();

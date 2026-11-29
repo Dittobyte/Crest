@@ -177,7 +177,7 @@ fn copy_capped(r: &mut dyn Read, out: &Path, left: u64) -> Result<u64, String> {
     }
     let mut f = File::create(out).map_err(|e| format!("Could not unpack a file: {e}"))?;
     let mut r = r.take(left.saturating_add(1));
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = [0u8; 64 * 1024];
     let mut n = 0u64;
     loop {
         let k = match r.read(&mut buf) {
@@ -598,7 +598,9 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
     let mut done = Vec::new();
     let mut needs_setup = false;
     let _p = ProgressScope;
-    set_progress("install", 0, names.iter().map(|(_, src)| stats(src).1).sum());
+    // what install_one copies: romfs/, exefs/ (the few companion files are left out of the count)
+    let part_bytes = |src: &Path| ["romfs", "exefs"].iter().filter_map(|p| child_ci(src, p)).map(|d| stats(&d).1).sum::<u64>();
+    set_progress("install", 0, names.iter().map(|(_, src)| part_bytes(src.as_path())).sum());
     for (name, src) in &names {
         if !(child_ci(src, "romfs").is_some() || child_ci(src, "exefs").is_some()) {
             return Err(format!("{name}: that mod is not in the source any more."));
