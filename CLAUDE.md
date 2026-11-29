@@ -77,7 +77,7 @@ Switches of ideas that weren't merged (`zero_skip`, `NX_FP_FAST`, `fp_byval`, `c
 **Promising but unfinished:** dropping NaN checks gave the CPU-heavy areas +5.0% and +5.9% mean fps (1% low +4.0% and +3.0%). That was a timing-only build that ignored correctness. A per-function analysis of where NaN can't matter is the open step.
 
 ## 4. In flight (leave these to their owners)
-PR #259 lighting fake loops (laptop at full render size: GPU −2.7%; a dungeon screenshot difference to settle with the shader oracle), #261 DLSS writes into the output (correct, GPU −0.8% at 1440p; the 4K DLAA case is untested). Also planned: hazard tracker on unified layouts, async compute chains, light-loop scalarisation, lighting variants per tile, native PhysX ray cast, csregs, game-code PGO, packed RomFS, an upload command buffer. Pick something else unless asked.
+PR #259 lighting fake loops (laptop at full render size: GPU −2.7% uncapped, −1.6% at a 60 fps cap; screenshots match at the cap), #261 DLSS writes into the output (direct path at true DLAA 1440p, GPU −0.7%, fps within noise; the first fade-in screenshot after a load is brighter, to check at 4K on the desktop). Also planned: hazard tracker on unified layouts, async compute chains, light-loop scalarisation, lighting variants per tile, native PhysX ray cast, csregs, game-code PGO, packed RomFS, an upload command buffer. Pick something else unless asked.
 
 ## 5. Explore first: directions we have barely touched
 Ranked by how much the evidence points at them. Each comes with what to measure before writing code.
