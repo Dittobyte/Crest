@@ -7,6 +7,7 @@ mod cpu;
 mod dump;
 mod ini;
 mod locale;
+mod mod_install;
 mod mods;
 mod nup;
 mod pipelines;
@@ -692,6 +693,50 @@ fn mods_delete(app: AppHandle, state: State<Arc<setup::Shared>>, folder: String)
     mods::delete(&mods_game_dir(&app)?, &folder)
 }
 
+/// Chooses a mod archive (.zip, .7z) for the installer.
+#[tauri::command]
+async fn mods_pick_archive(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod archive").add_filter("Mod archive", &["zip", "7z"]).blocking_pick_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Chooses a mod folder for the installer.
+#[tauri::command]
+async fn mods_pick_folder(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod folder").blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Looks into an archive or a folder for mods (mod_install.rs): unpacks an archive into a staging folder inside mods/.
+#[tauri::command]
+async fn mods_inspect(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: String) -> Result<mod_install::Preview, String> {
+    mods_may_change(&app, &state)?;
+    let mods_dir = mods_game_dir(&app)?.join("mods");
+    tauri::async_runtime::spawn_blocking(move || mod_install::inspect(&mods_dir, Path::new(&path))).await.map_err(|e| e.to_string())?
+}
+
+/// Installs the picked mods of an inspected source; `win`: the new mods are moved to the top of the order (they win clashes).
+#[tauri::command]
+async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, session: String, picks: Vec<mod_install::Pick>, win: bool) -> Result<mod_install::Installed, String> {
+    mods_may_change(&app, &state)?;
+    let game_dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let done = mod_install::install(&game_dir.join("mods"), &session, &picks)?;
+        if win && !done.names.is_empty() {
+            let tops: Vec<String> = mods::list(&game_dir).mods.into_iter().filter(|m| m.top_level).map(|m| m.folder).collect();
+            let mut order: Vec<String> = done.names.iter().filter(|n| tops.contains(n)).cloned().collect();
+            order.extend(tops.into_iter().filter(|f| !done.names.contains(f)));
+            mods::reorder(&game_dir, &order)?;
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn mods_cancel_install(session: String) {
+    mod_install::cancel(&session);
+}
+
 #[tauri::command]
 fn mods_open(app: AppHandle, folder: String) -> Result<(), String> {
     play::open_with_shell(&mods::dir_of(&mods_game_dir(&app)?, &folder)?)
@@ -849,6 +894,11 @@ fn main() {
             mods_reorder,
             mods_delete,
             mods_open,
+            mods_pick_archive,
+            mods_pick_folder,
+            mods_inspect,
+            mods_install,
+            mods_cancel_install,
             open_setup_log,
             check_update,
             update_status,

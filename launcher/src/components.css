@@ -460,3 +460,9 @@ body[data-screen="title"] .page > p.faint { font-size: var(--font-size-xs); marg
 .mod-card.mod-off:focus-within { opacity: 1; }
 .clash summary { cursor: pointer; }
 .clash .notes { margin-top: var(--space-2); }
+.install-card .fields { max-height: none; }
+.install-pick { align-items: flex-start; gap: var(--space-4); }
+.install-pick > .switch { flex: 0 0 150px; width: 150px; }
+.install-name { display: flex; flex-direction: column; gap: var(--space-2); flex: 1 1 auto; min-width: 0; }
+.install-name input[type="text"] { width: 100%; }
+.install-pick.mod-off { opacity: 0.55; }

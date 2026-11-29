@@ -16,6 +16,8 @@ export async function render(el, ctx) {
   let status = await api('game_status').catch(() => ({ state: 'idle' }));
   let busy = false;
   let error = '';
+  let preview = null; // an inspected source waiting for Install (mod_install.rs)
+  let setupNeeded = false;
 
   async function load() {
     try {
@@ -74,6 +76,75 @@ export async function render(el, ctx) {
       </div>`;
   }
 
+  function installCard() {
+    if (!preview) return '';
+    const rows = preview.candidates
+      .map(
+        (c, i) => `<div class="field install-pick" data-i="${i}">
+          <label class="switch"><input type="checkbox" data-pick="${i}" checked>${esc(t('mods.installThis'))}</label>
+          <div class="install-name">
+            <input type="text" data-name="${i}" value="${esc(c.name)}" maxlength="100" aria-label="${esc(t('mods.installName'))}">
+            <div class="chips">
+              ${c.has_romfs ? `<span class="chip">${icon('layers')}${esc(t('mods.partRomfs'))}</span>` : ''}
+              ${c.patches ? `<span class="chip">${icon('file-code')}${esc(t(c.patches === 1 ? 'mods.partPatch' : 'mods.partPatches', { count: c.patches }))}</span>` : ''}
+              ${c.dlls ? `<span class="chip">${icon('plug')}${esc(t('mods.partDll'))}</span>` : ''}
+              <span class="chip">${esc(size(c.bytes))}</span>
+              ${c.exists ? `<span class="chip warn">${esc(t('mods.installReplaces'))}</span>` : ''}
+            </div>
+            ${c.rel ? `<div class="faint mod-meta">${esc(c.rel)}</div>` : ''}
+          </div>
+        </div>`,
+      )
+      .join('');
+    return `
+      <div class="card install-card">
+        <h2>${icon('download')}${esc(t('mods.installTitle'))}</h2>
+        <div class="path">${esc(preview.source)}</div>
+        <p class="dim">${esc(t(preview.candidates.length === 1 ? 'mods.installFoundOne' : 'mods.installFoundMany', { count: preview.candidates.length }))}</p>
+        <div class="fields">${rows}</div>
+        <div class="field"><label class="name">${esc(t('mods.installWin'))}</label><div class="control"><label class="switch"><input type="checkbox" id="install-win" checked>${esc(t('common.on'))}</label></div></div>
+        <div class="row"><button class="btn primary" id="install-go" ${busy ? 'disabled' : ''}>${icon('download')}${esc(t('mods.install'))}</button>
+          <button class="btn quiet" id="install-cancel" ${busy ? 'disabled' : ''}>${esc(t('common.cancel'))}</button></div>
+      </div>`;
+  }
+
+  async function addFrom(kind) {
+    const path = await api(kind === 'archive' ? 'mods_pick_archive' : 'mods_pick_folder').catch((e) => (toast(errText(e), 'error'), null));
+    if (!path) return;
+    busy = true;
+    draw();
+    try {
+      preview = await api('mods_inspect', { path });
+    } catch (e) {
+      toast(errText(e), 'error');
+    }
+    busy = false;
+    draw();
+  }
+
+  async function installNow() {
+    const picks = preview.candidates
+      .map((c, i) => ({ c, i }))
+      .filter(({ i }) => el.querySelector(`[data-pick="${i}"]`)?.checked)
+      .map(({ c, i }) => ({ rel: c.rel, name: (el.querySelector(`[data-name="${i}"]`)?.value || c.name).trim() }));
+    if (!picks.length) return toast(t('mods.installNone'), 'error');
+    const win = !!el.querySelector('#install-win')?.checked;
+    const session = preview.session;
+    busy = true;
+    draw();
+    try {
+      const r = await api('mods_install', { session, picks, win });
+      toast(t('mods.installed', { list: r.names.join(', ') }), 'ok');
+      if (r.needs_setup) setupNeeded = true;
+      preview = null;
+    } catch (e) {
+      toast(errText(e), 'error');
+    }
+    busy = false;
+    await load();
+    draw();
+  }
+
   // the rank is the place among the mods the game uses (an off mod has none)
   function modCards(tops) {
     let rank = 0;
@@ -115,12 +186,16 @@ export async function render(el, ctx) {
         ${snap.recovered ? `<div class="banner ok">${icon('circle-check')}<div>${esc(t('mods.recovered', { count: snap.recovered }))}</div></div>` : ''}
         <div class="card">
           <h2>${icon('package')}${esc(t('mods.title'))}<span class="grow"></span>
-            <span class="row"><button class="btn" id="mods-folder">${icon('folder-open')}${esc(t('mods.openFolder'))}</button>
+            <span class="row"><button class="btn primary" id="mods-add-archive" data-help="${esc(t('mods.addArchiveHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('file-archive')}${esc(t('mods.addArchive'))}</button>
+            <button class="btn" id="mods-add-folder" data-help="${esc(t('mods.addFolderHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('folder-search')}${esc(t('mods.addFolder'))}</button>
+            <button class="btn" id="mods-folder">${icon('folder-open')}${esc(t('mods.openFolder'))}</button>
             <button class="btn quiet" id="mods-refresh">${icon('refresh-cw')}${esc(t('mods.refresh'))}</button></span></h2>
           <p class="dim">${esc(t(snap.priority === 'first' ? 'mods.introFirst' : 'mods.introLast'))}</p>
           ${patches ? `<div class="banner info">${icon('hammer')}<div>${esc(t('mods.patchesNote'))}</div></div>` : ''}
           ${snap.mods.some((m) => m.dlls) && !snap.dll_mods ? `<div class="banner warn">${icon('plug')}<div>${esc(t('mods.dllOff'))}</div></div>` : ''}
         </div>
+        ${setupNeeded ? `<div class="banner warn">${icon('hammer')}<div>${esc(t('mods.setupNeeded'))}</div><button class="btn" id="mods-to-setup">${icon('hammer')}${esc(t('mods.openSetup'))}</button></div>` : ''}
+        ${installCard()}
         ${clashesCard()}
         ${snap.mods.length ? modCards(tops) : `<div class="card"><p class="dim">${esc(t('mods.none', { dir: snap.mods_dir }))}</p></div>`}
       </div>`;
@@ -144,6 +219,19 @@ export async function render(el, ctx) {
 
   function wire(tops) {
     el.querySelector('#mods-folder')?.addEventListener('click', () => api('open_mods_dir').catch((e) => toast(errText(e), 'error')));
+    el.querySelector('#mods-add-archive')?.addEventListener('click', () => addFrom('archive'));
+    el.querySelector('#mods-add-folder')?.addEventListener('click', () => addFrom('folder'));
+    el.querySelector('#mods-to-setup')?.addEventListener('click', () => ctx.go('setup'));
+    el.querySelector('#install-go')?.addEventListener('click', installNow);
+    el.querySelectorAll('[data-pick]').forEach((c) => c.addEventListener('change', () => c.closest('.install-pick')?.classList.toggle('mod-off', !c.checked)));
+    el.querySelector('#install-win')?.addEventListener('change', (e) => {
+      e.target.parentElement.lastChild.textContent = t(e.target.checked ? 'common.on' : 'common.off');
+    });
+    el.querySelector('#install-cancel')?.addEventListener('click', () => {
+      api('mods_cancel_install', { session: preview.session }).catch(() => {});
+      preview = null;
+      draw();
+    });
     el.querySelector('#mods-refresh')?.addEventListener('click', async () => {
       await load();
       draw();
@@ -182,6 +270,12 @@ export async function render(el, ctx) {
     status = s;
     if (was && !running()) await load();
     draw();
+  });
+  // leaving the page with an inspected archive drops its staging folder
+  ctx.guard(async () => {
+    if (preview) api('mods_cancel_install', { session: preview.session }).catch(() => {});
+    preview = null;
+    return true;
   });
   ctx.help(t('mods.help'));
   draw();
