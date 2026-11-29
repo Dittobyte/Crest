@@ -113,6 +113,7 @@ struct KThread : KObject {
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
     std::atomic<int> last_proc{-1};     // host processor the thread was on at its last SVC (svc_dispatch), for the starvation line
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
+    int64_t occ_t_run = 0;              // [kernel] occupancy: QPC time this thread last stopped being blocked (occupancy.cpp; g_k held)
     // wait state, protected by the kernel lock (kernel_sync.cpp)
     bool wake = false;
     uint32_t wait_result = 0;
