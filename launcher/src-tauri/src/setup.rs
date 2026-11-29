@@ -43,6 +43,9 @@ pub const PACKAGE_STEPS: [(&str, &str); 3] = [
     ("ini", "Write ObeliskChamber.ini"),
 ];
 
+/// The game's program ID (as Set up's fefw_build.py PROGRAM_ID): a mods/ folder named after another title's ID is skipped.
+pub const PROGRAM_ID: u64 = 0x04007EF01F8AE000;
+
 /// Every path the setup and Play use, derived from the checkout (or the release package), the dump and the run folder.
 #[derive(Clone)]
 pub struct Paths {

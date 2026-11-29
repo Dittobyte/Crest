@@ -5,6 +5,7 @@ import {
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package,
+  ArrowUp, ArrowDown, Trash2, Layers, FileCode, Plug,
 } from 'lucide';
 
 const ICONS = {
@@ -12,6 +13,7 @@ const ICONS = {
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package,
+  ArrowUp, ArrowDown, Trash2, Layers, FileCode, Plug,
 };
 
 /** Calls a Rust command. */

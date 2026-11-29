@@ -7,6 +7,7 @@ mod cpu;
 mod dump;
 mod ini;
 mod locale;
+mod mods;
 mod nup;
 mod pipelines;
 mod play;
@@ -648,6 +649,54 @@ fn open_mods_dir(app: AppHandle) -> Result<(), String> {
     play::open_with_shell(&dir)
 }
 
+// ---- the Mods page (mods.rs) ----
+
+/// The run folder whose mods/ the game reads.
+fn mods_game_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let cfg = load_config(app);
+    Ok(game_dir_of(&cfg, &need_repo(&cfg)?))
+}
+
+/// Changes to the mods wait while the game (it holds their files and reads mod.ini at its start) or Set up (it reads the patches) runs.
+fn mods_may_change(app: &AppHandle, state: &setup::Shared) -> Result<(), String> {
+    if play::busy(app) {
+        return Err("The game is running: close it first, then change the mods.".into());
+    }
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Set up is running: wait for it, then change the mods.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn mods_list(app: AppHandle) -> Result<mods::Snapshot, String> {
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::list(&dir)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mods_set_parts(app: AppHandle, state: State<Arc<setup::Shared>>, folder: String, romfs: bool, exefs: bool) -> Result<String, String> {
+    mods_may_change(&app, &state)?;
+    mods::set_parts(&mods_game_dir(&app)?, &folder, romfs, exefs)
+}
+
+#[tauri::command]
+fn mods_reorder(app: AppHandle, state: State<Arc<setup::Shared>>, order: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
+    mods_may_change(&app, &state)?;
+    mods::reorder(&mods_game_dir(&app)?, &order)
+}
+
+#[tauri::command]
+fn mods_delete(app: AppHandle, state: State<Arc<setup::Shared>>, folder: String) -> Result<(), String> {
+    mods_may_change(&app, &state)?;
+    mods::delete(&mods_game_dir(&app)?, &folder)
+}
+
+#[tauri::command]
+fn mods_open(app: AppHandle, folder: String) -> Result<(), String> {
+    play::open_with_shell(&mods::dir_of(&mods_game_dir(&app)?, &folder)?)
+}
+
 #[tauri::command]
 fn open_setup_log(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
@@ -795,6 +844,11 @@ fn main() {
             open_game_file,
             open_game_dir,
             open_mods_dir,
+            mods_list,
+            mods_set_parts,
+            mods_reorder,
+            mods_delete,
+            mods_open,
             open_setup_log,
             check_update,
             update_status,
