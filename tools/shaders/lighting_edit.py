@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set up's optional "decompiled lighting shader" step (experimental).
+"""Set up's lighting shader step (run for every player; it was an experimental Set up box until its A/B).
 
 The game's deferred lighting pass is one large fragment shader. On PC it is the most expensive single draw of a frame
 (about 17% of the GPU frame at 4K in the 0.3.1 traces). This tool takes the player's own translated copy of that shader
@@ -282,7 +282,8 @@ def find_tool(given, names):
         dirs.append(os.path.join(os.environ['VULKAN_SDK'], 'bin'))
     for d in dirs:
         for n in names:
-            for ext in ('.exe', ''):
+            # a Windows program only where it can start (the Linux package keeps the Windows zip's bin/*.exe)
+            for ext in (('.exe', '') if os.name == 'nt' else ('',)):
                 p = os.path.join(d, n + ext)
                 if os.path.isfile(p):
                     return p
@@ -394,7 +395,7 @@ def self_test():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Set up's optional decompiled lighting shader step (experimental)")
+    ap = argparse.ArgumentParser(description="Set up's lighting shader step")
     ap.add_argument('--spirv', help="the shader cache's spirv folder (holds <hash>.spv)")
     ap.add_argument('--out', help="where the edited modules go (the runtime reads <shader cache>/edited)")
     ap.add_argument('--spirv-cross', dest='cross')

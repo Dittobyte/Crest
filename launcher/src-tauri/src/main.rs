@@ -50,8 +50,6 @@ struct Config {
     lang: String,
     /// Draw the launcher with the game's own menu art, read from the dump when the launcher starts (read_game_layout).
     game_art: bool,
-    /// Set up's "Experimental: decompiled lighting shader" box (setup.rs lighting_step). Off unless the player ticks it.
-    lighting_edit: bool,
     /// "Build pipelines before play" (pipelines.rs, S1): Play first builds the recorded pipelines when a build is due. Off unless ticked.
     build_pipelines: bool,
     /// The graphics drivers the last pipeline build that ended ran with (pipelines::driver_fingerprint; Windows only). Kept after a build
@@ -144,7 +142,9 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
         dlc: report.dlc_dir.map(PathBuf::from),
         game_dir,
         package: package_tools(),
-        lighting_edit: cfg.lighting_edit,
+        // the edited lighting shader is made for every player (it was a Set up box, off by default, until its A/B: desktop 4K +2.4% mean
+        // fps, +6% 1% low, the pictures the same by eye); the game uses it on NVIDIA only by default ([nvn] edited_shaders = auto), false goes back
+        lighting_edit: true,
     })
 }
 
