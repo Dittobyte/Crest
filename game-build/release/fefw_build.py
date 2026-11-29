@@ -473,7 +473,34 @@ def find_mod_dirs(root, include_off=False):
 
     if os.path.isdir(root):
         walk(root, '', 0)
+    if exefs_order(os.path.dirname(os.path.abspath(root))) == 'eden':
+        return sorted(out, key=lambda t: t[0])     # name bytes (str order is code-point order, the UTF-8 byte order), as on Eden
     return sorted(out, key=lambda t: t[0].lower())
+
+
+def game_setting(game, section, key, default):
+    """A setting Set up takes from the game's ObeliskChamber.ini (the runtime's own file; runtime/docs/CONFIG.md lists the key), or
+    from the environment as NXRT_<SECTION>_<KEY> (as the runtime reads it), which wins. Missing or unreadable: the default."""
+    env = os.environ.get('NXRT_%s_%s' % (section.upper(), key.upper()))
+    if env is not None and env.strip():
+        return env.strip()
+    import configparser
+    cp = configparser.ConfigParser(interpolation=None, strict=False, inline_comment_prefixes=(';', '#'))
+    try:
+        cp.read(os.path.join(game, 'ObeliskChamber.ini'), encoding='utf-8')
+        v = cp.get(section, key, fallback=None)
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        v = None
+    return v.strip() if v and v.strip() else default
+
+
+def exefs_order(game):
+    """[mods] exefs_order (A/B, default lower): the order the installed mods' exefs patches are applied in, the later winning where
+    two write the same bytes. `lower`: by name ignoring case (as before). `eden`: by name bytes, case first (`B` before `a`), as
+    Fortune's Eden 1.7.6.13 does (src/core/file_sys/patch_manager.cpp, PatchExeFS: patch_dirs sorted by GetName() <, applied in that
+    order), so a mod pack tested there gets the same bytes."""
+    v = game_setting(game, 'mods', 'exefs_order', 'lower').lower()
+    return 'eden' if v == 'eden' else 'lower'
 
 
 def bid_matches(text, build_id):
