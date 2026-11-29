@@ -353,6 +353,45 @@ NXTEST(thread_create_object_and_tls) {
     end_case();
 }
 
+// [memory] unmapped_eden: a lifted function's reads of an unmapped address above 4 GiB (the tester's strstr pointer 0xf311f3bf0e) and
+// of a non-canonical one read 0, and its write there is dropped, as on Eden. The guest function here stands in for lifted code: it is
+// registered, so the fault handler treats it as the game's. Each access goes through a register loaded from memory, so the compiler
+// can't fold it.
+struct UnmappedProbe {
+    uint64_t high, noncanonical;
+    uint64_t got_high = 1, got_after_write = 1, got_noncanonical = 1;
+    int done = 0;
+};
+__declspec(noinline) void fn_unmapped_reads(::Ctx* c) {
+    UnmappedProbe* p = reinterpret_cast<UnmappedProbe*>(c->x[0]);
+    p->got_high = *reinterpret_cast<volatile uint8_t*>(p->high);
+    *reinterpret_cast<volatile uint64_t*>(p->high & ~uint64_t(7)) = 0x1234;
+    p->got_after_write = *reinterpret_cast<volatile uint64_t*>(p->high & ~uint64_t(7));
+    p->got_noncanonical = *reinterpret_cast<volatile uint64_t*>(p->noncanonical);
+    p->done = 1;
+}
+
+NXTEST(unmapped_eden_reads_zero_at_any_height) {
+    begin();
+    nxrt::config_set("memory", "unmapped_access", "zero");
+    mem::unmapped_install();   // once per process: installs the handler (and its log thread)
+    mem::unmapped_set_eden_for_test(true);
+    UnmappedProbe p;
+    p.high = 0xf311f3bf0eull;                  // beyond the 39-bit space, nothing mapped
+    p.noncanonical = 0x0001000012340000ull;    // bit 48 set: #GP; masked to 0x12340000, nothing mapped there
+    const uint32_t h = make_thread(fn_unmapped_reads, reinterpret_cast<uint64_t>(&p), 44, 0, "unmapped");
+    REQUIRE(h);
+    Sleep(500);                                // the handler's list of lifted functions is rebuilt every 100 ms once registrations settle
+    CHECK_EQ(k::thread_start(h), k::kOk);
+    CHECK(join_guest(h, "unmapped"));
+    CHECK_EQ(p.done, 1);
+    CHECK_EQ(p.got_high, 0ull);
+    CHECK_EQ(p.got_after_write, 0ull);
+    CHECK_EQ(p.got_noncanonical, 0ull);
+    mem::unmapped_set_eden_for_test(false);
+    end_case();
+}
+
 NXTEST(thread_start_runs_entry_on_host_thread) {
     begin();
     g_ran = 0;
