@@ -453,7 +453,7 @@ body[data-screen="title"] .page > p.faint { font-size: var(--font-size-xs); marg
 .mod-title { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; flex: 1 1 auto; }
 .mod-title h3 { margin: 0; display: flex; align-items: center; gap: var(--space-3); font-size: var(--font-size-lg, var(--font-size-md)); overflow-wrap: anywhere; }
 .mod-rank { flex: 0 0 auto; min-width: 2em; text-align: center; padding: 0 var(--space-2); border: 1px solid var(--color-border-strong); color: var(--color-accent); font-size: var(--font-size-sm); }
-.mod-title .chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.mod-title .chips { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
 .mod-meta { font-size: var(--font-size-sm); overflow-wrap: anywhere; }
 .mod-desc { margin: 0; }
 .mod-card.mod-off { opacity: 0.6; }
@@ -462,7 +462,8 @@ body[data-screen="title"] .page > p.faint { font-size: var(--font-size-xs); marg
 .clash .notes { margin-top: var(--space-2); }
 .install-card .fields { max-height: none; }
 .install-pick { align-items: flex-start; gap: var(--space-4); }
-.install-pick > .switch { flex: 0 0 150px; width: 150px; }
+.install-pick > .pick-check { flex: 0 0 150px; width: 150px; display: inline-flex; align-items: center; gap: var(--space-2); cursor: pointer; color: var(--color-text); min-height: 28px; }
+.install-name .chips { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
 .install-name { display: flex; flex-direction: column; gap: var(--space-2); flex: 1 1 auto; min-width: 0; }
 .install-name input[type="text"] { width: 100%; }
 .install-pick.mod-off { opacity: 0.55; }

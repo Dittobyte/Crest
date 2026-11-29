@@ -124,7 +124,7 @@ export async function render(el, ctx) {
     const rows = preview.candidates
       .map(
         (c, i) => `<div class="field install-pick" data-i="${i}">
-          <label class="switch"><input type="checkbox" data-pick="${i}" checked>${esc(t('mods.installThis'))}</label>
+          <label class="pick-check"><input type="checkbox" data-pick="${i}" checked>${esc(t('mods.installThis'))}</label>
           <div class="install-name">
             <input type="text" data-name="${i}" value="${esc(c.name)}" maxlength="100" aria-label="${esc(t('mods.installName'))}">
             <div class="chips">
@@ -330,11 +330,11 @@ export async function render(el, ctx) {
     return `
         ${snap.recovered ? `<div class="banner ok">${icon('circle-check')}<div>${esc(t('mods.recovered', { count: snap.recovered }))}</div></div>` : ''}
         <div class="card">
-          <h2>${icon('package')}${esc(t('mods.title'))}<span class="grow"></span>
-            <span class="row"><button class="btn primary" id="mods-add-archive" data-help="${esc(t('mods.addArchiveHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('file-archive')}${esc(t('mods.addArchive'))}</button>
+          <h2>${icon('package')}${esc(t('mods.title'))}</h2>
+          <div class="row wrap"><button class="btn primary" id="mods-add-archive" data-help="${esc(t('mods.addArchiveHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('file-archive')}${esc(t('mods.addArchive'))}</button>
             <button class="btn" id="mods-add-folder" data-help="${esc(t('mods.addFolderHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('folder-search')}${esc(t('mods.addFolder'))}</button>
             <button class="btn" id="mods-folder">${icon('folder-open')}${esc(t('mods.openFolder'))}</button>
-            <button class="btn quiet" id="mods-refresh">${icon('refresh-cw')}${esc(t('mods.refresh'))}</button></span></h2>
+            <button class="btn quiet" id="mods-refresh">${icon('refresh-cw')}${esc(t('mods.refresh'))}</button></div>
           <p class="dim">${esc(introText(patches))}</p>
           ${patches ? `<div class="banner info">${icon('hammer')}<div>${esc(t('mods.patchesNote'))}</div></div>` : ''}
           ${snap.mods.some((m) => m.dlls) && !snap.dll_mods ? `<div class="banner warn">${icon('plug')}<div>${esc(t('mods.dllOff'))}</div></div>` : ''}
@@ -398,9 +398,9 @@ export async function render(el, ctx) {
       </div>
       ${errs.map((e) => `<div class="banner danger">${icon('wifi-off')}<div>${esc(e)}</div></div>`).join('')}
       ${br.items.map(browseCard).join('')}
-      ${br.loading ? `<p class="dim">${icon('loader-circle', 'spin')}${esc(t('mods.browseLoading'))}</p>` : ''}
+      ${br.loading && !br.items.length ? `<p class="dim">${icon('loader-circle', 'spin')}${esc(t('mods.browseLoading'))}</p>` : ''}
       ${!br.loading && br.loaded && !br.items.length && !errs.length ? `<div class="card"><p class="dim">${esc(t('mods.browseNone'))}</p></div>` : ''}
-      ${!br.loading && (br.more || (br.gbErr && br.page > 0)) ? `<div class="row"><button class="btn" id="browse-more">${icon('chevrons-down')}${esc(t(br.gbErr ? 'mods.browseRetry' : 'mods.browseMore'))}</button></div>` : ''}`;
+      ${br.items.length && (br.loading || br.more || (br.gbErr && br.page > 0)) ? `<div class="row"><button class="btn" id="browse-more" aria-busy="${br.loading}">${br.loading ? icon('loader-circle', 'spin') : icon('chevrons-down')}${esc(t(br.loading ? 'mods.browseLoading' : br.gbErr ? 'mods.browseRetry' : 'mods.browseMore'))}</button></div>` : ''}`;
   }
 
   function detailView() {
@@ -448,6 +448,7 @@ export async function render(el, ctx) {
       }`;
   }
 
+  let firstNew = -1; // the first card a Load more added: it takes the focus, so the list stays where it was
   let ask = 0; // the newest list request: an answer to an older one (another search, sort or source) is dropped
   async function fetchPage(next) {
     const mine = ++ask;
@@ -465,6 +466,7 @@ export async function render(el, ctx) {
       // later GameBanana pages can repeat a mod (the list moves) or a featured one: keep the first
       const seen = new Set(next ? br.items.map(keyOf) : []);
       const fresh = r.items.filter((i) => !seen.has(keyOf(i)) && seen.add(keyOf(i)));
+      firstNew = next && fresh.length ? br.items.length : -1;
       br.items = next ? [...br.items, ...fresh] : fresh;
       br.more = r.has_more;
       br.regErr = r.registry_error || '';
@@ -477,6 +479,8 @@ export async function render(el, ctx) {
     br.loading = false;
     br.loaded = true;
     draw();
+    if (firstNew >= 0) el.querySelector(`[data-browse="${firstNew}"]`)?.focus({ preventScroll: true });
+    firstNew = -1;
   }
 
   async function openDetail(i) {
@@ -531,7 +535,7 @@ export async function render(el, ctx) {
       br.source = e.target.value;
       fetchPage(false);
     });
-    el.querySelector('#browse-more')?.addEventListener('click', () => fetchPage(br.page > 0));
+    el.querySelector('#browse-more')?.addEventListener('click', () => br.loading || fetchPage(br.page > 0));
     el.querySelectorAll('[data-browse]').forEach((b) => b.addEventListener('click', () => openDetail(br.items[Number(b.dataset.browse)])));
     el.querySelector('#browse-back')?.addEventListener('click', () => {
       detail = null;
