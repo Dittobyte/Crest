@@ -466,7 +466,8 @@ export async function render(el, ctx) {
       // later GameBanana pages can repeat a mod (the list moves) or a featured one: keep the first
       const seen = new Set(next ? br.items.map(keyOf) : []);
       const fresh = r.items.filter((i) => !seen.has(keyOf(i)) && seen.add(keyOf(i)));
-      firstNew = next && fresh.length ? br.items.length : -1;
+      // the first new card, or the last one when a Load more brought nothing new (the button may be gone then)
+      firstNew = next ? (fresh.length ? br.items.length : br.items.length - 1) : -1;
       br.items = next ? [...br.items, ...fresh] : fresh;
       br.more = r.has_more;
       br.regErr = r.registry_error || '';
@@ -479,7 +480,11 @@ export async function render(el, ctx) {
     br.loading = false;
     br.loaded = true;
     draw();
-    if (firstNew >= 0) el.querySelector(`[data-browse="${firstNew}"]`)?.focus({ preventScroll: true });
+    if (firstNew >= 0) {
+      const card = el.querySelector(`[data-browse="${firstNew}"]`);
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'nearest' }); // only moves the list when that card is out of view
+    }
     firstNew = -1;
   }
 
