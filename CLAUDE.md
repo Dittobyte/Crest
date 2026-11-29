@@ -25,21 +25,23 @@ Read this before proposing or changing anything. It says what the project is, th
 | Laptop | i7-10870H, RTX 3070 Laptop, 16 GB | Unattended A/B suites, 2560x1440 output |
 
 **Measured state (dates matter: older numbers predate many changes):**
-- **Main thread (desktop, Nov 14, heavy map):** the ceiling in heavy scenes. It runs about 85% of an 11.4 ms frame and waits about 11% on its own worker jobs. Worker pools are mostly idle (Basic 0.72 of 4 busy, GFX 0.01 of 5). Of its game time, PhysX ray casts are 5.8% and occlusion culling 1.6%. Native culling tests have since taken 2–4% off.
+- **Main thread (desktop, Nov 14, heavy map):** the ceiling in heavy scenes. It runs about 85% of an 11.4 ms frame and waits about 11% on its own worker jobs. Worker pools are mostly idle (Basic 0.72 of 4 busy, GFX 0.01 of 5). Of its game time, PhysX ray casts are 5.8% and occlusion culling 1.6%. Native culling tests have since taken 2–4% off its CPU time per frame.
 - **Draw count sets the frame rate:** the same session ran 1,400 draws at 113 fps and 2,900 draws at 88 fps. Render scale 100% → 50% only went 72–78 → 88 fps, so the GPU wasn't the limit at 50%.
 - **Render thread:** replay 6.0–7.3 ms at about 2,560 draws (Nov 21). `begin_draw` is 58.8% with callees, `build_set` 28.6%, `resolve_read` 12.9%; the set cache hits 21–24%. No single per-draw stage dominates. Binds are about 36,750 a frame, 28% of them repeats.
-- **GPU at 4K DLAA (desktop, 0.3.1):** about 11 ms of command lists. The lighting pass `6385c299` is 1.87 ms (1.36 ms with the p1b5 edit). About 1.7 ms goes between passes. Light-culling compute `ee541a5d` is 0.92 ms and DLSS 1.23 ms. In the shadow pass the SMs are about 95% idle.
+- **GPU at 4K DLAA (desktop, 0.3.1):** about 11 ms of command lists. The lighting pass `6385c299` is 1.87 ms (1.36 ms with the p1b5 shader edit, measured with a replaced shader; not shipped yet). About 1.7 ms goes between passes. Light-culling compute `ee541a5d` is 0.92 ms and DLSS 1.23 ms. In the shadow pass the SMs are about 95% idle.
 - **Laptop route (Nov 28, taau, 2560x1440 from 640x360):** areas 1 and 5 are CPU-heavy (about 82–84 fps, replay 7.4–7.5 ms); the other areas run 160–235 fps.
-- **2-hour soak (laptop, Nov 28, master 5f991b6):** flat over the session. Walk scenes held 59.1–59.4 fps with 1% lows of 43.6–46.0. Heap commit reached 5,205 MiB by minute 40 and stayed; 3,653 MiB was in RAM at the end. The working set peaked at 7,468 MiB. About 170 hitches per 20 minutes, mostly at loads: file reads plus staging, and pool copies.
+- **2-hour soak (laptop, Nov 28, master 5f991b6):** flat over the session. Walk scenes held 59.1–59.4 fps with 1% lows of 43.6–46.0. Heap commit reached 5,205 MiB by minute 40 and stayed; 3,653 MiB was in RAM at the end. The working set peaked at 7,468 MiB. 1,018 hitches over the 2 hours (about 170 per 20 minutes), mostly at loads: file reads plus staging, and pool copies; 166 of them had no tracked cause.
 
 ## 3. Tried — don't propose again without a new reason
+Switches of ideas that weren't merged (`zero_skip`, `NX_FP_FAST`, `fp_byval`, `cpu_small`, the feedback-loop layout, `heap_pretouch`) are not in master's code; their branches hold them.
+
 | Idea | Result |
 |---|---|
 | Barrier diet rounds 1–2 (full barriers 144 → 92 a frame) | No GPU time change on NVIDIA |
 | `prep_ahead` (pass breaks 81 → 63) | GPU 9.74 vs 9.80 ms at 4K |
-| Compute-shadow switches (#98) | 11.39 vs 11.33 ms GPU |
+| Compute-shader storage-buffer copies (`cs_ssbo_readonly` and related switches) | 11.39 vs 11.33 ms GPU |
 | Submit every 50 draws (#245) | Worse: GPU busy 5.41 → 5.99 ms, render thread +10% |
-| Split long submissions inside passes (#242) | Not merged |
+| Split long submissions inside passes (#242) | No gain (Intel UHD 630: 5.4 vs 5.3 fps); not merged |
 | Unified image layouts step 1 (#247) | Within noise (step 2, dropping barriers, untested) |
 | Feedback-loop layout extension (G4) | No gain; pictures differed run to run |
 | `image_format_lists` | Within noise on NVIDIA; opt-in for AMD |
@@ -52,14 +54,14 @@ Read this before proposing or changing anything. It says what the project is, th
 | RomFS open cache outside the lock | No gain |
 | Pass FP arguments by value (fp_byval); "cpu_small" | No gain; inconclusive |
 | `[memory] zero_skip` | No clear fps gain; RAM saving not confirmed |
-| `heap_pretouch` (#241) | Not merged |
+| `heap_pretouch` (#241): read lazily committed heap ahead | 13 loads 15.39 vs 15.09 s, runs overlap: no gain; not merged |
 | `loading_draws` (#229) | Big load 4.00 vs 4.03 s |
 | Registers as named locals (xregs, vregs, x0–x7, SP) | Larger code from host spills (+27% on the hottest function) |
 | `preserve_none` calling convention | +0.4% static only |
 | NX_FP_FAST fast vector conversions (exact) | −3.8 to +0.4% fps by area: no gain |
 | JCC-erratum padding; back-end -O3 | Within noise |
 | Ring rewind (B3) | No gain; switch being removed (#257) |
-| Quality = Handheld (#39) | Draw count unchanged, no fps gain |
+| Quality = Handheld (#39) | Draw count unchanged, no fps gain (kept as a player quality option; don't remove it) |
 | Multi-threaded render thread | Rejected: weeks of work, capped by the main thread |
 | ThinLTO for players; flat call table into the SDK | Not possible with zig 0.17; about 0 calls |
 
@@ -83,11 +85,11 @@ Ranked by how much the evidence points at them. Each comes with what to measure 
    - *Measure:* for each wait, which job it waits on, how long that job ran, and how long it sat queued before a worker picked it up.
    - *Then:* if the queue time dominates, look at worker wake latency and placement. If the run time dominates, look at making that job native or splitting it.
 4. **Whole-program changes in the lifter, not per-instruction ones.**
-   - *Candidates:* devirtualising hot indirect calls behind a guard (compare the target, call directly), inlining across lifted functions at hot call sites, and dropping register-file stores that no caller reads.
+   - *Candidates:* devirtualising hot indirect calls behind a guard (compare the target, call directly), inlining across lifted functions at hot call sites chosen from profile call-edge counts (today `inline.txt` is a hand-made list), and dropping register-file stores that no caller reads.
    - *Measure first:* indirect-call target counts per call site (how many sites have one dominant target), and call-edge counts from the PGO profile.
 5. **Frame structure: overlapping frames.** The game waits on the GPU fence, and our replay runs later.
    - *Measure:* game-thread ms per frame spent in GPU-sync waits, on both machines (the laptop is the one where CPU and GPU times are close).
-   - *Then:* let the wait return early and wait for real only before the game reuses something the GPU still reads (another port, Dark Emblem, names hooks like this in the SDK headers it ships; idea only).
+   - *Then:* let the wait return early and wait for real only before the game reuses something the GPU still reads (another port uses hooks like this; idea only).
 6. **The idle GPU in the shadow pass.** SMs are about 95% idle there. Async compute chains are planned (section 4), but nothing has looked at the pass itself.
    - *Look at:* raster-bound causes (tiny triangles, depth-only bandwidth, many small draws). A variant shader or state change could fix them, or the pass could be merged with other work.
 7. **Memory traffic and the TLB.** Lifted code is large, and the heap working set is about 4–7 GB.
@@ -96,12 +98,12 @@ Ranked by how much the evidence points at them. Each comes with what to measure 
 8. **Load and hitch work not tried yet.**
    - An I/O recorder (every open and read with times), so loads can be prefetched in order.
    - Whether sound archive loads are among the load hitches.
-   - Whether the 166 "nothing tracked" hitches in the soak have a cause we don't count yet.
+   - What the 166 hitches of the 2-hour soak with no tracked cause have in common (a cause we don't count yet).
 
 ## 6. How to measure
 - **A/B tool:** `tools/perf/ab_run.ps1` (`-A`/`-B` environment strings, `-Runs`, `-Warmup`, a route `.tt`), then `tools/perf/perf_report.py` for per-scene mean fps, 1% low, worst frame, hitches and render-thread replay. Routes and scene meanings are in `docs/PERF_ROUTES.md`.
 - **GPU-bound A/B:** uncap with `NXRT_FEFW_FPS120=1;NXRT_FEFW_FPS240=1`. Use `NXRT_PROF_GPU_STATS=300` for GPU busy time, pass ends and barriers.
-- **Log lines that matter:** `nvn.census` (memory), `nvn.rstats` (render thread), the 10 s hitch summary and per-hitch lines, `load: load N` lines (time and page faults per load), `[kernel] occupancy` (main-thread wait split).
+- **Log lines that matter:** `nvn.census` (memory), the 10 s hitch summary and per-hitch lines, `load: load N` lines (time and page faults per load). Off by default, turn on when needed: `nvn.rstats` (render thread, `[nvn] replay_stats = N`) and the main-thread wait split (`[kernel] occupancy = N`).
 - **Settings:** every switch is documented in `runtime/docs/CONFIG.md`, and the build keeps a list of known keys from it. A new key needs a row there.
 - **Noise:** the laptop's run-to-run spread is about ±2% on mean fps and more on 1% lows. Use 4–5 runs a side, and treat overlapping ranges as no result.
 
@@ -109,7 +111,7 @@ Ranked by how much the evidence points at them. Each comes with what to measure 
 | Area | Files |
 |---|---|
 | Lifter (ARM64 → C++) | `recomp/nxrecomp/` (`lift/a64.py`, `lift/tier2`, `opt.py`, `funcs.py`, `jumptables.py`); helper headers `recomp/include/nxrecomp/` (`ctx.h`, `cxx*.h`, `neon.h`, `fpexact.h`); per-game `recomp/games/fefw/` (hot.txt, inline.txt, config.py) |
-| Game build | `game-build/fefw/` (`fefw_main.cpp`, `fefw_hle.cpp`), `game-build/release/fefw_build.py`; `docs/BUILDING.md`, `docs/PGO.md` |
+| Game build | `game-build/fefw/src/` (`fefw_main.cpp`, `fefw_hle.cpp`), `game-build/release/fefw_build.py`; `docs/BUILDING.md`, `docs/PGO.md` |
 | Calls, HLE, SDK overrides | `runtime/src/core/dispatch.cpp` (flat function table, thunks), `abi_glue.cpp`; overrides via `hle_register` + `module_override_symbol` (example: `kernel/busy_mutex.cpp`) |
 | Threads and scheduling | `runtime/src/kernel/sched.cpp`, `kernel/` |
 | Memory | `runtime/src/mem/memory.cpp` (heap section, lazy commit), `mem/write_watch.cpp` (write tracking for pool copies) |
