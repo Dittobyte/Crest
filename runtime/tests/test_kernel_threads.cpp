@@ -380,8 +380,13 @@ NXTEST(unmapped_eden_reads_zero_at_any_height) {
     p.high = 0xf311f3bf0eull;                  // beyond the 39-bit space, nothing mapped
     p.noncanonical = 0x0001000012340000ull;    // bit 48 set: #GP; masked to 0x12340000, nothing mapped there
     const uint32_t h = make_thread(fn_unmapped_reads, reinterpret_cast<uint64_t>(&p), 44, 0, "unmapped");
+    if (!h) mem::unmapped_set_eden_for_test(false);
     REQUIRE(h);
-    Sleep(500);                                // the handler's list of lifted functions is rebuilt every 100 ms once registrations settle
+    // the handler's list of lifted functions is rebuilt every 100 ms once registrations settle: wait for it (a miss would crash)
+    bool known = false;
+    for (int n = 0; n < 200 && !(known = mem::unmapped_knows_lifted_for_test(reinterpret_cast<uint64_t>(&fn_unmapped_reads))); ++n) Sleep(50);
+    if (!known) mem::unmapped_set_eden_for_test(false);
+    REQUIRE(known);
     CHECK_EQ(k::thread_start(h), k::kOk);
     CHECK(join_guest(h, "unmapped"));
     CHECK_EQ(p.done, 1);

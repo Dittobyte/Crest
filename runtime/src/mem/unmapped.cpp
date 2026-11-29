@@ -80,7 +80,7 @@ std::atomic<int> g_used{0};
 std::atomic<uint64_t> g_dropped{0}, g_kept_writable{0};   // writes dropped by a redirect; granules made writable past kDropLimit
 std::atomic<uint64_t> g_faults{0};
 std::atomic<bool> g_on{false};
-bool g_eden = false;   // [memory] unmapped_eden: Eden's rules at every address (see unmapped_install)
+std::atomic<bool> g_eden{false};   // [memory] unmapped_eden: Eden's rules at every address (see unmapped_install)
 void* g_veh = nullptr;
 
 // ---- one-instruction base-register redirect (null page area and host reservations) ----
@@ -322,10 +322,15 @@ struct Redirect {
     bool active = false;
     int reg = -1;
     bool keep = false;   // the instruction loads into the base register: keep what it wrote
+    bool masked = false; // pointed at a tagged address's low 48 bits (real memory), not at the zero block
     DWORD64 orig = 0;
     uint64_t rip = 0;
 };
 thread_local Redirect t_redirect;
+// The instruction of a masked redirect that faulted again at its masked address (an aligned-only access, say a movaps whose low 48
+// bits are misaligned, or one running off the end of the guest's memory): it is not answered a second time, so it crashes as before
+// instead of being redirected to the same place forever.
+thread_local uint64_t t_refused_rip = 0;
 
 void wipe_sink() { std::memset(t_sink + kSinkHalf - kSinkWipe, 0, 2 * kSinkWipe); }
 
@@ -353,7 +358,7 @@ LONG redirect(EXCEPTION_POINTERS* ep, uint64_t addr, bool write, uint64_t to = 0
     if (t_redirect.active || !in_lifted_code(rip)) return EXCEPTION_CONTINUE_SEARCH;
     if (!to && addr >= kLow && vm_query(addr & ~uint64_t(0xfff)).state != kMemFree) return EXCEPTION_CONTINUE_SEARCH;   // the guest's own
     const Operand o = decode_operand(reinterpret_cast<const uint8_t*>(rip));
-    DWORD64* r = o.base >= 0 && (!o.cx16 || g_eden) ? context_register(c, o.base) : nullptr;
+    DWORD64* r = o.base >= 0 && (!o.cx16 || g_eden.load(std::memory_order_relaxed)) && rip != t_refused_rip ? context_register(c, o.base) : nullptr;
     if (!r) return EXCEPTION_CONTINUE_SEARCH;
     if (!t_sink) {
         // top down: away from the low addresses broken mod offsets point at (and the guest might map)
@@ -364,6 +369,7 @@ LONG redirect(EXCEPTION_POINTERS* ep, uint64_t addr, bool write, uint64_t to = 0
     t_redirect.active = true;
     t_redirect.reg = o.base;
     t_redirect.keep = keeps_base(o);
+    t_redirect.masked = to != 0;
     t_redirect.orig = *r;
     t_redirect.rip = rip;
     *r = *r + (target - addr);   // the operand's address becomes the block's middle (± the access width)
@@ -408,7 +414,7 @@ LONG high_fault(EXCEPTION_POINTERS* ep, uint64_t addr, bool write) {
     if (addr != ~uint64_t(0)) return redirect(ep, addr, write);
     const CONTEXT* c = ep->ContextRecord;
     const uint64_t rip = static_cast<uint64_t>(c->Rip);
-    if (t_redirect.active || !in_lifted_code(rip)) return EXCEPTION_CONTINUE_SEARCH;
+    if (t_redirect.active || rip == t_refused_rip || !in_lifted_code(rip)) return EXCEPTION_CONTINUE_SEARCH;
     const Operand o = decode_operand(reinterpret_cast<const uint8_t*>(rip));
     if (o.base < 0) return EXCEPTION_CONTINUE_SEARCH;
     uint64_t regs[16];
@@ -441,6 +447,7 @@ void abandon_redirect(EXCEPTION_POINTERS* ep) {
     if (static_cast<uint64_t>(c->Rip) == t.rip) {
         if (DWORD64* r = context_register(c, t.reg)) *r = t.orig;
         c->EFlags &= ~DWORD(0x100);
+        if (t.masked) t_refused_rip = t.rip;   // faulted at the masked address: don't answer it again
     }
     t.active = false;
     wipe_sink();
@@ -488,7 +495,7 @@ bool wait_mapped(uint64_t granule) {
 constexpr uint32_t kDropLimit = 20000;
 std::atomic<uint32_t> g_drops[kHigh / kGranule];
 // [memory] unmapped_eden: never (Eden drops every such write, however often).
-bool drop_ok(uint64_t granule) { return g_eden || g_drops[granule / kGranule].fetch_add(1, std::memory_order_relaxed) < kDropLimit; }
+bool drop_ok(uint64_t granule) { return g_eden.load(std::memory_order_relaxed) || g_drops[granule / kGranule].fetch_add(1, std::memory_order_relaxed) < kDropLimit; }
 
 LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
     const EXCEPTION_RECORD* er = ep->ExceptionRecord;
@@ -499,7 +506,7 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
     const ULONG_PTR kind = er->ExceptionInformation[0];   // 0 read, 1 write, 8 execute
     const uint64_t addr = er->ExceptionInformation[1];
     if ((kind != 0 && kind != 1) || !kernel::current_ctx()) return EXCEPTION_CONTINUE_SEARCH;
-    if (addr >= kHigh) return g_eden ? high_fault(ep, addr, kind == 1) : EXCEPTION_CONTINUE_SEARCH;
+    if (addr >= kHigh) return g_eden.load(std::memory_order_relaxed) ? high_fault(ep, addr, kind == 1) : EXCEPTION_CONTINUE_SEARCH;
     if (addr < kLow) return redirect(ep, addr, kind == 1);   // the null page area can't be mapped
     const uint64_t granule = addr & ~(kGranule - 1);
     MEMORY_BASIC_INFORMATION mbi{};
@@ -566,7 +573,7 @@ void log_entry(const Entry& e) {
     NXLOG_W(kTag, "unmapped %s at 0x%llx (guest function f_%llx): answered as the emulators do, %s ([memory] unmapped_access = zero; "
             "a broken mod table is the usual cause)", e.write ? "write" : "read", static_cast<unsigned long long>(e.addr),
             static_cast<unsigned long long>(fn),
-            e.masked     ? "read at its low 48 bits, which the guest has mapped, as Eden does ([memory] unmapped_eden; logged once)"
+            e.masked     ? "accessed at its low 48 bits, which the guest has mapped, as Eden does ([memory] unmapped_eden; logged once)"
             : e.redirected ? (e.write ? "the write is dropped (that instruction is pointed at scratch zeros each time; logged once)"
                                       : "it reads 0 (that instruction is pointed at zeros each time; logged once)")
             : e.write    ? "the write kept in zeroed memory mapped there"
@@ -624,7 +631,11 @@ void log_thread() {
 }  // namespace
 
 int unmapped_base_register_for_test(const uint8_t* code) { return decode_operand(code).base; }
-void unmapped_set_eden_for_test(bool on) { g_eden = on; }
+void unmapped_set_eden_for_test(bool on) { g_eden.store(on, std::memory_order_relaxed); }
+bool unmapped_knows_lifted_for_test(uint64_t host_fn) {
+    const std::vector<uint64_t>* v = g_lifted.load(std::memory_order_acquire);
+    return v && std::binary_search(v->begin(), v->end(), host_fn);
+}
 bool unmapped_effective_address_for_test(const uint8_t* code, const uint64_t regs[16], uint64_t* ea) {
     return effective_address(decode_operand(code), regs, *ea);
 }
@@ -670,10 +681,10 @@ void unmapped_install() {
         NXLOG_W(kTag, "unmapped guest accesses: no exception handler: they crash");
         return;
     }
-    g_eden = config_get_bool("memory", "unmapped_eden", false);
+    g_eden.store(config_get_bool("memory", "unmapped_eden", false), std::memory_order_relaxed);
     g_on.store(true, std::memory_order_relaxed);
     std::thread(log_thread).detach();
-    if (g_eden)
+    if (g_eden.load(std::memory_order_relaxed))
         NXLOG_I(kTag, "unmapped guest accesses read 0 and writes are dropped at every address, tagged addresses masked to 48 bits, "
                 "as on Eden ([memory] unmapped_eden = true)");
     else
