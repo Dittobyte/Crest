@@ -18,10 +18,15 @@ export async function render(el, ctx) {
   let error = '';
   let preview = null; // an inspected source waiting for Install (mod_install.rs)
   let setupNeeded = false;
+  // Setup's state: code patches and hooks (.ips, .pchtxt, .sites) only reach the game when Setup builds it again, so a mod that has
+  // them shows "Needs a build" while the build is not current, and the build can be started from here (the same Setup run).
+  let setup = await api('setup_status').catch(() => null);
+  let building = setup && setup.progress && setup.progress.state === 'running' ? setup.progress : null;
 
   async function load() {
     try {
       snap = await api('mods_list');
+      setup = await api('setup_status').catch(() => setup);
       error = '';
     } catch (e) {
       error = errText(e);
@@ -29,7 +34,9 @@ export async function render(el, ctx) {
   }
 
   const running = () => status.state === 'running' || status.state === 'building';
-  const locked = () => running() || busy;
+  const locked = () => running() || busy || !!building;
+  const buildCurrent = () => !setup || setup.complete;
+  const needsBuild = (m) => (m.patches || m.sites) && !m.off_by_name && m.exefs_on && !buildCurrent();
   const short = (folder) => {
     const m = snap.mods.find((x) => x.folder === folder);
     return m ? m.name : folder;
@@ -42,6 +49,7 @@ export async function render(el, ctx) {
     if (m.patches) chips.push(`<span class="chip ${m.exefs_on && !m.off_by_name ? 'ok' : ''}">${icon('file-code')}${esc(t(m.patches === 1 ? 'mods.partPatch' : 'mods.partPatches', { count: m.patches }))}</span>`);
     if (m.dlls) chips.push(`<span class="chip ${m.exefs_on && !m.off_by_name && snap.dll_mods ? 'ok' : 'warn'}">${icon('plug')}${esc(t('mods.partDll'))}</span>`);
     if (m.sites) chips.push(`<span class="chip">${esc(t('mods.partSites'))}</span>`);
+    if (needsBuild(m)) chips.push(`<span class="chip warn">${icon('hammer')}${esc(t('mods.needsBuild'))}</span>`);
     return chips.join('');
   }
 
@@ -74,6 +82,21 @@ export async function render(el, ctx) {
           <button class="btn quiet" data-act="delete" ${dis}>${icon('trash-2')}${esc(t('mods.delete'))}</button>
         </div>
       </div>`;
+  }
+
+  // Code patches and hooks are compiled into ObeliskChamber.exe by Setup: the banner says so and runs that build here.
+  function buildBanner() {
+    if (building) {
+      const pct = building.total ? Math.floor((100 * building.done) / building.total) : null;
+      return `<div class="card"><h2>${icon('hammer')}${esc(t('mods.building'))}</h2><p class="dim">${esc(building.message || '')}</p>
+        <progress max="100" ${pct === null ? '' : `value="${pct}"`}></progress></div>`;
+    }
+    const need = snap.mods.filter(needsBuild);
+    if (!need.length && !setupNeeded) return '';
+    if (buildCurrent() && !setupNeeded) return '';
+    return `<div class="banner warn">${icon('hammer')}<div><strong>${esc(t('mods.buildNeeded'))}</strong> ${esc(t('mods.buildNeededRest', { list: need.map((m) => m.name).join(', ') }))}</div>
+      <span class="row"><button class="btn primary" id="mods-build" ${running() || busy ? 'disabled' : ''}>${icon('hammer')}${esc(t('mods.buildNow'))}</button>
+      <button class="btn quiet" id="mods-to-setup">${esc(t('mods.openSetup'))}</button></span></div>`;
   }
 
   function installCard() {
@@ -194,7 +217,7 @@ export async function render(el, ctx) {
           ${patches ? `<div class="banner info">${icon('hammer')}<div>${esc(t('mods.patchesNote'))}</div></div>` : ''}
           ${snap.mods.some((m) => m.dlls) && !snap.dll_mods ? `<div class="banner warn">${icon('plug')}<div>${esc(t('mods.dllOff'))}</div></div>` : ''}
         </div>
-        ${setupNeeded ? `<div class="banner warn">${icon('hammer')}<div>${esc(t('mods.setupNeeded'))}</div><button class="btn" id="mods-to-setup">${icon('hammer')}${esc(t('mods.openSetup'))}</button></div>` : ''}
+        ${buildBanner()}
         ${installCard()}
         ${clashesCard()}
         ${snap.mods.length ? modCards(tops) : `<div class="card"><p class="dim">${esc(t('mods.none', { dir: snap.mods_dir }))}</p></div>`}
@@ -222,6 +245,15 @@ export async function render(el, ctx) {
     el.querySelector('#mods-add-archive')?.addEventListener('click', () => addFrom('archive'));
     el.querySelector('#mods-add-folder')?.addEventListener('click', () => addFrom('folder'));
     el.querySelector('#mods-to-setup')?.addEventListener('click', () => ctx.go('setup'));
+    el.querySelector('#mods-build')?.addEventListener('click', async () => {
+      try {
+        await api('start_setup');
+        building = { state: 'running', message: t('mods.buildStarting'), done: 0, total: 0 };
+      } catch (e) {
+        toast(errText(e), 'error');
+      }
+      draw();
+    });
     el.querySelector('#install-go')?.addEventListener('click', installNow);
     el.querySelectorAll('[data-pick]').forEach((c) => c.addEventListener('change', () => c.closest('.install-pick')?.classList.toggle('mod-off', !c.checked)));
     el.querySelector('#install-win')?.addEventListener('change', (e) => {
@@ -264,6 +296,21 @@ export async function render(el, ctx) {
       );
     });
   }
+
+  // the Setup run started here (or on the Setup page) reports its progress; at its end the page is read again
+  ctx.onSetup(async (p) => {
+    if (p.state === 'running') {
+      building = p;
+      return draw();
+    }
+    building = null;
+    if (p.state === 'done') {
+      setupNeeded = false;
+      toast(t('mods.buildDone'), 'ok');
+    } else if (p.state === 'error') toast(p.message || t('mods.buildFailed'), 'error');
+    await load();
+    draw();
+  });
 
   ctx.onStatus(async (s) => {
     const was = running();
