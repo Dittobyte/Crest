@@ -26,7 +26,7 @@ const MAX_NAME: usize = 100;
 const STAGE_PREFIX: &str = ".oc-install-";
 const MAX_DEPTH: usize = 5;
 /// Files next to romfs/ and exefs/ that belong to the mod and are copied with it.
-const COMPANIONS: &[&str] = &["mod.json", "mod.ini", "thumb.png", "thumb.jpg", "thumb.jpeg", "thumb.webp", "readme.txt", "readme.md", "README.txt", "README.md"];
+const COMPANIONS: &[&str] = &["mod.json", "mod.ini", "source.json", "thumb.png", "thumb.jpg", "thumb.jpeg", "thumb.webp", "readme.txt", "readme.md", "README.txt", "README.md"];
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -35,6 +35,28 @@ struct Session {
     root: PathBuf,
     /// The staging folder to remove afterwards (archives only).
     staging: Option<PathBuf>,
+    /// A download from the Browse tab (mod_browse.rs): what to write into the installed mod, and the download folder to remove.
+    remote: Option<Remote>,
+}
+
+/// What the Browse tab knows about a downloaded mod: written into each installed mod as mod.json (when the mod has none),
+/// source.json (where it came from, for "update available") and its thumbnail (when it has none).
+pub struct Remote {
+    pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub source: serde_json::Value,
+    pub thumb: Option<PathBuf>,
+    pub download_dir: PathBuf,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(r) = &self.remote {
+            let _ = fs::remove_dir_all(&r.download_dir);
+        }
+    }
 }
 
 static SESSIONS: Mutex<Option<HashMap<String, Session>>> = Mutex::new(None);
@@ -317,6 +339,20 @@ fn clean_stale(mods_dir: &Path) {
 /// Looks into an archive or a folder and lists the mods in it. An archive is unpacked into mods/.oc-install-N/ (the runtime skips
 /// hidden folders), which stays until install or cancel.
 pub fn inspect(mods_dir: &Path, source: &Path) -> Result<Preview, String> {
+    inspect_with(mods_dir, source, None)
+}
+
+/// inspect() of an archive the Browse tab downloaded; its download folder goes when the session ends (or now, on an error).
+pub fn inspect_remote(mods_dir: &Path, archive: &Path, remote: Remote) -> Result<Preview, String> {
+    let dl = remote.download_dir.clone();
+    let r = inspect_with(mods_dir, archive, Some(remote));
+    if r.is_err() {
+        let _ = fs::remove_dir_all(dl);
+    }
+    r
+}
+
+fn inspect_with(mods_dir: &Path, source: &Path, remote: Option<Remote>) -> Result<Preview, String> {
     let _g = crate::mods::write_lock();
     fs::create_dir_all(mods_dir).map_err(|e| format!("Could not create the mods folder: {e}"))?;
     clean_stale(mods_dir);
@@ -383,7 +419,20 @@ pub fn inspect(mods_dir: &Path, source: &Path) -> Result<Preview, String> {
         });
     }
     let session = format!("s{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    with_sessions(|s| s.insert(session.clone(), Session { root, staging }));
+    // a download holding a single mod takes the name it has on its page (over its mod.json's), so the same mod downloaded again
+    // finds and replaces the folder it was installed to
+    if let Some(r) = &remote {
+        if candidates.len() == 1 && !candidates[0].exists {
+            let plain = clean_name(&r.name);
+            if let Some((_, n)) = installed.iter().find(|(p, _)| *p == plain.to_ascii_lowercase()) {
+                candidates[0].name = n.clone();
+                candidates[0].exists = true;
+            } else {
+                candidates[0].name = plain;
+            }
+        }
+    }
+    with_sessions(|s| s.insert(session.clone(), Session { root, staging, remote }));
     Ok(Preview { session, source: source.to_string_lossy().into_owned(), candidates })
 }
 
@@ -393,8 +442,9 @@ pub fn cancel(session: &str) {
 }
 
 fn cancel_locked(session: &str) {
-    if let Some(s) = with_sessions(|m| m.remove(session)) {
-        if let Some(st) = s.staging {
+    if let Some(mut s) = with_sessions(|m| m.remove(session)) {
+        // Session has a Drop (it removes a download's folder), so the staging folder is taken out, not moved out
+        if let Some(st) = s.staging.take() {
             let _ = fs::remove_dir_all(st);
         }
     }
@@ -460,7 +510,19 @@ fn install_one(mods_dir: &Path, src: &Path, name: &str) -> Result<(), String> {
 /// Installs the picked mods of a session under the names given, then ends the session.
 pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Installed, String> {
     let _g = crate::mods::write_lock();
-    let root = with_sessions(|m| m.get(session).map(|s| s.root.clone())).ok_or("That install was cancelled or has finished: look into the source again.")?;
+    let (root, meta) = with_sessions(|m| {
+        m.get(session).map(|s| {
+            let meta = s.remote.as_ref().map(|r| {
+                let mut j = serde_json::json!({ "name": r.name });
+                if let Some(v) = &r.version { j["version"] = v.clone().into(); }
+                if let Some(v) = &r.author { j["author"] = v.clone().into(); }
+                if let Some(v) = &r.description { j["description"] = v.clone().into(); }
+                (j, r.source.clone(), r.thumb.clone())
+            });
+            (s.root.clone(), meta)
+        })
+    })
+    .ok_or("That install was cancelled or has finished: look into the source again.")?;
     let mut names = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in picks {
@@ -482,6 +544,19 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
         }
         needs_setup |= stats(src).2 > 0;
         install_one(mods_dir, src, name).map_err(|e| if done.is_empty() { e } else { format!("{e} ({} installed before it)", done.len()) })?;
+        if let Some((manifest, source, thumb)) = &meta {
+            let dir = mods_dir.join(name);
+            if !dir.join("mod.json").exists() {
+                let _ = fs::write(dir.join("mod.json"), serde_json::to_vec_pretty(manifest).unwrap_or_default());
+            }
+            let _ = fs::write(dir.join("source.json"), serde_json::to_vec_pretty(source).unwrap_or_default());
+            let has_thumb = ["png", "jpg", "jpeg", "webp"].iter().any(|e| dir.join(format!("thumb.{e}")).exists());
+            if let (false, Some(t)) = (has_thumb, thumb) {
+                if let Some(n) = t.file_name() {
+                    let _ = fs::copy(t, dir.join(n));
+                }
+            }
+        }
         done.push(name.clone());
     }
     cancel_locked(session);

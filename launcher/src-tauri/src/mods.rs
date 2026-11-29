@@ -59,6 +59,10 @@ pub struct ModEntry {
     pub sites: u32,
     pub romfs_files: u64,
     pub bytes: u64,
+    /// Installed from the Browse tab (source.json): the GameBanana mod, its page, and the date of the version installed.
+    pub gamebanana_id: Option<String>,
+    pub page_url: Option<String>,
+    pub source_updated: Option<u64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -352,6 +356,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
         if has_exefs {
             walk(&f.dir.join("exefs"), "", &mut files, &mut bytes, None);
         }
+        let source: serde_json::Value = fs::read(f.dir.join("source.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let leaf = f.folder.rsplit('/').next().unwrap_or(&f.folder);
         let leaf = leaf.trim_start_matches(['-', '_']);
         let name = manifest.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| strip_order_prefix(leaf).to_string());
@@ -373,6 +378,9 @@ pub fn list(game_dir: &Path) -> Snapshot {
             sites,
             romfs_files,
             bytes,
+            gamebanana_id: source.get("gamebanana_id").and_then(|v| v.as_str()).map(String::from),
+            page_url: source.get("page_url").and_then(|v| v.as_str()).filter(|u| u.starts_with("https://")).map(String::from),
+            source_updated: source.get("updated_at").and_then(|v| v.as_u64()),
             folder: f.folder,
         });
         romfs_of.push(if has_romfs && romfs_on && !f.off_by_name { paths } else { Vec::new() });

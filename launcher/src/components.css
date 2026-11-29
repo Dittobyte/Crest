@@ -466,3 +466,11 @@ body[data-screen="title"] .page > p.faint { font-size: var(--font-size-xs); marg
 .install-name { display: flex; flex-direction: column; gap: var(--space-2); flex: 1 1 auto; min-width: 0; }
 .install-name input[type="text"] { width: 100%; }
 .install-pick.mod-off { opacity: 0.55; }
+/* the Browse tab (pages/mods.js) */
+.browse-bar > input[type="text"] { flex: 2 1 240px; }
+.browse-bar > select { flex: 0 1 180px; }
+.browse-file { align-items: flex-start; gap: var(--space-4); }
+.browse-file progress { width: 100%; }
+.mod-long { margin: 0; white-space: pre-line; max-height: 18em; overflow-y: auto; }
+.mod-shots { display: flex; gap: var(--space-2); overflow-x: auto; padding-bottom: var(--space-1); }
+.mod-shots img { flex: 0 0 auto; height: 150px; border: 1px solid var(--color-border); }
