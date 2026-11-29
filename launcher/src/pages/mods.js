@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
 
@@ -6,7 +7,16 @@ import { t } from '../i18n.js';
  * and what a player can change: a part on or off (the mod's mod.ini, as the game's Mods menu writes it), which mod wins (the folders
  * are renamed NN-name, the order Eden uses too), delete, open the folder.
  * Layout and features after metrist38/fefw-recomp #272 (launcher mod manager, GPL-3), in this launcher's look and with the game's rules.
+ * The Browse tab (off unless Settings > Launcher > Browse mods is on) after metrist38/fefw-recomp #275, #289 and #291 (mod browser,
+ * GPL-3): GameBanana, plus a mod list of the player's choosing; a download goes through the same install panel as an archive.
  */
+
+// one listener for the session; the page being shown sets the handler
+let downloadHandler = null;
+listen('mods-download', (ev) => downloadHandler && downloadHandler(ev.payload));
+const SORTS = ['likes', 'downloads', 'updated', 'newest'];
+const day = (s) => (s ? new Date(s * 1000).toLocaleDateString() : '');
+const count = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 
 const size = (b) =>
   b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`;
@@ -22,6 +32,15 @@ export async function render(el, ctx) {
   // them shows "Needs a build" while the build is not current, and the build can be started from here (the same Setup run).
   let setup = await api('setup_status').catch(() => null);
   let building = setup && setup.progress && setup.progress.state === 'running' ? setup.progress : null;
+  const cfg = await api('get_config').catch(() => ({}));
+  const browseOn = !!cfg.mods_browse;
+  const registry = !!(cfg.mods_registry || '').trim();
+  let tab = 0; // 0 installed, 1 browse
+  let previewFrom = ''; // the mod a downloaded preview came from (its source is a temporary folder)
+  // the Browse tab: one list of results, and the details of one mod over it
+  const br = { source: registry ? 'all' : 'gamebanana', sort: 'likes', query: '', items: [], page: 0, more: false, loading: false, loaded: false, regErr: '', gbErr: '' };
+  let detail = null; // { item, data, loading, error }
+  let dl = null; // { file_id, done, total } while a file downloads
 
   async function load() {
     try {
@@ -124,7 +143,7 @@ export async function render(el, ctx) {
     return `
       <div class="card install-card">
         <h2>${icon('download')}${esc(t('mods.installTitle'))}</h2>
-        <div class="path">${esc(preview.source)}</div>
+        <div class="path">${esc(previewFrom || preview.source)}</div>
         <p class="dim">${esc(t(preview.candidates.length === 1 ? 'mods.installFoundOne' : 'mods.installFoundMany', { count: preview.candidates.length }))}</p>
         <div class="fields">${rows}</div>
         <div class="field" data-help="${esc(t('mods.installWinHint'))}"><label class="name">${esc(t('mods.installWin'))}</label><div class="control"><label class="switch"><input type="checkbox" id="install-win">${esc(t('common.off'))}</label></div></div>
@@ -140,6 +159,7 @@ export async function render(el, ctx) {
     draw();
     try {
       preview = await api('mods_inspect', { path });
+      previewFrom = '';
     } catch (e) {
       toast(errText(e), 'error');
     }
@@ -163,6 +183,7 @@ export async function render(el, ctx) {
       if (r.note) toast(r.note, 'error');
       if (r.needs_setup) setupNeeded = true;
       preview = null;
+      previewFrom = '';
     } catch (e) {
       toast(errText(e), 'error');
     }
@@ -204,11 +225,32 @@ export async function render(el, ctx) {
       return;
     }
     const tops = snap.mods.filter((m) => m.top_level).map((m) => m.folder);
-    const patches = snap.mods.some((m) => m.patches || m.sites);
     el.innerHTML = `
       <div class="page">
+        ${browseOn ? tabsBar() : ''}
         ${error ? `<div class="banner danger">${icon('circle-x')}<div>${esc(error)}</div></div>` : ''}
         ${running() ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('mods.gameRunning'))}</div></div>` : ''}
+        ${tab === 1 ? browseView() : installedView(tops)}
+      </div>`;
+    refreshIcons();
+    wire(tops);
+    if (tab === 1) wireBrowse();
+  }
+
+  function tabsBar() {
+    const names = [t('mods.tabInstalled'), t('mods.tabBrowse')];
+    return `<div class="tabs">
+      <button class="turn" tabindex="-1" data-turn="-1" aria-hidden="true">« <span class="key kbd">Q</span><span class="key pad">L</span></button>
+      <div class="tablist" role="tablist">${names
+        .map((n, i) => `<button class="tab ${i === tab ? 'active' : ''}" role="tab" tabindex="-1" data-tab="${i}" aria-selected="${i === tab}">${esc(n)}</button>`)
+        .join('')}</div>
+      <button class="turn" tabindex="-1" data-turn="1" aria-hidden="true"><span class="key kbd">E</span><span class="key pad">R</span> »</button>
+    </div>`;
+  }
+
+  function installedView(tops) {
+    const patches = snap.mods.some((m) => m.patches || m.sites);
+    return `
         ${snap.recovered ? `<div class="banner ok">${icon('circle-check')}<div>${esc(t('mods.recovered', { count: snap.recovered }))}</div></div>` : ''}
         <div class="card">
           <h2>${icon('package')}${esc(t('mods.title'))}<span class="grow"></span>
@@ -223,10 +265,203 @@ export async function render(el, ctx) {
         ${buildBanner()}
         ${installCard()}
         ${clashesCard()}
-        ${snap.mods.length ? modCards(tops) : `<div class="card"><p class="dim">${esc(t('mods.none', { dir: snap.mods_dir }))}</p></div>`}
+        ${snap.mods.length ? modCards(tops) : `<div class="card"><p class="dim">${esc(t('mods.none', { dir: snap.mods_dir }))}</p></div>`}`;
+  }
+
+  // ---- Browse ----
+
+  const gbId = (i) => i.gamebanana_id || (i.source === 'gamebanana' ? i.id : null);
+  const keyOf = (i) => (gbId(i) ? `gb:${gbId(i)}` : `${i.source}:${i.id}`);
+  // an installed mod that came from this item: same GameBanana id, or the same page
+  const installedOf = (i) => snap.mods.find((m) => (gbId(i) && m.gamebanana_id === gbId(i)) || (m.page_url && m.page_url === i.page_url));
+  const newer = (i, m) => m && m.source_updated && i.updated_at > m.source_updated;
+
+  function itemChips(i) {
+    const m = installedOf(i);
+    const chips = [];
+    if (i.source === 'registry') chips.push(`<span class="chip ok">${icon('star')}${esc(t('mods.featured'))}</span>`);
+    if (m) chips.push(newer(i, m) ? `<span class="chip warn">${icon('refresh-cw')}${esc(t('mods.updateAvailable'))}</span>` : `<span class="chip ok">${icon('circle-check')}${esc(t('mods.isInstalled'))}</span>`);
+    if (i.category) chips.push(`<span class="chip">${esc(i.category)}</span>`);
+    if (i.likes) chips.push(`<span class="chip">${icon('heart')}${esc(count(i.likes))}</span>`);
+    if (i.downloads) chips.push(`<span class="chip">${icon('download')}${esc(count(i.downloads))}</span>`);
+    return chips.join('');
+  }
+
+  function browseCard(i, n) {
+    const meta = [i.author, i.version ? `v${i.version}` : '', day(i.updated_at)].filter(Boolean).map(esc).join(' · ');
+    return `
+      <div class="card mod-card">
+        <div class="mod-head">
+          ${i.thumbnail_url ? `<img class="mod-thumb" src="${esc(i.thumbnail_url)}" alt="" loading="lazy">` : `<div class="mod-thumb none">${icon('package')}</div>`}
+          <div class="mod-title">
+            <h3>${esc(i.name)}</h3>
+            <div class="chips">${itemChips(i)}</div>
+            <div class="faint mod-meta">${meta}</div>
+            ${i.summary ? `<p class="dim mod-desc">${esc(i.summary)}</p>` : ''}
+          </div>
+        </div>
+        <div class="row wrap"><button class="btn" data-browse="${n}">${icon('info')}${esc(t('mods.details'))}</button></div>
       </div>`;
-    refreshIcons();
-    wire(tops);
+  }
+
+  function browseView() {
+    if (detail) return detailView();
+    const sources = registry ? ['all', 'registry', 'gamebanana'] : ['gamebanana'];
+    const errs = [br.regErr && t('mods.registryError', { error: br.regErr }), br.gbErr && t('mods.gamebananaError', { error: br.gbErr })].filter(Boolean);
+    return `
+      <div class="banner warn">${icon('triangle-alert')}<div>${esc(t('mods.browseCompat'))}</div></div>
+      <div class="card">
+        <h2>${icon('globe')}${esc(t('mods.browseTitle'))}</h2>
+        <div class="row wrap browse-bar">
+          <input type="text" id="browse-q" enterkeyhint="search" maxlength="100" value="${esc(br.query)}" placeholder="${esc(t('mods.searchPlaceholder'))}" aria-label="${esc(t('mods.search'))}">
+          <button class="btn primary" id="browse-go" ${br.loading ? 'disabled' : ''}>${icon('search')}${esc(t('mods.search'))}</button>
+          <select id="browse-sort" aria-label="${esc(t('mods.sort'))}">${SORTS.map((s) => `<option value="${s}" ${s === br.sort ? 'selected' : ''}>${esc(t(`mods.sort.${s}`))}</option>`).join('')}</select>
+          ${sources.length > 1 ? `<select id="browse-source" aria-label="${esc(t('mods.source'))}">${sources.map((s) => `<option value="${s}" ${s === br.source ? 'selected' : ''}>${esc(t(`mods.source.${s}`))}</option>`).join('')}</select>` : ''}
+        </div>
+      </div>
+      ${errs.map((e) => `<div class="banner danger">${icon('wifi-off')}<div>${esc(e)}</div></div>`).join('')}
+      ${br.items.map(browseCard).join('')}
+      ${br.loading ? `<p class="dim">${icon('loader-circle', 'spin')}${esc(t('mods.browseLoading'))}</p>` : ''}
+      ${!br.loading && br.loaded && !br.items.length && !errs.length ? `<div class="card"><p class="dim">${esc(t('mods.browseNone'))}</p></div>` : ''}
+      ${!br.loading && (br.more || (br.gbErr && br.page > 0)) ? `<div class="row"><button class="btn" id="browse-more">${icon('chevrons-down')}${esc(t(br.gbErr ? 'mods.browseRetry' : 'mods.browseMore'))}</button></div>` : ''}`;
+  }
+
+  function detailView() {
+    const i = detail.item;
+    const d = detail.data;
+    const m = installedOf(i);
+    const blocked = locked() || !!preview;
+    const files = d
+      ? d.files
+          .map(
+            (f) => `<div class="field browse-file">
+              <div class="install-name"><strong>${esc(f.name)}</strong>
+                <div class="faint mod-meta">${[size(f.size_bytes || 0), day(f.added_at)].filter(Boolean).map(esc).join(' · ')}</div>
+                ${f.description ? `<p class="dim mod-desc">${esc(f.description)}</p>` : ''}
+                ${dl && dl.file_id === f.id ? `<progress id="dl-progress" max="100" ${dl.total ? `value="${Math.floor((100 * dl.done) / dl.total)}"` : ''}></progress>` : ''}</div>
+              <div class="control"><button class="btn primary" data-file="${esc(f.id)}" ${blocked || dl ? 'disabled' : ''}>${icon('download')}${esc(t(m ? 'mods.downloadReplace' : 'mods.downloadInstall'))}</button></div>
+            </div>`,
+          )
+          .join('')
+      : '';
+    return `
+      <div class="row"><button class="btn quiet" id="browse-back" ${dl ? 'disabled' : ''}>${icon('arrow-left')}${esc(t('mods.back'))}</button></div>
+      <div class="card mod-card">
+        <div class="mod-head">
+          ${i.thumbnail_url ? `<img class="mod-thumb" src="${esc(i.thumbnail_url)}" alt="">` : `<div class="mod-thumb none">${icon('package')}</div>`}
+          <div class="mod-title">
+            <h3>${esc(i.name)}</h3>
+            <div class="chips">${itemChips(i)}</div>
+            <div class="faint mod-meta">${[i.author, i.version ? `v${i.version}` : '', day(i.updated_at)].filter(Boolean).map(esc).join(' · ')}</div>
+          </div>
+        </div>
+        <div class="row wrap">${i.page_url ? `<button class="btn quiet" id="browse-page">${icon('external-link')}${esc(t('mods.openPage'))}</button>` : ''}</div>
+        ${detail.loading ? `<p class="dim">${icon('loader-circle', 'spin')}${esc(t('mods.browseLoading'))}</p>` : ''}
+        ${detail.error ? `<div class="banner danger">${icon('circle-x')}<div>${esc(detail.error)}</div></div>` : ''}
+        ${d && d.description ? `<p class="mod-long">${esc(d.description)}</p>` : ''}
+        ${d && d.screenshots.length ? `<div class="mod-shots">${d.screenshots.map((u) => `<img src="${esc(u)}" alt="" loading="lazy">`).join('')}</div>` : ''}
+      </div>
+      ${
+        d
+          ? `<div class="card"><h2>${icon('file-archive')}${esc(t('mods.filesTitle'))}</h2>
+              ${preview ? `<div class="banner info">${icon('info')}<div>${esc(t('mods.installPending'))}</div></div>` : ''}
+              <p class="dim">${esc(t('mods.downloadNote'))}</p>
+              <div class="fields">${files || `<p class="dim">${esc(t('mods.noFiles'))}</p>`}</div></div>`
+          : ''
+      }`;
+  }
+
+  async function fetchPage(next) {
+    br.loading = true;
+    draw();
+    const page = next ? br.page + 1 : 1;
+    try {
+      const r = await api('mods_browse', { source: br.source, sort: br.sort, query: br.query, page });
+      // later GameBanana pages can repeat a mod (the list moves) or a featured one: keep the first
+      const seen = new Set(next ? br.items.map(keyOf) : []);
+      const fresh = r.items.filter((i) => !seen.has(keyOf(i)) && seen.add(keyOf(i)));
+      br.items = next ? [...br.items, ...fresh] : fresh;
+      br.more = r.has_more;
+      br.regErr = r.registry_error || '';
+      br.gbErr = r.gamebanana_error || '';
+      if (!r.gamebanana_error) br.page = page;
+    } catch (e) {
+      br.gbErr = errText(e);
+    }
+    br.loading = false;
+    br.loaded = true;
+    draw();
+  }
+
+  async function openDetail(i) {
+    detail = { item: i, data: null, loading: true, error: '' };
+    draw();
+    try {
+      detail.data = await api('mods_browse_detail', { source: i.source, id: i.id });
+    } catch (e) {
+      detail.error = errText(e);
+    }
+    if (detail && detail.item === i) detail.loading = false;
+    draw();
+  }
+
+  async function download(f) {
+    const item = detail.item;
+    dl = { file_id: f.id, done: 0, total: f.size_bytes || 0 };
+    busy = true;
+    draw();
+    try {
+      preview = await api('mods_download', { item, file: f });
+      previewFrom = item.name;
+      tab = 0; // the install panel is on the Installed tab
+      ctx.help(t('mods.help'));
+    } catch (e) {
+      toast(errText(e), 'error');
+    }
+    dl = null;
+    busy = false;
+    draw();
+  }
+
+  downloadHandler = (p) => {
+    if (!dl || p.file_id !== dl.file_id) return;
+    dl.done = p.done;
+    if (p.total) dl.total = p.total;
+    const bar = el.querySelector('#dl-progress');
+    if (bar && dl.total) bar.value = Math.floor((100 * dl.done) / dl.total);
+  };
+
+  function wireBrowse() {
+    const q = el.querySelector('#browse-q');
+    const search = () => {
+      br.query = q ? q.value.trim() : '';
+      fetchPage(false);
+    };
+    el.querySelector('#browse-go')?.addEventListener('click', search);
+    q?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') search();
+    });
+    el.querySelector('#browse-sort')?.addEventListener('change', (e) => {
+      br.sort = e.target.value;
+      fetchPage(false);
+    });
+    el.querySelector('#browse-source')?.addEventListener('change', (e) => {
+      br.source = e.target.value;
+      fetchPage(false);
+    });
+    el.querySelector('#browse-more')?.addEventListener('click', () => fetchPage(br.page > 0));
+    el.querySelectorAll('[data-browse]').forEach((b) => b.addEventListener('click', () => openDetail(br.items[Number(b.dataset.browse)])));
+    el.querySelector('#browse-back')?.addEventListener('click', () => {
+      detail = null;
+      draw();
+    });
+    el.querySelector('#browse-page')?.addEventListener('click', () => api('mods_open_page', { url: detail.item.page_url }).catch((e) => toast(errText(e), 'error')));
+    el.querySelectorAll('[data-file]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const f = detail.data.files.find((x) => x.id === b.dataset.file);
+        if (f) download(f);
+      }),
+    );
   }
 
   async function act(fn, okText) {
@@ -244,6 +479,15 @@ export async function render(el, ctx) {
   }
 
   function wire(tops) {
+    const turnTo = (n) => {
+      if (n === tab || busy) return;
+      tab = n;
+      ctx.help(t(tab === 1 ? 'mods.helpBrowse' : 'mods.help'));
+      draw();
+      if (tab === 1 && !br.loaded && !br.loading) fetchPage(false);
+    };
+    el.querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => turnTo(Number(b.dataset.tab))));
+    el.querySelectorAll('[data-turn]').forEach((b) => b.addEventListener('click', () => turnTo((tab + 1) % 2)));
     el.querySelector('#mods-folder')?.addEventListener('click', () => api('open_mods_dir').catch((e) => toast(errText(e), 'error')));
     el.querySelector('#mods-add-archive')?.addEventListener('click', () => addFrom('archive'));
     el.querySelector('#mods-add-folder')?.addEventListener('click', () => addFrom('folder'));
@@ -265,6 +509,7 @@ export async function render(el, ctx) {
     el.querySelector('#install-cancel')?.addEventListener('click', () => {
       api('mods_cancel_install', { session: preview.session }).catch(() => {});
       preview = null;
+      previewFrom = '';
       draw();
     });
     el.querySelector('#mods-refresh')?.addEventListener('click', async () => {
@@ -326,6 +571,7 @@ export async function render(el, ctx) {
     if (busy) return false; // an install or a look into an archive is running: stay until it ends
     if (preview) api('mods_cancel_install', { session: preview.session }).catch(() => {});
     preview = null;
+    downloadHandler = null;
     return true;
   });
   ctx.help(t('mods.help'));

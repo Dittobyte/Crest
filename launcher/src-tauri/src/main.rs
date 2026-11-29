@@ -7,6 +7,7 @@ mod cpu;
 mod dump;
 mod ini;
 mod locale;
+mod mod_browse;
 mod mod_install;
 mod mods;
 mod nup;
@@ -58,6 +59,10 @@ struct Config {
     pipelines_driver: String,
     /// pipelines::log_stamp of the ObeliskChamber.log a build was last started for (one build per cold session).
     pipelines_cold_log: u64,
+    /// The Mods page's Browse tab (mod_browse.rs: GameBanana, on the player's request). Off unless ticked.
+    mods_browse: bool,
+    /// An https URL of a curated mod list (index.json in the format of metrist38/fefw-mods) shown first in Browse. Empty: none.
+    mods_registry: String,
 }
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -739,6 +744,53 @@ async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, sess
     .map_err(|e| e.to_string())?
 }
 
+fn browse_on(app: &AppHandle) -> Result<Config, String> {
+    let cfg = load_config(app);
+    if !cfg.mods_browse {
+        return Err("Browsing mods is off: turn it on in Settings, Launcher.".into());
+    }
+    Ok(cfg)
+}
+
+/// A page of mods from GameBanana (and the curated list, if set). Sends only the page, the sort and the search text.
+#[tauri::command]
+async fn mods_browse(app: AppHandle, source: String, sort: String, query: String, page: u32) -> Result<mod_browse::BrowsePage, String> {
+    let cfg = browse_on(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mod_browse::browse_mods(&cfg.mods_registry, &source, &sort, &query, page)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mods_browse_detail(app: AppHandle, source: String, id: String) -> Result<mod_browse::BrowseModDetail, String> {
+    let cfg = browse_on(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mod_browse::fetch_mod_detail(&cfg.mods_registry, &source, &id)).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads one file of a mod and looks into it as the installer does ("mods-download" events give the progress); the Mods page then
+/// shows the same install panel as for an archive the player picked.
+#[tauri::command]
+async fn mods_download(app: AppHandle, state: State<'_, Arc<setup::Shared>>, item: mod_browse::BrowseModItem, file: mod_browse::BrowseFile) -> Result<mod_install::Preview, String> {
+    browse_on(&app)?;
+    mods_may_change(&app, &state)?;
+    let mods_dir = mods_game_dir(&app)?.join("mods");
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mod_browse::download_and_inspect(&mods_dir, &item, &file, |p| {
+            let _ = app2.emit("mods-download", p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Opens a mod's page in the browser (https only).
+#[tauri::command]
+fn mods_open_page(url: String) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Only https pages can be opened.".into());
+    }
+    play::open_with_shell(Path::new(&url))
+}
+
 #[tauri::command]
 fn mods_cancel_install(session: String) {
     mod_install::cancel(&session);
@@ -906,6 +958,10 @@ fn main() {
             mods_inspect,
             mods_install,
             mods_cancel_install,
+            mods_browse,
+            mods_browse_detail,
+            mods_download,
+            mods_open_page,
             open_setup_log,
             check_update,
             update_status,
