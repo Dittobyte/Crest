@@ -58,7 +58,7 @@ pub struct Paths {
     pub game_dir: PathBuf,
     /// the release package's tools/ folder (tools/build/fefw_build.py next to the launcher); None in a checkout
     pub package: Option<PathBuf>,
-    /// Set up's "Experimental: decompiled lighting shader" box (the launcher's own config): after the shaders are translated,
+    /// The lighting shader edit (on for every player since its A/B; it was a Set up box): after the shaders are translated,
     /// tools/shaders/lighting_edit.py makes an edited copy of the lighting shader that the runtime uses ([nvn] edited_shaders)
     pub lighting_edit: bool,
 }
@@ -520,7 +520,7 @@ fn lighting_stamp(p: &Paths) -> PathBuf {
     p.edited().join("setup.json")
 }
 
-/// The box is ticked and the tool ran on these shaders, or the box is clear and no edited module is left.
+/// The edit is wanted and the tool ran on these shaders, or it is not wanted and no edited module is left.
 fn lighting_ok(p: &Paths) -> bool {
     if p.lighting_edit {
         let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(lighting_stamp(p)).unwrap_or_default()).unwrap_or_default();
@@ -536,9 +536,10 @@ fn edited_modules(p: &Paths) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Set up's optional step (experimental, off unless the box on the Set up page is ticked). It never stops Set up: when the tool
+/// Set up's lighting shader step (made for every player). It never stops Set up: when the tool
 /// cannot run or leaves the shader alone, the log says so and the game uses the translated shader.
 fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
+    // (lighting_edit is always true from the launcher now; false is left for tests and for a caller that wants the translated shader)
     if lighting_ok(p) {
         return Ok(true);
     }
@@ -548,18 +549,18 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
         }
         let _ = fs::remove_file(lighting_stamp(p));
         let _ = fs::remove_file(p.edited().join("edit.json"));
-        r.log(vec!["Decompiled lighting shader: the box is not ticked, so the edited shader was removed. The game uses the translated shader.".to_string()]);
+        r.log(vec!["Lighting shader edit: not wanted, so the edited shader was removed. The game uses the translated shader.".to_string()]);
         return Ok(true);
     }
     if !p.lighting_tool().is_file() {
-        r.log(vec![format!("Decompiled lighting shader: {} is missing, nothing was changed.", crate::dump::fwd(&p.lighting_tool()))]);
+        r.log(vec![format!("Lighting shader edit: {} is missing, nothing was changed.", crate::dump::fwd(&p.lighting_tool()))]);
     } else {
         let mut c = Command::new(p.python());
         c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
-        match r.run("shaders", "Editing the lighting shader (experimental)", c, cwd) {
+        match r.run("shaders", "Editing the lighting shader", c, cwd) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
-            Err(e) => r.log(vec![format!("Decompiled lighting shader: the tool did not finish ({}). The game uses the translated shader.", e.lines().next().unwrap_or(""))]),
+            Err(e) => r.log(vec![format!("Lighting shader edit: the tool did not finish ({}). The game uses the translated shader.", e.lines().next().unwrap_or(""))]),
         }
     }
     let _ = fs::create_dir_all(p.edited());

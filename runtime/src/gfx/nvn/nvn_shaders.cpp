@@ -1421,7 +1421,7 @@ bool ShaderCache::open(const std::string& dir) {
     open_ = true;
     NXLOG_I("nvn", "shader cache %s: %zu records", dir.c_str(), lines_.size());
     // [nvn] edited_shaders (default true): modules in <shader cache>/../edited (or [nvn] edited_shaders_dir) replace the translated
-    // shaders of the same hash. The folder exists only when Set up's "decompiled lighting shader" option made it; false ignores it.
+    // shaders of the same hash. Set up's lighting shader step fills the folder (for every player); false ignores it.
     if (nxrt::config_get_bool("nvn", "edited_shaders", true)) {
         edited_dir_ = nxrt::config_get_str("nvn", "edited_shaders_dir", "");
         if (edited_dir_.empty()) edited_dir_ = (std::filesystem::path(dir).parent_path() / "edited").string();

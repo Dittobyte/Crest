@@ -76,10 +76,6 @@ function stepsHtml(s, cfg) {
         ${p.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div style="white-space: pre-wrap">${esc(progressMsg(p.message))}</div></div>` : ''}
         ${p.state === 'cancelled' || p.state === 'done' ? `<p class="dim">${esc(progressMsg(p.message))}</p>` : ''}
         ${!running && !s.complete && p.state !== 'error' ? `<p class="faint">${esc(t('setup.firstRunHint', { jobs: s.jobs }))}</p>` : ''}
-        <div class="stack" id="lighting-edit-box">
-          <label class="switch"><input type="checkbox" id="lighting-edit" ${cfg.lighting_edit ? 'checked' : ''} ${running ? 'disabled' : ''}> ${esc(t('setup.lightingEdit'))}</label>
-          <p class="faint">${esc(t('setup.lightingEditNote'))}</p>
-        </div>
         <div class="row">
           ${running
             ? `<button class="btn" id="setup-cancel">${icon('circle-x')}${esc(t('setup.pause'))}</button>`
@@ -116,23 +112,6 @@ export async function render(el, ctx) {
   }
 
   function bindSteps() {
-    // Experimental: decompiled lighting shader. The box is saved at once; it takes effect the next time Set up runs (the shader
-    // step shows as not done until then).
-    el.querySelector('#lighting-edit')?.addEventListener('change', async (ev) => {
-      try {
-        cfg.lighting_edit = ev.target.checked;
-        await api('save_config', { config: cfg });
-        status = await api('setup_status');
-        const card = el.querySelector('#steps-card');
-        if (card) {
-          card.outerHTML = stepsHtml(status, cfg);
-          refreshIcons();
-          bindSteps();
-        }
-      } catch (e) {
-        toast(errText(e), 'error');
-      }
-    });
     el.querySelector('#setup-run')?.addEventListener('click', async () => {
       try {
         await api('start_setup');
