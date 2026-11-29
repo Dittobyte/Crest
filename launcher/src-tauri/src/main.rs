@@ -800,6 +800,12 @@ fn page_url_ok(url: &str) -> bool {
         && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+;=%".contains(&b))
 }
 
+/// What a running download, unpack or install is doing (the Mods page asks while it waits), or nothing.
+#[tauri::command]
+fn mods_progress() -> Option<mod_install::Progress> {
+    mod_install::progress()
+}
+
 #[tauri::command]
 fn mods_cancel_install(session: String) {
     mod_install::cancel(&session);
@@ -967,6 +973,7 @@ fn main() {
             mods_inspect,
             mods_install,
             mods_cancel_install,
+            mods_progress,
             mods_browse,
             mods_browse_detail,
             mods_download,

@@ -30,6 +30,46 @@ const COMPANIONS: &[&str] = &["mod.json", "mod.ini", "source.json", "thumb.png",
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
+/// What a long step is doing (a download, unpacking an archive, copying mods in), for the Mods page's progress bar: the page asks
+/// for it a few times a second while it waits (mods_progress). `total` is 0 when it isn't known (a .7z's unpacked size).
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Progress {
+    pub stage: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+
+pub fn progress() -> Option<Progress> {
+    PROGRESS.lock().ok().and_then(|p| p.clone())
+}
+
+pub(crate) fn set_progress(stage: &str, done: u64, total: u64) {
+    if let Ok(mut p) = PROGRESS.lock() {
+        *p = Some(Progress { stage: stage.into(), done, total });
+    }
+}
+
+fn add_progress(n: u64) {
+    if let Ok(mut p) = PROGRESS.lock() {
+        if let Some(p) = p.as_mut() {
+            p.done += n;
+        }
+    }
+}
+
+/// Clears the progress when the step ends, however it ends.
+pub(crate) struct ProgressScope;
+
+impl Drop for ProgressScope {
+    fn drop(&mut self) {
+        if let Ok(mut p) = PROGRESS.lock() {
+            *p = None;
+        }
+    }
+}
+
 struct Session {
     /// Where the mods are read from: the staging folder of an archive, or the source folder itself.
     root: PathBuf,
@@ -136,9 +176,22 @@ fn copy_capped(r: &mut dyn Read, out: &Path, left: u64) -> Result<u64, String> {
         fs::create_dir_all(p).map_err(|e| format!("Could not create a folder: {e}"))?;
     }
     let mut f = File::create(out).map_err(|e| format!("Could not unpack a file: {e}"))?;
-    let n = io::copy(&mut r.take(left.saturating_add(1)), &mut f).map_err(|e| format!("Could not unpack a file: {e}"))?;
-    if n > left {
-        return Err("The archive unpacks to more than 8 GB: not installed.".into());
+    let mut r = r.take(left.saturating_add(1));
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        let k = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Could not unpack a file: {e}")),
+        };
+        io::Write::write_all(&mut f, &buf[..k]).map_err(|e| format!("Could not unpack a file: {e}"))?;
+        n += k as u64;
+        add_progress(k as u64);
+        if n > left {
+            return Err("The archive unpacks to more than 8 GB: not installed.".into());
+        }
     }
     Ok(n)
 }
@@ -149,6 +202,9 @@ fn unpack_zip(archive: &Path, dest: &Path) -> Result<(), String> {
     if zip.len() > MAX_FILES {
         return Err("The archive holds too many files.".into());
     }
+    // for the progress bar only: the sizes the entries claim (the copy itself is capped whatever they say)
+    let claimed: u64 = (0..zip.len()).filter_map(|i| zip.by_index_raw(i).ok().map(|e| e.size())).fold(0u64, |a, b| a.saturating_add(b));
+    set_progress("unpack", 0, claimed.min(MAX_BYTES));
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut e = zip.by_index(i).map_err(|e| format!("Could not read the archive: {e}"))?;
@@ -170,6 +226,7 @@ fn unpack_7z(archive: &Path, dest: &Path) -> Result<(), String> {
     let mut files = 0usize;
     let mut total = 0u64;
     let mut why: Option<String> = None;
+    set_progress("unpack", 0, 0);
     let res = sevenz_rust2::decompress_file_with_extract_fn(archive, dest, |entry, reader, _| {
         let fail = |w: &mut Option<String>, m: String| {
             *w = Some(m.clone());
@@ -354,6 +411,7 @@ pub fn inspect_remote(mods_dir: &Path, archive: &Path, remote: Remote) -> Result
 
 fn inspect_with(mods_dir: &Path, source: &Path, remote: Option<Remote>) -> Result<Preview, String> {
     let _g = crate::mods::write_lock();
+    let _p = ProgressScope;
     fs::create_dir_all(mods_dir).map_err(|e| format!("Could not create the mods folder: {e}"))?;
     clean_stale(mods_dir);
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Mod".into());
@@ -461,7 +519,8 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
         if ft.is_dir() {
             copy_tree(&e.path(), &to)?;
         } else {
-            fs::copy(e.path(), &to).map_err(|e| format!("Could not copy a file: {e}"))?;
+            let n = fs::copy(e.path(), &to).map_err(|e| format!("Could not copy a file: {e}"))?;
+            add_progress(n);
         }
     }
     Ok(())
@@ -538,6 +597,8 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
     }
     let mut done = Vec::new();
     let mut needs_setup = false;
+    let _p = ProgressScope;
+    set_progress("install", 0, names.iter().map(|(_, src)| stats(src).1).sum());
     for (name, src) in &names {
         if !(child_ci(src, "romfs").is_some() || child_ci(src, "exefs").is_some()) {
             return Err(format!("{name}: that mod is not in the source any more."));

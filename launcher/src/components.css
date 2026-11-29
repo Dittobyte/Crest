@@ -471,6 +471,11 @@ body[data-screen="title"] .page > p.faint { font-size: var(--font-size-xs); marg
 .browse-bar > select { flex: 0 1 180px; }
 .browse-file { align-items: flex-start; gap: var(--space-4); }
 .browse-file progress { width: 100%; }
+/* the Mods page scrolls below its tabs (layout.css keeps a page with tabs still) */
+.page > .page-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-3); padding: 2px var(--space-2) 2px 2px; scrollbar-color: var(--color-border-strong) transparent; }
+.work-card progress { width: 100%; }
+/* a chip without an icon as tall as one with */
+.mod-card .chips .chip, .install-name .chips .chip { min-height: calc(var(--icon-size) + 6px); box-sizing: border-box; }
 .mod-long { margin: 0; white-space: pre-line; max-height: 18em; overflow-y: auto; }
 .mod-shots { display: flex; gap: var(--space-2); overflow-x: auto; padding-bottom: var(--space-1); }
 .mod-shots img { flex: 0 0 auto; height: 150px; border: 1px solid var(--color-border); }
