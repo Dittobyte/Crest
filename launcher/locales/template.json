@@ -70,6 +70,8 @@
     "mods.installNone": "",
     "mods.installed": "",
     "mods.openSetup": "",
+    "mods.offByParentHint": "",
+    "mods.installWinHint": "",
     "mods.needsBuild": "",
     "mods.buildNeeded": "",
     "mods.buildNeededRest": "",

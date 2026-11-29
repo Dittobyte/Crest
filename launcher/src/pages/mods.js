@@ -62,6 +62,8 @@ export async function render(el, ctx) {
       .map(esc)
       .join(' · ');
     const dis = locked() ? 'disabled' : '';
+    // off because a parent folder's name starts with - or _: only renaming that folder helps
+    const partsDis = dis || (m.off_by_parent ? 'disabled' : '');
     return `
       <div class="card mod-card ${used ? '' : 'mod-off'}" data-mod="${esc(m.folder)}">
         <div class="mod-head">
@@ -74,8 +76,8 @@ export async function render(el, ctx) {
           </div>
         </div>
         <div class="row wrap">
-          ${m.has_romfs ? `<button class="btn" data-act="romfs" data-help="${esc(t('mods.romfsHint'))}" ${dis}>${icon(m.romfs_on && !m.off_by_name ? 'circle-check' : 'circle')}${esc(t('mods.partRomfs'))}</button>` : ''}
-          ${m.has_exefs ? `<button class="btn" data-act="exefs" data-help="${esc(t('mods.exefsHint'))}" ${dis}>${icon(m.exefs_on && !m.off_by_name ? 'circle-check' : 'circle')}${esc(t('mods.partExefs'))}</button>` : ''}
+          ${m.has_romfs ? `<button class="btn" data-act="romfs" data-help="${esc(t(m.off_by_parent ? 'mods.offByParentHint' : 'mods.romfsHint'))}" ${partsDis}>${icon(m.romfs_on && !m.off_by_name ? 'circle-check' : 'circle')}${esc(t('mods.partRomfs'))}</button>` : ''}
+          ${m.has_exefs ? `<button class="btn" data-act="exefs" data-help="${esc(t(m.off_by_parent ? 'mods.offByParentHint' : 'mods.exefsHint'))}" ${partsDis}>${icon(m.exefs_on && !m.off_by_name ? 'circle-check' : 'circle')}${esc(t('mods.partExefs'))}</button>` : ''}
           ${top ? `<button class="btn quiet" data-act="up" data-help="${esc(t('mods.upHint'))}" ${dis || pos <= 0 ? 'disabled' : ''}>${icon('arrow-up')}${esc(t('mods.up'))}</button>
           <button class="btn quiet" data-act="down" data-help="${esc(t('mods.downHint'))}" ${dis || pos < 0 || pos >= tops.length - 1 ? 'disabled' : ''}>${icon('arrow-down')}${esc(t('mods.down'))}</button>` : ''}
           <button class="btn quiet" data-act="open">${icon('folder-open')}${esc(t('mods.open'))}</button>
@@ -125,7 +127,7 @@ export async function render(el, ctx) {
         <div class="path">${esc(preview.source)}</div>
         <p class="dim">${esc(t(preview.candidates.length === 1 ? 'mods.installFoundOne' : 'mods.installFoundMany', { count: preview.candidates.length }))}</p>
         <div class="fields">${rows}</div>
-        <div class="field"><label class="name">${esc(t('mods.installWin'))}</label><div class="control"><label class="switch"><input type="checkbox" id="install-win" checked>${esc(t('common.on'))}</label></div></div>
+        <div class="field" data-help="${esc(t('mods.installWinHint'))}"><label class="name">${esc(t('mods.installWin'))}</label><div class="control"><label class="switch"><input type="checkbox" id="install-win">${esc(t('common.off'))}</label></div></div>
         <div class="row"><button class="btn primary" id="install-go" ${busy ? 'disabled' : ''}>${icon('download')}${esc(t('mods.install'))}</button>
           <button class="btn quiet" id="install-cancel" ${busy ? 'disabled' : ''}>${esc(t('common.cancel'))}</button></div>
       </div>`;
@@ -158,6 +160,7 @@ export async function render(el, ctx) {
     try {
       const r = await api('mods_install', { session, picks, win });
       toast(t('mods.installed', { list: r.names.join(', ') }), 'ok');
+      if (r.note) toast(r.note, 'error');
       if (r.needs_setup) setupNeeded = true;
       preview = null;
     } catch (e) {
@@ -320,6 +323,7 @@ export async function render(el, ctx) {
   });
   // leaving the page with an inspected archive drops its staging folder
   ctx.guard(async () => {
+    if (busy) return false; // an install or a look into an archive is running: stay until it ends
     if (preview) api('mods_cancel_install', { session: preview.session }).catch(() => {});
     preview = null;
     return true;

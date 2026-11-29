@@ -675,22 +675,26 @@ async fn mods_list(app: AppHandle) -> Result<mods::Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || mods::list(&dir)).await.map_err(|e| e.to_string())
 }
 
+// The changes run off the main thread: a rename or a delete of a large mod must not freeze the window.
 #[tauri::command]
-fn mods_set_parts(app: AppHandle, state: State<Arc<setup::Shared>>, folder: String, romfs: bool, exefs: bool) -> Result<String, String> {
+async fn mods_set_parts(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String, romfs: bool, exefs: bool) -> Result<String, String> {
     mods_may_change(&app, &state)?;
-    mods::set_parts(&mods_game_dir(&app)?, &folder, romfs, exefs)
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::set_parts(&dir, &folder, romfs, exefs)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mods_reorder(app: AppHandle, state: State<Arc<setup::Shared>>, order: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
+async fn mods_reorder(app: AppHandle, state: State<'_, Arc<setup::Shared>>, order: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
     mods_may_change(&app, &state)?;
-    mods::reorder(&mods_game_dir(&app)?, &order)
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::reorder(&dir, &order)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn mods_delete(app: AppHandle, state: State<Arc<setup::Shared>>, folder: String) -> Result<(), String> {
+async fn mods_delete(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String) -> Result<(), String> {
     mods_may_change(&app, &state)?;
-    mods::delete(&mods_game_dir(&app)?, &folder)
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::delete(&dir, &folder)).await.map_err(|e| e.to_string())?
 }
 
 /// Chooses a mod archive (.zip, .7z) for the installer.
@@ -719,12 +723,15 @@ async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, sess
     mods_may_change(&app, &state)?;
     let game_dir = mods_game_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let done = mod_install::install(&game_dir.join("mods"), &session, &picks)?;
+        let mut done = mod_install::install(&game_dir.join("mods"), &session, &picks)?;
         if win && !done.names.is_empty() {
             let tops: Vec<String> = mods::list(&game_dir).mods.into_iter().filter(|m| m.top_level).map(|m| m.folder).collect();
             let mut order: Vec<String> = done.names.iter().filter(|n| tops.contains(n)).cloned().collect();
             order.extend(tops.into_iter().filter(|f| !done.names.contains(f)));
-            mods::reorder(&game_dir, &order)?;
+            // installed either way: a reorder that cannot be done is said, not an error of the install
+            if let Err(e) = mods::reorder(&game_dir, &order) {
+                done.note = Some(e);
+            }
         }
         Ok(done)
     })

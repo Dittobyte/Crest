@@ -43,8 +43,10 @@ pub struct ModEntry {
     /// thumb.png / thumb.jpg / thumb.webp next to romfs/, as a data: URL (at most 2 MiB).
     pub thumb: Option<String>,
     pub top_level: bool,
-    /// Off by its name (`-` or `_` first): the game leaves the whole folder out.
+    /// Off by its name (`-` or `_` first), or by a parent folder's name: the game leaves the whole folder out.
     pub off_by_name: bool,
+    /// Off by a parent folder's name only: switching the mod on here can't help (the parent has to be renamed).
+    pub off_by_parent: bool,
     pub has_romfs: bool,
     pub has_exefs: bool,
     pub romfs_on: bool,
@@ -87,6 +89,11 @@ struct Manifest {
     version: Option<String>,
     author: Option<String>,
     description: Option<String>,
+}
+
+fn leaf_off(folder: &str) -> bool {
+    let leaf = folder.rsplit('/').next().unwrap_or(folder);
+    leaf.starts_with('-') || leaf.starts_with('_')
 }
 
 fn is_hex_id(s: &str) -> bool {
@@ -276,7 +283,8 @@ fn discover(root: &Path) -> Vec<Found> {
             return;
         }
         let Ok(rd) = fs::read_dir(dir) else { return };
-        let mut subs: Vec<_> = rd.flatten().filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)).collect();
+        // followed through links and junctions, as the runtime's is_directory does
+        let mut subs: Vec<_> = rd.flatten().filter(|e| fs::metadata(e.path()).map(|m| m.is_dir()).unwrap_or(false)).collect();
         subs.sort_by_key(|e| e.file_name());
         for e in subs {
             let sub = e.file_name().to_string_lossy().into_owned();
@@ -320,7 +328,8 @@ pub fn list(game_dir: &Path) -> Snapshot {
     let root = game_dir.join("mods");
     let _g = write_lock();
     let recovered = recover_reorder(&root);
-    let priority = match game_setting(game_dir, "fs", "mod_priority").map(|s| s.to_ascii_lowercase()) {
+    // compared exactly, as fs.cpp does (anything but "last" is first)
+    let priority = match game_setting(game_dir, "fs", "mod_priority") {
         Some(ref s) if s == "last" => "last",
         _ => "first",
     };
@@ -353,6 +362,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
             author: manifest.author.filter(|s| !s.trim().is_empty()),
             description: manifest.description.filter(|s| !s.trim().is_empty()),
             thumb: thumb_of(&f.dir),
+            off_by_parent: f.off_by_name && !leaf_off(&f.folder),
             off_by_name: f.off_by_name,
             has_romfs,
             has_exefs,
@@ -425,6 +435,11 @@ fn resolve(game_dir: &Path, folder: &str) -> Result<PathBuf, String> {
 pub fn set_parts(game_dir: &Path, folder: &str, romfs: bool, exefs: bool) -> Result<String, String> {
     let _g = write_lock();
     let mut dir = resolve(game_dir, folder)?;
+    if let Some((parent, _)) = folder.rsplit_once('/') {
+        if parent.split('/').any(|p| p.starts_with('-') || p.starts_with('_')) {
+            return Err(format!("This mod is off because its folder {parent} starts with - or _: rename that folder to switch it on."));
+        }
+    }
     let mut folder = folder.to_string();
     let leaf = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if (romfs || exefs) && (leaf.starts_with('_') || leaf.starts_with('-')) {
@@ -453,7 +468,7 @@ pub fn set_parts(game_dir: &Path, folder: &str, romfs: bool, exefs: bool) -> Res
 pub fn reorder(game_dir: &Path, wins_first: &[String]) -> Result<BTreeMap<String, String>, String> {
     let _g = write_lock();
     let root = game_dir.join("mods");
-    let priority_last = game_setting(game_dir, "fs", "mod_priority").map(|s| s.eq_ignore_ascii_case("last")).unwrap_or(false);
+    let priority_last = game_setting(game_dir, "fs", "mod_priority").map(|s| s == "last").unwrap_or(false);
     let mut seen = std::collections::HashSet::new();
     for f in wins_first {
         if f.contains('/') || !seen.insert(f.clone()) {

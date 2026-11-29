@@ -44,7 +44,7 @@ fn with_sessions<R>(f: impl FnOnce(&mut HashMap<String, Session>) -> R) -> R {
     f(g.get_or_insert_with(HashMap::new))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct Candidate {
     /// The mod's folder inside the source, `/` between parts ("" for the source's top).
     pub rel: String,
@@ -60,7 +60,7 @@ pub struct Candidate {
     pub exists: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct Preview {
     pub session: String,
     pub source: String,
@@ -73,11 +73,13 @@ pub struct Pick {
     pub name: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct Installed {
     pub names: Vec<String>,
     /// One of them has exefs patches or hooks: Setup has to build the game again.
     pub needs_setup: bool,
+    /// Something that did not work after the mods were installed (moving them to the top), for the page to show.
+    pub note: Option<String>,
 }
 
 /// An archive entry's path, refused if it could leave the staging folder or name something Windows treats specially.
@@ -289,20 +291,33 @@ fn stats(dir: &Path) -> (u64, u64, u32, u32) {
     (files, bytes, patches, dlls)
 }
 
-/// Staging folders of earlier sessions that are not open any more (a launcher that closed half way).
+/// Left over by a launcher that closed half way (called under the write lock, so no install of this launcher is running): staging
+/// folders of sessions that are not open any more and half-copied new mods are removed; a mod that was being replaced
+/// (`.oc-install-old-<pid>-<n>-<name>`) gets its name back if no folder took it, else is removed.
 fn clean_stale(mods_dir: &Path) {
     let open: Vec<PathBuf> = with_sessions(|s| s.values().filter_map(|x| x.staging.clone()).collect());
     let Ok(rd) = fs::read_dir(mods_dir) else { return };
     for e in rd.flatten() {
-        if e.file_name().to_string_lossy().starts_with(STAGE_PREFIX) && !open.contains(&e.path()) {
-            let _ = fs::remove_dir_all(e.path());
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = n.strip_prefix(STAGE_PREFIX) else { continue };
+        if open.contains(&e.path()) {
+            continue;
         }
+        if let Some(tail) = rest.strip_prefix("old-") {
+            // old-<pid>-<n>-<name>
+            let name = tail.splitn(3, '-').nth(2).unwrap_or("");
+            if !name.is_empty() && !mods_dir.join(name).exists() && fs::rename(e.path(), mods_dir.join(name)).is_ok() {
+                continue;
+            }
+        }
+        let _ = fs::remove_dir_all(e.path());
     }
 }
 
 /// Looks into an archive or a folder and lists the mods in it. An archive is unpacked into mods/.oc-install-N/ (the runtime skips
 /// hidden folders), which stays until install or cancel.
 pub fn inspect(mods_dir: &Path, source: &Path) -> Result<Preview, String> {
+    let _g = crate::mods::write_lock();
     fs::create_dir_all(mods_dir).map_err(|e| format!("Could not create the mods folder: {e}"))?;
     clean_stale(mods_dir);
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Mod".into());
@@ -337,15 +352,26 @@ pub fn inspect(mods_dir: &Path, source: &Path) -> Result<Preview, String> {
         }
         return Err("No mod found in it: a mod is a folder holding romfs and/or exefs.".into());
     }
-    let installed: Vec<String> = fs::read_dir(mods_dir)
-        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).collect())
+    // installed top-level folders by their plain name (no `-`/`_` off prefix, no NN- order prefix): installing a mod of that name
+    // again replaces that folder, under its own name, so its place in the order and its on / off stay
+    let installed: Vec<(String, String)> = fs::read_dir(mods_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .map(|n| (crate::mods::strip_order_prefix(n.trim_start_matches(['-', '_'])).to_ascii_lowercase(), n))
+                .collect()
+        })
         .unwrap_or_default();
     let mut candidates = Vec::new();
     for (rel, dir) in found {
-        let name = suggest(&dir, &rel, &stem);
+        let plain = suggest(&dir, &rel, &stem);
+        let same = installed.iter().find(|(p, _)| *p == plain.to_ascii_lowercase()).map(|(_, n)| n.clone());
+        let name = same.clone().unwrap_or(plain);
         let (files, bytes, patches, dlls) = stats(&dir);
         candidates.push(Candidate {
-            exists: installed.iter().any(|n| n == &name.to_ascii_lowercase() || crate::mods::strip_order_prefix(n) == name.to_ascii_lowercase()),
+            exists: same.is_some(),
             has_romfs: child_ci(&dir, "romfs").is_some(),
             has_exefs: child_ci(&dir, "exefs").is_some(),
             patches,
@@ -362,6 +388,11 @@ pub fn inspect(mods_dir: &Path, source: &Path) -> Result<Preview, String> {
 }
 
 pub fn cancel(session: &str) {
+    let _g = crate::mods::write_lock();
+    cancel_locked(session);
+}
+
+fn cancel_locked(session: &str) {
     if let Some(s) = with_sessions(|m| m.remove(session)) {
         if let Some(st) = s.staging {
             let _ = fs::remove_dir_all(st);
@@ -408,7 +439,7 @@ fn install_one(mods_dir: &Path, src: &Path, name: &str) -> Result<(), String> {
             if target.join("mod.ini").is_file() {
                 fs::copy(target.join("mod.ini"), tmp.join("mod.ini")).map_err(|e| format!("Could not keep mod.ini: {e}"))?;
             }
-            let old = mods_dir.join(format!("{STAGE_PREFIX}old-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let old = mods_dir.join(format!("{STAGE_PREFIX}old-{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             fs::rename(&target, &old).map_err(|e| format!("Could not replace {name} (is a file of it open?): {e}"))?;
             if let Err(e) = fs::rename(&tmp, &target) {
                 let _ = fs::rename(&old, &target);
@@ -453,8 +484,8 @@ pub fn install(mods_dir: &Path, session: &str, picks: &[Pick]) -> Result<Install
         install_one(mods_dir, src, name).map_err(|e| if done.is_empty() { e } else { format!("{e} ({} installed before it)", done.len()) })?;
         done.push(name.clone());
     }
-    cancel(session);
-    Ok(Installed { names: done, needs_setup })
+    cancel_locked(session);
+    Ok(Installed { names: done, needs_setup, note: None })
 }
 
 #[cfg(test)]
@@ -540,6 +571,35 @@ mod tests {
         assert_eq!(pv.candidates.len(), 1);
         assert_eq!(pv.candidates[0].name, "Cool Mod");
         cancel(&pv.session);
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_numbered_or_off_installed_copy_is_replaced_in_place() {
+        let g = tmp("inplace");
+        let mods = g.join("mods");
+        fs::create_dir_all(mods.join("03-Alpha/romfs")).unwrap();
+        fs::create_dir_all(mods.join("_Beta/romfs")).unwrap();
+        let arc = g.join("p.zip");
+        zip_of(&arc, &[("Alpha/romfs/x.bin", b"1"), ("Beta/romfs/y.bin", b"1")]);
+        let pv = inspect(&mods, &arc).unwrap();
+        let names: Vec<_> = pv.candidates.iter().map(|c| (c.name.as_str(), c.exists)).collect();
+        assert_eq!(names, vec![("03-Alpha", true), ("_Beta", true)]);
+        cancel(&pv.session);
+        let _ = fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_mod_left_half_replaced_gets_its_name_back() {
+        let g = tmp("stale");
+        let mods = g.join("mods");
+        fs::create_dir_all(mods.join(".oc-install-old-1-2-Gamma/romfs")).unwrap();
+        fs::create_dir_all(mods.join(".oc-install-new-1-3/romfs")).unwrap();
+        let arc = g.join("e.zip");
+        zip_of(&arc, &[("readme.txt", b"x")]);
+        let _ = inspect(&mods, &arc);
+        assert!(mods.join("Gamma/romfs").is_dir());
+        assert!(!mods.join(".oc-install-new-1-3").exists());
         let _ = fs::remove_dir_all(&g);
     }
 
