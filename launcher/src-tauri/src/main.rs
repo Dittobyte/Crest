@@ -143,7 +143,7 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
         game_dir,
         package: package_tools(),
         // the edited lighting shader is made for every player (it was a Set up box, off by default, until its A/B: desktop 4K +2.4% mean
-        // fps, +6% 1% low, the pictures the same by eye); [nvn] edited_shaders = false in the game's settings goes back to the translated one
+        // fps, +6% 1% low, the pictures the same by eye); the game uses it on NVIDIA only by default ([nvn] edited_shaders = auto), false goes back
         lighting_edit: true,
     })
 }

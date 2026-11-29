@@ -282,7 +282,8 @@ def find_tool(given, names):
         dirs.append(os.path.join(os.environ['VULKAN_SDK'], 'bin'))
     for d in dirs:
         for n in names:
-            for ext in ('.exe', ''):
+            # a Windows program only where it can start (the Linux package keeps the Windows zip's bin/*.exe)
+            for ext in (('.exe', '') if os.name == 'nt' else ('',)):
                 p = os.path.join(d, n + ext)
                 if os.path.isfile(p):
                     return p

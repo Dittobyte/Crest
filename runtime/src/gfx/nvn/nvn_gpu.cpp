@@ -44,6 +44,7 @@
 #include "nvn_checkpoints.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
+#include "nvn_shaders.h"
 #include "nvn_present_pass.h"
 #include "extras/output_pass.h"
 
@@ -1751,6 +1752,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     if (g) return g->dev == &dev;
     auto* gp = new Gpu();
     gp->dev = &dev;
+    be::shaders_set_gpu_vendor(dev.properties().vendorID);   // [nvn] edited_shaders = auto: NVIDIA only
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect = keep_aspect;

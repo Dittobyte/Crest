@@ -148,9 +148,11 @@ does not change the picture, and compiles it again:
 Measured on an RTX 3090 Ti at 4K DLAA: the lighting pass went from about 1.85 ms to about 1.3 ms, and a walk through the town gained
 2 to 3% in frames per second with no visible difference. It used to be an
 experimental box on the Set up page; it is now made for every player (existing installs get it the next time Set up runs, in a few
-seconds; nothing else is rebuilt). It has been measured on NVIDIA only: on AMD and Intel it should give the same picture, but the speed
-gain is not measured. The edited shader is written to `shader_cache/edited` beside the translated ones, which stay as they are. To go
-back to the translated shader (to compare, or if lighting looks wrong), set `[nvn] edited_shaders = false` in `ObeliskChamber.ini`.
+seconds; nothing else is rebuilt). It has been measured on NVIDIA only, so by default the game uses it on NVIDIA GPUs only; on AMD and Intel
+it should give the same picture, but the speed gain is not measured (`[nvn] edited_shaders = true` in `ObeliskChamber.ini` uses it on
+any GPU). The edited shader is written to `shader_cache/edited` beside the translated ones, which stay as they are. To go back to the
+translated shader (to compare, or if lighting looks wrong), set `[nvn] edited_shaders = false`. Linux: the step needs native
+`spirv-cross` and `glslang` on the PATH; without them it does nothing.
 If the edit does nothing, the Set up log says why: the tool leaves alone a
 shader it was not written for (another game version, or `[setup] intel_shaders`).
 

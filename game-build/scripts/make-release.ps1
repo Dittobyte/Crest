@@ -140,9 +140,10 @@ Put "$root\tools\shaders\ampere\extract_corpus.py" 'tools\shaders\extract_corpus
 # The step can't run without the two programs, so a package is not made without them.
 Put "$root\tools\shaders\lighting_edit.py" 'tools\shaders\lighting_edit.py'
 $sdkBin = if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Bin' } else { '' }
-if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'spirv-cross.exe')) -and (Test-Path (Join-Path $sdkBin 'glslang.exe'))) {
+$glslang = if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'glslang.exe'))) { 'glslang.exe' } elseif ($sdkBin -and (Test-Path (Join-Path $sdkBin 'glslangValidator.exe'))) { 'glslangValidator.exe' } else { '' }
+if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'spirv-cross.exe')) -and $glslang) {
     Put (Join-Path $sdkBin 'spirv-cross.exe') 'tools\shaders\bin\spirv-cross.exe'
-    Put (Join-Path $sdkBin 'glslang.exe') 'tools\shaders\bin\glslang.exe'
+    Put (Join-Path $sdkBin $glslang) "tools\shaders\bin\$glslang"
     Put "$root\tools\shaders\licenses\LICENSE.SPIRV-Cross.Apache-2.0" 'licenses\LICENSE.SPIRV-Cross.Apache-2.0.txt'
     Put "$root\tools\shaders\licenses\LICENSE.glslang.txt" 'licenses\LICENSE.glslang.txt'
 } else {

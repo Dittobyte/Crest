@@ -60,7 +60,7 @@ function toolsHtml(tools) {
 }
 
 
-function stepsHtml(s, cfg) {
+function stepsHtml(s) {
   const p = s.progress;
   const running = p.state === 'running';
   const pct = p.total ? Math.floor((100 * p.done) / p.total) : 0;
@@ -168,7 +168,7 @@ export async function render(el, ctx) {
         ${!status.cpu_problem && status.cpu_note ? `<div class="banner info" id="cpu-note">${icon('info')}<div><strong>${esc(t('setup.cpuCompat'))}</strong> ${esc(status.cpu_note)}</div></div>` : ''}
 
         ${status.package ? '' : toolsHtml(status.tools)}
-        ${ok && saved === path ? stepsHtml(status, cfg) : ''}
+        ${ok && saved === path ? stepsHtml(status) : ''}
 
         <div class="card">
           <h2>${icon('terminal')}${esc(t('setup.log'))}</h2>
@@ -243,7 +243,7 @@ export async function render(el, ctx) {
     }
     const card = el.querySelector('#steps-card');
     if (card) {
-      card.outerHTML = stepsHtml(status, cfg);
+      card.outerHTML = stepsHtml(status);
       refreshIcons();
       bindSteps();
     } else {
