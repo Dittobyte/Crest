@@ -1122,13 +1122,78 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The file count of the complete RomFS of the supported version, as the game sets `[fs] romfs_files` (game-build/fefw/src/fefw_main.cpp).
+const ROMFS_FILES: u64 = 252_686;
+
+/// Files and bytes in the dump's RomFS folder (links not followed). `go` is asked every 4096 entries; false stops the count (None).
+fn romfs_count(dir: &Path, go: &dyn Fn(u64) -> bool) -> Option<(u64, u64)> {
+    let (mut files, mut bytes, mut seen) = (0u64, 0u64, 0u64);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen % 4096 == 0 && !go(files) {
+                return None;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if ft.is_file() {
+                files += 1;
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    Some((files, bytes))
+}
+
+/// Stops Set up early when the dump's RomFS is clearly incomplete, the check the game makes at its start (src/services/fs.cpp: fewer
+/// than 95% of `[fs] romfs_files`), so a player hears it before a long build instead of at a crash. The count comes from the game's
+/// ini or the environment (NXRT_FS_ROMFS_FILES) if set, else the supported version's; 0 turns the check off. The count and size are
+/// logged either way, to compare dumps. After metrist38/fefw-recomp #300 (GPL-3), with the game's own threshold and setting.
+/// Ok(false): paused while counting.
+fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
+    let set = std::env::var("NXRT_FS_ROMFS_FILES").ok().or_else(|| {
+        let text = fs::read_to_string(crate::settings::game_ini(&p.game_dir)).ok()?;
+        crate::ini::Ini::parse(&text).get("fs", "romfs_files")
+    });
+    // as the game reads it (config_get_int): set but not a positive number turns the check off
+    let want = match set {
+        Some(s) => s.trim().parse::<i64>().ok().filter(|&n| n > 0).map(|n| n as u64).unwrap_or(0),
+        None => ROMFS_FILES,
+    };
+    if want == 0 {
+        r.log(vec!["RomFS check off ([fs] romfs_files)".into()]);
+        return Ok(true);
+    }
+    let step = if p.package.is_some() { PACKAGE_STEPS[0].0 } else { STEPS[0].0 };
+    r.progress(step, 0, want, "Checking the game's files (RomFS)");
+    let counted = romfs_count(&p.romfs, &|n| {
+        r.progress(step, n.min(want), want, "Checking the game's files (RomFS)");
+        !r.shared.cancel.load(Ordering::SeqCst)
+    });
+    let Some((files, bytes)) = counted else { return Ok(false) };
+    r.log(vec![format!("RomFS {}: {files} files, {bytes} bytes (complete: {want} files)", crate::dump::fwd(&p.romfs))]);
+    if files < want * 95 / 100 {
+        return Err(format!(
+            "The game's files are incomplete: the RomFS folder {} has {files} files, the complete RomFS of this version has {want}. Use the romfs of the update (updates/<version>/romfs, with the base game's files merged in), not the base game's, and make sure the dump or copy finished; then run Set up again. (To skip this check, set [fs] romfs_files = 0 in ObeliskChamber.ini.)",
+            crate::dump::fwd(&p.romfs)
+        ));
+    }
+    Ok(true)
+}
+
 /// Runs the whole setup on this thread. Returns the final progress (done, cancelled or error).
 pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
     let _ = fs::create_dir_all(p.repo.join("work"));
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
     let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
-    let end = match run_steps(&r, p, jobs) {
+    let end = match check_romfs(&r, p).and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },
         Ok(false) => Progress { state: "cancelled".into(), message: "Paused. Set up continues where it stopped.".into(), ..Default::default() },
         Err(e) => {
@@ -1143,6 +1208,17 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn romfs_count_counts_files_and_bytes() {
+        let d = std::env::temp_dir().join(format!("oc-romfs-count-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("a/b")).unwrap();
+        fs::write(d.join("a/x.bin"), b"123").unwrap();
+        fs::write(d.join("a/b/y.bin"), b"45").unwrap();
+        assert_eq!(romfs_count(&d, &|_| true), Some((2, 5)));
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn progress_lines() {
