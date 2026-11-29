@@ -7,6 +7,8 @@ mod cpu;
 mod dump;
 mod ini;
 mod locale;
+mod mod_install;
+mod mods;
 mod nup;
 mod pipelines;
 mod play;
@@ -648,6 +650,105 @@ fn open_mods_dir(app: AppHandle) -> Result<(), String> {
     play::open_with_shell(&dir)
 }
 
+// ---- the Mods page (mods.rs) ----
+
+/// The run folder whose mods/ the game reads.
+fn mods_game_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let cfg = load_config(app);
+    Ok(game_dir_of(&cfg, &need_repo(&cfg)?))
+}
+
+/// Changes to the mods wait while the game (it holds their files and reads mod.ini at its start) or Set up (it reads the patches) runs.
+fn mods_may_change(app: &AppHandle, state: &setup::Shared) -> Result<(), String> {
+    if play::busy(app) {
+        return Err("The game is running: close it first, then change the mods.".into());
+    }
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Set up is running: wait for it, then change the mods.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn mods_list(app: AppHandle) -> Result<mods::Snapshot, String> {
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::list(&dir)).await.map_err(|e| e.to_string())
+}
+
+// The changes run off the main thread: a rename or a delete of a large mod must not freeze the window.
+#[tauri::command]
+async fn mods_set_parts(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String, romfs: bool, exefs: bool) -> Result<String, String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::set_parts(&dir, &folder, romfs, exefs)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mods_reorder(app: AppHandle, state: State<'_, Arc<setup::Shared>>, order: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::reorder(&dir, &order)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mods_delete(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String) -> Result<(), String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::delete(&dir, &folder)).await.map_err(|e| e.to_string())?
+}
+
+/// Chooses a mod archive (.zip, .7z) for the installer.
+#[tauri::command]
+async fn mods_pick_archive(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod archive").add_filter("Mod archive", &["zip", "7z"]).blocking_pick_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Chooses a mod folder for the installer.
+#[tauri::command]
+async fn mods_pick_folder(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod folder").blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Looks into an archive or a folder for mods (mod_install.rs): unpacks an archive into a staging folder inside mods/.
+#[tauri::command]
+async fn mods_inspect(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: String) -> Result<mod_install::Preview, String> {
+    mods_may_change(&app, &state)?;
+    let mods_dir = mods_game_dir(&app)?.join("mods");
+    tauri::async_runtime::spawn_blocking(move || mod_install::inspect(&mods_dir, Path::new(&path))).await.map_err(|e| e.to_string())?
+}
+
+/// Installs the picked mods of an inspected source; `win`: the new mods are moved to the top of the order (they win clashes).
+#[tauri::command]
+async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, session: String, picks: Vec<mod_install::Pick>, win: bool) -> Result<mod_install::Installed, String> {
+    mods_may_change(&app, &state)?;
+    let game_dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut done = mod_install::install(&game_dir.join("mods"), &session, &picks)?;
+        if win && !done.names.is_empty() {
+            let tops: Vec<String> = mods::list(&game_dir).mods.into_iter().filter(|m| m.top_level).map(|m| m.folder).collect();
+            let mut order: Vec<String> = done.names.iter().filter(|n| tops.contains(n)).cloned().collect();
+            order.extend(tops.into_iter().filter(|f| !done.names.contains(f)));
+            // installed either way: a reorder that cannot be done is said, not an error of the install
+            if let Err(e) = mods::reorder(&game_dir, &order) {
+                done.note = Some(e);
+            }
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn mods_cancel_install(session: String) {
+    mod_install::cancel(&session);
+}
+
+#[tauri::command]
+fn mods_open(app: AppHandle, folder: String) -> Result<(), String> {
+    play::open_with_shell(&mods::dir_of(&mods_game_dir(&app)?, &folder)?)
+}
+
 #[tauri::command]
 fn open_setup_log(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
@@ -795,6 +896,16 @@ fn main() {
             open_game_file,
             open_game_dir,
             open_mods_dir,
+            mods_list,
+            mods_set_parts,
+            mods_reorder,
+            mods_delete,
+            mods_open,
+            mods_pick_archive,
+            mods_pick_folder,
+            mods_inspect,
+            mods_install,
+            mods_cancel_install,
             open_setup_log,
             check_update,
             update_status,
