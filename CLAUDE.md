@@ -30,6 +30,11 @@ Read this before proposing or changing anything. It says what the project is, th
 - **Render thread:** replay 6.0–7.3 ms at about 2,560 draws (Nov 21). `begin_draw` is 58.8% with callees, `build_set` 28.6%, `resolve_read` 12.9%; the set cache hits 21–24%. No single per-draw stage dominates. Binds are about 36,750 a frame, 28% of them repeats.
 - **GPU at 4K DLAA (desktop, 0.3.1):** about 11 ms of command lists. The lighting pass `6385c299` is 1.87 ms (1.36 ms with the p1b5 shader edit, measured with a replaced shader; not shipped yet). About 1.7 ms goes between passes. Light-culling compute `ee541a5d` is 0.92 ms and DLSS 1.23 ms. In the shadow pass the SMs are about 95% idle.
 - **Laptop route (Nov 28, taau, 2560x1440 from 640x360):** areas 1 and 5 are CPU-heavy (about 82–84 fps, replay 7.4–7.5 ms); the other areas run 160–235 fps.
+- **Laptop, uncapped, usual route (Nov 29, master, `m3_measure`):**
+  - **Game threads waiting on the GPU** (`nvn.gpu: sync waits`): in the CPU-heavy areas 1 and 5 (about 80 fps) only 0.3–0.5 ms a frame; in the GPU-bound areas 2, 4 and 6 (150–196 fps) about 1.1 ms a frame. Overlapping frames (explore 5) has little to win in the scenes where the CPU is the limit.
+  - **Main thread blocked 18–22% of the time in area 1** (`[kernel] occupancy`), almost all of it waiting on an address (its own worker jobs): Basic about 1 of 4 workers busy, GFX about 1 of 5. That is more than the Nov 14 desktop figure (11%).
+  - **Draws in an area-1 frame** (`[nvn] census_sec`, 2,281 draws): at least 1,189 (52%) are depth-only. 503 go into the 2048x2048 shadow map (one fragment shader alone has 400 draws over 6 passes, likely the same objects drawn into each cascade), and 660 into a 1280x720 depth target (573 of them one shader). 38 census lines were cut by the log's repeat limit, so the colour passes are under-counted.
+  - **Render thread there** (`[nvn] replay_stats`): 8.0–8.5 ms a frame at about 1,650 draws (with the stats' own overhead). Per draw: descriptor sets 1.5 µs, held-result checks 0.7, preparation 0.6, vertex buffers 0.4. Sets are cached 20%; binds 27–29% repeats.
 - **2-hour soak (laptop, Nov 28, master 5f991b6):** flat over the session. Walk scenes held 59.1–59.4 fps with 1% lows of 43.6–46.0. Heap commit reached 5,205 MiB by minute 40 and stayed; 3,653 MiB was in RAM at the end. The working set peaked at 7,468 MiB. 1,018 hitches over the 2 hours (about 170 per 20 minutes), mostly at loads: file reads plus staging, and pool copies; 166 of them had no tracked cause.
 
 ## 3. Tried — don't propose again without a new reason
@@ -62,6 +67,8 @@ Switches of ideas that weren't merged (`zero_skip`, `NX_FP_FAST`, `fp_byval`, `c
 | JCC-erratum padding; back-end -O3 | Within noise |
 | Ring rewind (B3) | No gain; switch being removed (#257) |
 | Quality = Handheld (#39) | Draw count unchanged, no fps gain (kept as a player quality option; don't remove it) |
+| Merge back-to-back barrier calls (#260) | `safe`: 25% of calls merged, GPU 5.67 vs 5.63 ms, no gain. `images`: wrong picture (torch-lit dungeon darker). Not merged |
+| Release freed heap pages to Windows (#262) | Saves about 0.75 GB heap in RAM over 2 h, but +50% page faults per load and slower loads; without the trim it saves nothing on a 16 GB PC. Not merged (kept for an 8 GB test) |
 | Multi-threaded render thread | Rejected: weeks of work, capped by the main thread |
 | ThinLTO for players; flat call table into the SDK | Not possible with zig 0.17; about 0 calls |
 
@@ -70,13 +77,14 @@ Switches of ideas that weren't merged (`zero_skip`, `NX_FP_FAST`, `fp_byval`, `c
 **Promising but unfinished:** dropping NaN checks gave the CPU-heavy areas +5.0% and +5.9% mean fps (1% low +4.0% and +3.0%). That was a timing-only build that ignored correctness. A per-function analysis of where NaN can't matter is the open step.
 
 ## 4. In flight (leave these to their owners)
-PR #259 lighting fake loops, #260 barrier coalescing, #261 DLSS writes into the output, #262 release freed heap pages (A/B in progress, Nov 28). Also planned: hazard tracker on unified layouts, async compute chains, light-loop scalarisation, lighting variants per tile, native PhysX ray cast, csregs, game-code PGO, packed RomFS, an upload command buffer. Pick something else unless asked.
+PR #259 lighting fake loops (laptop at full render size: GPU −2.7%; a dungeon screenshot difference to settle with the shader oracle), #261 DLSS writes into the output (correct, GPU −0.8% at 1440p; the 4K DLAA case is untested). Also planned: hazard tracker on unified layouts, async compute chains, light-loop scalarisation, lighting variants per tile, native PhysX ray cast, csregs, game-code PGO, packed RomFS, an upload command buffer. Pick something else unless asked.
 
 ## 5. Explore first: directions we have barely touched
 Ranked by how much the evidence points at them. Each comes with what to measure before writing code.
 
 1. **Do less work, not cheaper work: draws that can be skipped or merged.** Frame rate follows draw count (section 2), but almost all our work made each draw cheaper.
-   - *Measure:* per-frame draw histograms by pipeline, render target and pass, from the replay. How many draws per frame are identical in state and resources to one earlier in the frame? How many are offscreen or fully occluded, or shadow-cascade draws repeated across cascades? How many bind only state that changes nothing?
+   - *First numbers (Nov 29, section 2):* over half of a heavy frame's draws are depth-only (shadow cascades and a depth pre-pass).
+   - *Measure next:* per-frame draw histograms by pipeline, render target and pass, from the replay. How many draws per frame are identical in state and resources to one earlier in the frame? How many are offscreen or fully occluded, or shadow-cascade draws repeated across cascades? How many bind only state that changes nothing?
    - *Then:* skip draws proven invisible, or merge runs of same-state draws into fewer, larger Vulkan draws (indirect or multi-draw). Exactness is key: compare screenshots.
 2. **The main thread's frame as a whole.** It is the ceiling, yet our work there was per instruction (lifter) or per hot function (native culling).
    - *Measure:* a fresh uncapped sampling profile of master on the desktop, grouped by game system rather than function. Count how often per frame each system runs, and how much of its output changes between frames.
