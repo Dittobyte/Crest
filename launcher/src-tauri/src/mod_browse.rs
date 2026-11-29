@@ -724,6 +724,8 @@ where
         })
     });
 
+    let _p = mod_install::ProgressScope;
+    mod_install::set_progress("download", 0, file.size_bytes);
     on_progress(DownloadProgress { file_id: file.id.clone(), done: 0, total: file.size_bytes });
     let status = loop {
         let done = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
@@ -736,6 +738,7 @@ where
             let _ = fs::remove_dir_all(&dl_dir);
             return Err("Downloaded file exceeds the maximum allowed size.".into());
         }
+        mod_install::set_progress("download", done, file.size_bytes.max(done));
         on_progress(DownloadProgress { file_id: file.id.clone(), done, total: file.size_bytes.max(done) });
         match child.try_wait() {
             Ok(Some(st)) => break st,

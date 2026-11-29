@@ -1,19 +1,15 @@
-import { listen } from '@tauri-apps/api/event';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
 
 /*
  * Mods: the installed mods as the game finds them (mods.rs), in the order the game uses them, with their parts, their RomFS clashes,
  * and what a player can change: a part on or off (the mod's mod.ini, as the game's Mods menu writes it), which mod wins (the folders
- * are renamed NN-name, the order Eden uses too), delete, open the folder.
+ * are renamed NN-name, the order emulators use too), delete, open the folder.
  * Layout and features after metrist38/fefw-recomp #272 (launcher mod manager, GPL-3), in this launcher's look and with the game's rules.
  * The Browse tab (off unless Settings > Launcher > Browse mods is on) after metrist38/fefw-recomp #275, #289 and #291 (mod browser,
  * GPL-3): GameBanana, plus a mod list of the player's choosing; a download goes through the same install panel as an archive.
  */
 
-// one listener for the session; the page being shown sets the handler
-let downloadHandler = null;
-listen('mods-download', (ev) => downloadHandler && downloadHandler(ev.payload));
 const SORTS = ['likes', 'downloads', 'updated', 'newest'];
 const day = (s) => (s ? new Date(s * 1000).toLocaleDateString() : '');
 const count = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
@@ -40,7 +36,10 @@ export async function render(el, ctx) {
   // the Browse tab: one list of results, and the details of one mod over it
   const br = { source: registry ? 'all' : 'gamebanana', sort: 'likes', query: '', items: [], page: 0, more: false, loading: false, loaded: false, regErr: '', gbErr: '' };
   let detail = null; // { item, data, loading, error }
-  let dl = null; // { file_id, done, total } while a file downloads
+  let op = null; // a long step under way ('inspect', 'install', 'download'): shown with a progress bar (mods_progress)
+  let opTimer = null;
+  let lastView = '';
+  let dl = null; // { file_id } while a file downloads
 
   async function load() {
     try {
@@ -125,7 +124,7 @@ export async function render(el, ctx) {
     const rows = preview.candidates
       .map(
         (c, i) => `<div class="field install-pick" data-i="${i}">
-          <label class="switch"><input type="checkbox" data-pick="${i}" checked>${esc(t('mods.installThis'))}</label>
+          <label class="pick-check"><input type="checkbox" data-pick="${i}" checked>${esc(t('mods.installThis'))}</label>
           <div class="install-name">
             <input type="text" data-name="${i}" value="${esc(c.name)}" maxlength="100" aria-label="${esc(t('mods.installName'))}">
             <div class="chips">
@@ -156,6 +155,7 @@ export async function render(el, ctx) {
     const path = await api(kind === 'archive' ? 'mods_pick_archive' : 'mods_pick_folder').catch((e) => (toast(errText(e), 'error'), null));
     if (!path) return;
     busy = true;
+    startOp(kind === 'archive' ? 'inspect' : 'folder');
     draw();
     try {
       preview = await api('mods_inspect', { path });
@@ -164,6 +164,7 @@ export async function render(el, ctx) {
       toast(errText(e), 'error');
     }
     busy = false;
+    endOp();
     draw();
   }
 
@@ -176,6 +177,7 @@ export async function render(el, ctx) {
     const win = !!el.querySelector('#install-win')?.checked;
     const session = preview.session;
     busy = true;
+    startOp('install');
     draw();
     try {
       const r = await api('mods_install', { session, picks, win });
@@ -188,6 +190,7 @@ export async function render(el, ctx) {
       toast(errText(e), 'error');
     }
     busy = false;
+    endOp();
     await load();
     draw();
   }
@@ -225,16 +228,76 @@ export async function render(el, ctx) {
       return;
     }
     const tops = snap.mods.filter((m) => m.top_level).map((m) => m.folder);
+    // the redraw replaces the scroll area: keep where the player had scrolled to (a new tab or view starts at the top)
+    const view = `${tab}:${detail ? detail.item.id : ''}`;
+    const keep = view === lastView ? el.querySelector('.page-scroll')?.scrollTop || 0 : 0;
+    lastView = view;
     el.innerHTML = `
       <div class="page">
         ${browseOn ? tabsBar() : ''}
-        ${error ? `<div class="banner danger">${icon('circle-x')}<div>${esc(error)}</div></div>` : ''}
-        ${running() ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('mods.gameRunning'))}</div></div>` : ''}
-        ${tab === 1 ? browseView() : installedView(tops)}
+        <div class="page-scroll">
+          ${error ? `<div class="banner danger">${icon('circle-x')}<div>${esc(error)}</div></div>` : ''}
+          ${running() ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('mods.gameRunning'))}</div></div>` : ''}
+          ${workCard()}
+          ${tab === 1 ? browseView() : installedView(tops)}
+        </div>
       </div>`;
     refreshIcons();
+    const sc = el.querySelector('.page-scroll');
+    if (sc && keep) sc.scrollTop = keep;
     wire(tops);
     if (tab === 1) wireBrowse();
+    if (op) el.querySelector('.work-card')?.scrollIntoView({ block: 'nearest' });
+    if (op && !opTimer) opTimer = setInterval(pollProgress, 300);
+    if (!op && opTimer) {
+      clearInterval(opTimer);
+      opTimer = null;
+    }
+  }
+
+  // ---- a long step's progress ----
+
+  const OP_TEXT = { inspect: 'mods.opInspect', folder: 'mods.opInspectFolder', install: 'mods.opInstall', download: 'mods.opDownload' };
+  let lastProgress = null;
+
+  function progressText(p) {
+    if (!p) return t(OP_TEXT[op] || 'mods.opInstall');
+    const v = { done: size(p.done), total: size(p.total) };
+    if (p.stage === 'download') return t('mods.stageDownload', v);
+    if (p.stage === 'unpack') return t(p.total ? 'mods.stageUnpack' : 'mods.stageUnpackSome', v);
+    return t('mods.stageInstall', v);
+  }
+
+  function workCard() {
+    if (!op) return '';
+    const p = lastProgress;
+    const pct = p && p.total ? Math.min(100, Math.floor((100 * p.done) / p.total)) : null;
+    return `<div class="card work-card"><h2>${icon('loader-circle', 'spin')}<span id="op-text">${esc(progressText(p))}</span></h2>
+      <progress id="op-progress" max="100" ${pct === null ? '' : `value="${pct}"`}></progress></div>`;
+  }
+
+  async function pollProgress() {
+    if (!op) return;
+    const p = await api('mods_progress').catch(() => null);
+    if (!op) return;
+    lastProgress = p;
+    const text = el.querySelector('#op-text');
+    if (text) text.textContent = progressText(p);
+    const bar = el.querySelector('#op-progress');
+    if (bar) {
+      if (p && p.total) bar.value = Math.min(100, Math.floor((100 * p.done) / p.total));
+      else bar.removeAttribute('value'); // a moving bar: the size isn't known
+    }
+  }
+
+  function startOp(name) {
+    op = name;
+    lastProgress = null;
+  }
+
+  function endOp() {
+    op = null;
+    lastProgress = null;
   }
 
   function tabsBar() {
@@ -248,17 +311,31 @@ export async function render(el, ctx) {
     </div>`;
   }
 
+  // the intro follows the game's settings: [fs] mod_priority for files, [mods] exefs_order for code patches (only when a mod has some)
+  function introText(patches) {
+    const first = snap.priority === 'first';
+    let s = t(first ? 'mods.introFirst' : 'mods.introLast');
+    const eden = snap.exefs_order === 'eden';
+    if (patches) {
+      s += ` ${t(first ? 'mods.patchOrderFirst' : 'mods.patchOrderLast', { how: t(eden ? 'mods.patchOrderEden' : 'mods.patchOrderLower') })}`;
+      // the list sorts by name bytes with `first` and ignoring case with `last`: with the other patch order, names that differ
+      // only in upper and lower case can be patched in another order than the list shows
+      if (first !== eden) s += ` ${t('mods.patchOrderCase')}`;
+    }
+    return s;
+  }
+
   function installedView(tops) {
     const patches = snap.mods.some((m) => m.patches || m.sites);
     return `
         ${snap.recovered ? `<div class="banner ok">${icon('circle-check')}<div>${esc(t('mods.recovered', { count: snap.recovered }))}</div></div>` : ''}
         <div class="card">
-          <h2>${icon('package')}${esc(t('mods.title'))}<span class="grow"></span>
-            <span class="row"><button class="btn primary" id="mods-add-archive" data-help="${esc(t('mods.addArchiveHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('file-archive')}${esc(t('mods.addArchive'))}</button>
+          <h2>${icon('package')}${esc(t('mods.title'))}</h2>
+          <div class="row wrap"><button class="btn primary" id="mods-add-archive" data-help="${esc(t('mods.addArchiveHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('file-archive')}${esc(t('mods.addArchive'))}</button>
             <button class="btn" id="mods-add-folder" data-help="${esc(t('mods.addFolderHint'))}" ${locked() || preview ? 'disabled' : ''}>${icon('folder-search')}${esc(t('mods.addFolder'))}</button>
             <button class="btn" id="mods-folder">${icon('folder-open')}${esc(t('mods.openFolder'))}</button>
-            <button class="btn quiet" id="mods-refresh">${icon('refresh-cw')}${esc(t('mods.refresh'))}</button></span></h2>
-          <p class="dim">${esc(t(snap.priority === 'first' ? 'mods.introFirst' : 'mods.introLast'))}</p>
+            <button class="btn quiet" id="mods-refresh">${icon('refresh-cw')}${esc(t('mods.refresh'))}</button></div>
+          <p class="dim">${esc(introText(patches))}</p>
           ${patches ? `<div class="banner info">${icon('hammer')}<div>${esc(t('mods.patchesNote'))}</div></div>` : ''}
           ${snap.mods.some((m) => m.dlls) && !snap.dll_mods ? `<div class="banner warn">${icon('plug')}<div>${esc(t('mods.dllOff'))}</div></div>` : ''}
         </div>
@@ -321,9 +398,9 @@ export async function render(el, ctx) {
       </div>
       ${errs.map((e) => `<div class="banner danger">${icon('wifi-off')}<div>${esc(e)}</div></div>`).join('')}
       ${br.items.map(browseCard).join('')}
-      ${br.loading ? `<p class="dim">${icon('loader-circle', 'spin')}${esc(t('mods.browseLoading'))}</p>` : ''}
+      ${br.loading && !br.items.length ? `<p class="dim">${icon('loader-circle', 'spin')}${esc(t('mods.browseLoading'))}</p>` : ''}
       ${!br.loading && br.loaded && !br.items.length && !errs.length ? `<div class="card"><p class="dim">${esc(t('mods.browseNone'))}</p></div>` : ''}
-      ${!br.loading && (br.more || (br.gbErr && br.page > 0)) ? `<div class="row"><button class="btn" id="browse-more">${icon('chevrons-down')}${esc(t(br.gbErr ? 'mods.browseRetry' : 'mods.browseMore'))}</button></div>` : ''}`;
+      ${br.items.length && (br.loading || br.more || (br.gbErr && br.page > 0)) ? `<div class="row"><button class="btn" id="browse-more" aria-busy="${br.loading}">${br.loading ? icon('loader-circle', 'spin') : icon('chevrons-down')}${esc(t(br.loading ? 'mods.browseLoading' : br.gbErr ? 'mods.browseRetry' : 'mods.browseMore'))}</button></div>` : ''}`;
   }
 
   function detailView() {
@@ -338,7 +415,7 @@ export async function render(el, ctx) {
               <div class="install-name"><strong>${esc(f.name)}</strong>
                 <div class="faint mod-meta">${[size(f.size_bytes || 0), day(f.added_at)].filter(Boolean).map(esc).join(' · ')}</div>
                 ${f.description ? `<p class="dim mod-desc">${esc(f.description)}</p>` : ''}
-                ${dl && dl.file_id === f.id ? `<progress id="dl-progress" max="100" ${dl.total ? `value="${Math.floor((100 * dl.done) / dl.total)}"` : ''}></progress>` : ''}</div>
+</div>
               <div class="control"><button class="btn primary" data-file="${esc(f.id)}" ${blocked || dl ? 'disabled' : ''}>${icon('download')}${esc(t(m ? 'mods.downloadReplace' : 'mods.downloadInstall'))}</button></div>
             </div>`,
           )
@@ -371,6 +448,7 @@ export async function render(el, ctx) {
       }`;
   }
 
+  let firstNew = -1; // the first card a Load more added: it takes the focus, so the list stays where it was
   let ask = 0; // the newest list request: an answer to an older one (another search, sort or source) is dropped
   async function fetchPage(next) {
     const mine = ++ask;
@@ -388,6 +466,8 @@ export async function render(el, ctx) {
       // later GameBanana pages can repeat a mod (the list moves) or a featured one: keep the first
       const seen = new Set(next ? br.items.map(keyOf) : []);
       const fresh = r.items.filter((i) => !seen.has(keyOf(i)) && seen.add(keyOf(i)));
+      // the first new card, or the last one when a Load more brought nothing new (the button may be gone then)
+      firstNew = next ? (fresh.length ? br.items.length : br.items.length - 1) : -1;
       br.items = next ? [...br.items, ...fresh] : fresh;
       br.more = r.has_more;
       br.regErr = r.registry_error || '';
@@ -400,6 +480,12 @@ export async function render(el, ctx) {
     br.loading = false;
     br.loaded = true;
     draw();
+    if (firstNew >= 0) {
+      const card = el.querySelector(`[data-browse="${firstNew}"]`);
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: 'nearest' }); // only moves the list when that card is out of view
+    }
+    firstNew = -1;
   }
 
   async function openDetail(i) {
@@ -417,8 +503,9 @@ export async function render(el, ctx) {
 
   async function download(f) {
     const item = detail.item;
-    dl = { file_id: f.id, done: 0, total: f.size_bytes || 0 };
+    dl = { file_id: f.id };
     busy = true;
+    startOp('download');
     draw();
     try {
       preview = await api('mods_download', { item, file: f });
@@ -430,16 +517,10 @@ export async function render(el, ctx) {
     }
     dl = null;
     busy = false;
+    endOp();
     draw();
   }
 
-  downloadHandler = (p) => {
-    if (!dl || p.file_id !== dl.file_id) return;
-    dl.done = p.done;
-    if (p.total) dl.total = p.total;
-    const bar = el.querySelector('#dl-progress');
-    if (bar && dl.total) bar.value = Math.floor((100 * dl.done) / dl.total);
-  };
 
   function wireBrowse() {
     const q = el.querySelector('#browse-q');
@@ -459,7 +540,7 @@ export async function render(el, ctx) {
       br.source = e.target.value;
       fetchPage(false);
     });
-    el.querySelector('#browse-more')?.addEventListener('click', () => fetchPage(br.page > 0));
+    el.querySelector('#browse-more')?.addEventListener('click', () => br.loading || fetchPage(br.page > 0));
     el.querySelectorAll('[data-browse]').forEach((b) => b.addEventListener('click', () => openDetail(br.items[Number(b.dataset.browse)])));
     el.querySelector('#browse-back')?.addEventListener('click', () => {
       detail = null;
@@ -581,7 +662,8 @@ export async function render(el, ctx) {
     if (busy) return false; // an install or a look into an archive is running: stay until it ends
     if (preview) api('mods_cancel_install', { session: preview.session }).catch(() => {});
     preview = null;
-    downloadHandler = null;
+    if (opTimer) clearInterval(opTimer);
+    opTimer = null;
     return true;
   });
   ctx.help(t('mods.help'));

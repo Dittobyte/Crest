@@ -83,6 +83,8 @@ pub struct Snapshot {
     pub priority: String,
     pub exact_case: bool,
     pub dll_mods: bool,
+    /// `[mods] exefs_order` as Set up reads it: `eden` (name bytes) or `lower` (name ignoring case, the default).
+    pub exefs_order: String,
     /// Folders left over from a reorder that did not finish, given their names back when the page was read.
     pub recovered: u32,
 }
@@ -338,6 +340,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
         _ => "first",
     };
     let exact_case = game_setting(game_dir, "fs", "mod_name_case").map(|s| s.eq_ignore_ascii_case("exact")).unwrap_or(false);
+    let exefs_order = if game_setting(game_dir, "mods", "exefs_order").is_some_and(|s| s.eq_ignore_ascii_case("eden")) { "eden" } else { "lower" };
     let dll_mods = game_setting(game_dir, "fs", "dll_mods").map(|s| !matches!(s.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")).unwrap_or(true);
     let mut mods = Vec::new();
     let mut romfs_of: Vec<Vec<String>> = Vec::new();
@@ -418,7 +421,7 @@ pub fn list(game_dir: &Path) -> Snapshot {
         .collect();
     // shown in the game's order: the mod that wins clashes first
     let mods = order.iter().map(|&i| mods[i].clone()).collect();
-    Snapshot { mods_dir: root.to_string_lossy().into_owned(), mods, clashes, priority: priority.to_string(), exact_case, dll_mods, recovered }
+    Snapshot { mods_dir: root.to_string_lossy().into_owned(), mods, clashes, priority: priority.to_string(), exact_case, dll_mods, exefs_order: exefs_order.to_string(), recovered }
 }
 
 /// `folder` as a path inside mods/, refusing anything that could leave it.
