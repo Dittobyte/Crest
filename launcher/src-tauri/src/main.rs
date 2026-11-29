@@ -797,7 +797,7 @@ fn page_url_ok(url: &str) -> bool {
     url.len() <= 2048
         && url.starts_with("https://")
         && url.len() > "https://".len()
-        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$'()*+;=%".contains(&b))
+        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+;=%".contains(&b))
 }
 
 #[tauri::command]
