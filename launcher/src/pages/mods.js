@@ -315,8 +315,8 @@ export async function render(el, ctx) {
         <div class="row wrap browse-bar">
           <input type="text" id="browse-q" enterkeyhint="search" maxlength="100" value="${esc(br.query)}" placeholder="${esc(t('mods.searchPlaceholder'))}" aria-label="${esc(t('mods.search'))}">
           <button class="btn primary" id="browse-go" ${br.loading ? 'disabled' : ''}>${icon('search')}${esc(t('mods.search'))}</button>
-          <select id="browse-sort" aria-label="${esc(t('mods.sort'))}">${SORTS.map((s) => `<option value="${s}" ${s === br.sort ? 'selected' : ''}>${esc(t(`mods.sort.${s}`))}</option>`).join('')}</select>
-          ${sources.length > 1 ? `<select id="browse-source" aria-label="${esc(t('mods.source'))}">${sources.map((s) => `<option value="${s}" ${s === br.source ? 'selected' : ''}>${esc(t(`mods.source.${s}`))}</option>`).join('')}</select>` : ''}
+          <select id="browse-sort" ${br.loading ? 'disabled' : ''} aria-label="${esc(t('mods.sort'))}">${SORTS.map((s) => `<option value="${s}" ${s === br.sort ? 'selected' : ''}>${esc(t(`mods.sort.${s}`))}</option>`).join('')}</select>
+          ${sources.length > 1 ? `<select id="browse-source" ${br.loading ? 'disabled' : ''} aria-label="${esc(t('mods.source'))}">${sources.map((s) => `<option value="${s}" ${s === br.source ? 'selected' : ''}>${esc(t(`mods.source.${s}`))}</option>`).join('')}</select>` : ''}
         </div>
       </div>
       ${errs.map((e) => `<div class="banner danger">${icon('wifi-off')}<div>${esc(e)}</div></div>`).join('')}
@@ -371,12 +371,20 @@ export async function render(el, ctx) {
       }`;
   }
 
+  let ask = 0; // the newest list request: an answer to an older one (another search, sort or source) is dropped
   async function fetchPage(next) {
+    const mine = ++ask;
     br.loading = true;
+    if (!next) {
+      br.items = [];
+      br.page = 0;
+      br.more = false;
+    }
     draw();
     const page = next ? br.page + 1 : 1;
     try {
       const r = await api('mods_browse', { source: br.source, sort: br.sort, query: br.query, page });
+      if (mine !== ask) return;
       // later GameBanana pages can repeat a mod (the list moves) or a featured one: keep the first
       const seen = new Set(next ? br.items.map(keyOf) : []);
       const fresh = r.items.filter((i) => !seen.has(keyOf(i)) && seen.add(keyOf(i)));
@@ -386,6 +394,7 @@ export async function render(el, ctx) {
       br.gbErr = r.gamebanana_error || '';
       if (!r.gamebanana_error) br.page = page;
     } catch (e) {
+      if (mine !== ask) return;
       br.gbErr = errText(e);
     }
     br.loading = false;
@@ -396,13 +405,14 @@ export async function render(el, ctx) {
   async function openDetail(i) {
     detail = { item: i, data: null, loading: true, error: '' };
     draw();
+    const shown = detail;
     try {
-      detail.data = await api('mods_browse_detail', { source: i.source, id: i.id });
+      shown.data = await api('mods_browse_detail', { source: i.source, id: i.id });
     } catch (e) {
-      detail.error = errText(e);
+      shown.error = errText(e);
     }
-    if (detail && detail.item === i) detail.loading = false;
-    draw();
+    shown.loading = false;
+    if (detail === shown) draw(); // not if the player went back (or opened another mod) meanwhile
   }
 
   async function download(f) {

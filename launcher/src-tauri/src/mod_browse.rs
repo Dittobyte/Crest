@@ -31,6 +31,11 @@ const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const PER_PAGE: u32 = 15;
 
 static NEXT_DL_DIR: AtomicU64 = AtomicU64::new(1);
+/// A featured list is read as far as this many entries: each one with a GameBanana id costs a request of its own.
+const MAX_FEATURED: usize = 40;
+/// Featured entries looked up on GameBanana, kept for a while so a new sort or search doesn't ask again for each one.
+const FEATURED_TTL: Duration = Duration::from_secs(600);
+static FEATURED_CACHE: std::sync::Mutex<Option<std::collections::HashMap<u64, (std::time::Instant, BrowseModItem)>>> = std::sync::Mutex::new(None);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BrowseModItem {
@@ -388,9 +393,22 @@ fn registry_mod_id(m: &RegistryMod) -> String {
     }
 }
 
+fn featured_lookup(gb_id: u64) -> Option<BrowseModItem> {
+    if let Some((at, item)) = FEATURED_CACHE.lock().ok()?.as_ref().and_then(|c| c.get(&gb_id).cloned()) {
+        if at.elapsed() < FEATURED_TTL {
+            return Some(item);
+        }
+    }
+    let item = fetch_mod_detail("", "gamebanana", &gb_id.to_string()).ok()?.item;
+    if let Ok(mut c) = FEATURED_CACHE.lock() {
+        c.get_or_insert_with(Default::default).insert(gb_id, (std::time::Instant::now(), item.clone()));
+    }
+    Some(item)
+}
+
 fn resolve_registry_item(m: &RegistryMod) -> Option<BrowseModItem> {
     if let Some(gb_id) = m.gamebanana_id {
-        let mut item = fetch_mod_detail("", "gamebanana", &gb_id.to_string()).ok()?.item;
+        let mut item = featured_lookup(gb_id)?;
         item.source = "registry".into();
         item.id = registry_mod_id(m);
         item.gamebanana_id = Some(gb_id.to_string());
@@ -441,7 +459,7 @@ pub fn browse_mods(registry: &str, source: &str, sort: &str, query: &str, page: 
     if (source == "all" || source == "registry") && page == 1 {
         match fetch_registry_mods(registry) {
             Ok(regs) => {
-                let mut resolved: Vec<BrowseModItem> = regs.iter().filter_map(resolve_registry_item).collect();
+                let mut resolved: Vec<BrowseModItem> = regs.iter().take(MAX_FEATURED).filter_map(resolve_registry_item).collect();
                 let q = query.trim().to_ascii_lowercase();
                 if !q.is_empty() {
                     resolved.retain(|m| {
@@ -602,6 +620,26 @@ fn download_thumb_best_effort(url: &str, dir: &Path) -> Option<PathBuf> {
 }
 
 /// Atomically creates a private, uniquely named download directory inside `temp_dir()`.
+/// Download folders left by an earlier launcher run (closed with an install panel open: a session's Drop never runs at exit).
+/// Only folders of another process id, untouched for an hour, are removed, so this run's pending downloads stay.
+fn sweep_old_download_dirs() {
+    let own = format!("oc-mod-dl-{}-", std::process::id());
+    if let Ok(rd) = fs::read_dir(std::env::temp_dir()) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // and only an hour after it last changed, in case two launchers run at once
+            let stale = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(3600));
+            if old_download_dir(&name, &own) && stale && e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+fn old_download_dir(name: &str, own: &str) -> bool {
+    name.starts_with("oc-mod-dl-") && !name.starts_with(own)
+}
+
 fn make_private_download_dir() -> Result<PathBuf, String> {
     use std::time::UNIX_EPOCH;
     let base = std::env::temp_dir();
@@ -632,14 +670,14 @@ where
     F: FnMut(DownloadProgress),
 {
     ensure_https(&file.url)?;
-    let dl_dir = make_private_download_dir()?;
-
     let ext = Path::new(&file.name)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .filter(|e| matches!(e.as_str(), "zip" | "7z"))
         .ok_or_else(|| format!("{} is not a .zip or .7z archive: download it from the mod's page and unpack it yourself, then install the folder.", file.name))?;
+    sweep_old_download_dirs();
+    let dl_dir = make_private_download_dir()?;
     let archive_path = dl_dir.join(format!("download.{ext}"));
 
     let mut cmd = curl();
@@ -806,6 +844,13 @@ mod tests {
         assert!(ensure_https("https://gamebanana.com/dl/1").is_ok());
         assert!(ensure_https("http://gamebanana.com/dl/1").is_err());
         assert!(ensure_https("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn only_other_runs_download_folders_are_old() {
+        assert!(old_download_dir("oc-mod-dl-12-1-ff", "oc-mod-dl-34-"));
+        assert!(!old_download_dir("oc-mod-dl-34-1-ff", "oc-mod-dl-34-"));
+        assert!(!old_download_dir("other-12", "oc-mod-dl-34-"));
     }
 
     #[test]

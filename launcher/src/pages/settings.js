@@ -234,7 +234,7 @@ const optName = (label) => (String(label).includes('.') ? t(label) : label);
 export async function render(el, ctx) {
   const [cfg, status] = await Promise.all([api('get_config'), api('game_status')]);
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
-  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '' } };
+  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '', mods_browse: cfg.mods_browse ? '1' : '0', mods_registry: cfg.mods_registry || '' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
   const keyOf = (f, k) => (f.file === 'config' ? k : `${f.sec}.${k}`);
   const get = (f, k, def) => files[f.file][keyOf(f, k)] ?? def;

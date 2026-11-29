@@ -785,10 +785,19 @@ async fn mods_download(app: AppHandle, state: State<'_, Arc<setup::Shared>>, ite
 /// Opens a mod's page in the browser (https only).
 #[tauri::command]
 fn mods_open_page(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") {
+    if !page_url_ok(&url) {
         return Err("Only https pages can be opened.".into());
     }
     play::open_with_shell(Path::new(&url))
+}
+
+/// The page address goes to explorer.exe (xdg-open on Linux) as one argument: https, and only the characters a plain web address
+/// needs. No spaces, quotes, commas (explorer.exe splits its arguments on them) or anything a shell would read.
+fn page_url_ok(url: &str) -> bool {
+    url.len() <= 2048
+        && url.starts_with("https://")
+        && url.len() > "https://".len()
+        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$'()*+;=%".contains(&b))
 }
 
 #[tauri::command]
@@ -973,4 +982,20 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_url_ok;
+
+    #[test]
+    fn only_plain_https_pages_open() {
+        assert!(page_url_ok("https://gamebanana.com/mods/501234"));
+        assert!(page_url_ok("https://example.org/a?b=1&c=%20#x"));
+        assert!(!page_url_ok("http://gamebanana.com/mods/1"));
+        assert!(!page_url_ok("https://"));
+        assert!(!page_url_ok("https://a.com/x,/select,C:\\Windows"));
+        assert!(!page_url_ok("https://a.com/x \"y\""));
+        assert!(!page_url_ok("https://a.com/x\\y"));
+    }
 }

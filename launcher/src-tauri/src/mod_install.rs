@@ -419,7 +419,8 @@ fn inspect_with(mods_dir: &Path, source: &Path, remote: Option<Remote>) -> Resul
         });
     }
     let session = format!("s{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    // a download takes its mod's own name when it holds a single mod at its top or named after the archive
+    // a download holding a single mod takes the name it has on its page (over its mod.json's), so the same mod downloaded again
+    // finds and replaces the folder it was installed to
     if let Some(r) = &remote {
         if candidates.len() == 1 && !candidates[0].exists {
             let plain = clean_name(&r.name);
@@ -441,8 +442,9 @@ pub fn cancel(session: &str) {
 }
 
 fn cancel_locked(session: &str) {
-    if let Some(s) = with_sessions(|m| m.remove(session)) {
-        if let Some(st) = s.staging {
+    if let Some(mut s) = with_sessions(|m| m.remove(session)) {
+        // Session has a Drop (it removes a download's folder), so the staging folder is taken out, not moved out
+        if let Some(st) = s.staging.take() {
             let _ = fs::remove_dir_all(st);
         }
     }
