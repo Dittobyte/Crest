@@ -479,19 +479,45 @@ def find_mod_dirs(root, include_off=False):
 
 
 def game_setting(game, section, key, default):
-    """A setting Set up takes from the game's ObeliskChamber.ini (the runtime's own file; runtime/docs/CONFIG.md lists the key), or
-    from the environment as NXRT_<SECTION>_<KEY> (as the runtime reads it), which wins. Missing or unreadable: the default."""
+    """A setting Set up takes from the game's ObeliskChamber.ini (the runtime's own file; runtime/docs/CONFIG.md lists the key), read
+    the way the runtime reads it (src/diag/config.cpp parse_line: sections and keys ignore case, `;`/`#` lines and comments after
+    whitespace, a quoted value taken verbatim), or from the environment as NXRT_<SECTION>_<KEY>, which wins when set. Missing,
+    unreadable or empty: the default."""
     env = os.environ.get('NXRT_%s_%s' % (section.upper(), key.upper()))
-    if env is not None and env.strip():
-        return env.strip()
-    import configparser
-    cp = configparser.ConfigParser(interpolation=None, strict=False, inline_comment_prefixes=(';', '#'))
+    if env is not None:
+        return env.strip() or default
     try:
-        cp.read(os.path.join(game, 'ObeliskChamber.ini'), encoding='utf-8')
-        v = cp.get(section, key, fallback=None)
-    except (configparser.Error, OSError, UnicodeDecodeError):
-        v = None
-    return v.strip() if v and v.strip() else default
+        with open(os.path.join(game, 'ObeliskChamber.ini'), 'rb') as f:
+            text = f.read().decode('utf-8', errors='replace')
+    except OSError:
+        return default
+    cur, value = '', None
+    for line in text.lstrip('\ufeff').splitlines():
+        s = line.strip()
+        if not s or s[0] in ';#':
+            continue
+        if s[0] == '[':
+            close = s.find(']')
+            if close >= 0:
+                cur = s[1:close].strip().lower()
+            continue
+        eq = s.find('=')
+        if eq < 0 or cur != section.lower() or s[:eq].strip().lower() != key.lower():
+            continue
+        rest = s[eq + 1:]
+        r = rest.lstrip(' \t')
+        if r.startswith('"'):
+            close = r.find('"', 1)
+            v = r[1:close] if close >= 0 else r[1:].strip()
+        else:
+            cut = len(rest)
+            for i in range(1, len(rest)):
+                if rest[i] in ';#' and rest[i - 1] in ' \t':
+                    cut = i
+                    break
+            v = rest[:cut].strip()
+        value = v                                    # the last one wins, as in the runtime
+    return value if value else default
 
 
 def exefs_order(game):

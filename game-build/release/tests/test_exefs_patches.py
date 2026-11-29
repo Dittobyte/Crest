@@ -309,10 +309,27 @@ class ExefsOrder(Base):
         self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['B', 'a'])
         self.assertEqual(self.winner(), 0x0A)
 
-    def test_eden_from_the_ini(self):
+    def write_ini(self, text):
         with open(os.path.join(self.game, 'ObeliskChamber.ini'), 'w', encoding='utf-8') as f:
-            f.write('[mods]\nexefs_order = eden ; as Eden\n')
+            f.write(text)
+
+    def test_eden_from_the_ini(self):
+        self.write_ini('[mods]\nexefs_order = eden ; as Eden\n')
         self.assertEqual([n for n, _ in fb.find_mod_dirs(os.path.join(self.game, 'mods'))], ['B', 'a'])
+        self.assertEqual(self.winner(), 0x0A)
+
+    def test_ini_read_as_the_runtime_reads_it(self):
+        for text in ('\ufeff[Mods]\nExefs_Order = eden\n', 'stray line\nx = 1\n[mods]\nexefs_order = "eden"\n',
+                     '[mods]\nexefs_order = lower\nexefs_order = eden # the last wins\n'):
+            self.write_ini(text)
+            self.assertEqual(fb.exefs_order(self.game), 'eden', text)
+        self.write_ini('[fs]\nexefs_order = eden\n')                  # another section
+        self.assertEqual(fb.exefs_order(self.game), 'lower')
+
+    def test_environment_beats_the_ini(self):
+        self.write_ini('[mods]\nexefs_order = eden\n')
+        os.environ['NXRT_MODS_EXEFS_ORDER'] = 'lower'
+        self.assertEqual(fb.exefs_order(self.game), 'lower')
 
 
 class PchtxtBytes(unittest.TestCase):
