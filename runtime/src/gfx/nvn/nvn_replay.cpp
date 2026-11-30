@@ -6414,7 +6414,7 @@ void run_list(const CmdList& list, int depth) {
 // as nvn.census lines when a load starts and 1,200 presents after it ends (the scene has streamed in by then). Once per load: a walk of the live
 // textures and pools on the render thread, a few milliseconds, and a QueryWorkingSetEx walk of the heap that holds the working-set lock, so write
 // faults and write-watch arming wait behind it: a stutter in play (laptop, 5 runs a side: frames over 20 ms within 3 s of a census 22 with it,
-// 1 without). A diagnostic for perf runs, off for players. 1: on; 2: also hashes the stored bytes of every CPU-filled texture to count duplicate
+// 1 without). A diagnostic for memory reports, off for players and timing runs. 1: on; 2: also hashes the stored bytes of every CPU-filled texture to count duplicate
 // copies (the same asset loaded twice), about a second per census.
 enum class CensusEvent { Tick, LoadStart, LoadEnd };
 void load_census(CensusEvent ev, uint64_t present) {
