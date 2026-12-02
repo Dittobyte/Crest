@@ -48,6 +48,7 @@ struct Region {
     std::atomic<Region*>* slot = nullptr;
     SRWLOCK lock = SRWLOCK_INIT;
     std::unique_ptr<std::atomic<uint16_t>[]> releasing;   // per page: releasers that saw it armed and have not finished its VirtualProtect (release_page)
+    std::atomic<bool> any_written{false};                 // a written bit was set since take_written_if_any last scanned
 };
 
 // Protection belongs to the physical page, not a Region. Arming must exclude
@@ -136,6 +137,8 @@ constexpr int kFreezeSlots = 16;
 OsRange g_frz[kFreezeSlots];
 std::atomic<int> g_frz_n{0};
 std::mutex g_scope_mu;
+
+std::atomic<uint64_t> g_freeze_table_hits{0};   // ImportFreeze constructions that found their runs from the page table (no VirtualQuery)
 
 bool freeze_overlaps(uint64_t lo, uint64_t hi) {
     if (!g_frz_n.load(std::memory_order_seq_cst)) return false;
@@ -237,6 +240,7 @@ bool release_page(Region* r, uint64_t page) {
     const uint64_t old = r->prot[w].fetch_and(~b, std::memory_order_acq_rel);
     r->valid[w].fetch_and(~b, std::memory_order_acq_rel);
     r->written[w].fetch_or(b, std::memory_order_acq_rel);
+    r->any_written.store(true, std::memory_order_release);
     const uint64_t addr = r->base + page * kPage;
     if (old & b) {
         bool ok = true;
@@ -268,6 +272,55 @@ bool release_page(Region* r, uint64_t page) {
         else if (i < 1000) Sleep(0);
         else Sleep(1);
     }
+}
+
+// [memory] write_watch_coalesce (default on): a thread writing through a region page after page (a copy into a pool, a buffer filled in
+// order) faults once per 4 KiB page. From the third fault in a row on neighbouring pages of one region, the armed pages after the faulting one
+// are released with it, 8 (from the fifth, 16) at a time, in one VirtualProtect. Those pages count as written: their owner copies them again even if the
+// write stops short, which costs a copy of at most 16 pages per run. A run stops at the first page that is not armed here, is guarded, lies
+// in another region too (its protection is shared) or in an import freeze. fefw-recomp #119 (metrist38): 23 % fewer write faults in Dagsion.
+std::atomic<uint64_t> g_coalesced{0};   // pages released ahead of their write (statistics)
+std::atomic<bool> g_coalesce{false};     // read at each region_create (the tests switch it)
+bool coalesce_on() { return g_coalesce.load(std::memory_order_relaxed); }
+// The pages after `page` in r, released with it: at most `want`. The caller holds the region's lock shared (arm, freezes and region
+// destruction take g_transitions exclusive, so none of them runs meanwhile).
+void release_ahead(Region* r, uint64_t page, uint64_t want) {
+    const uint64_t first = page + 1;
+    uint64_t end = std::min<uint64_t>(first + want, r->npages);
+    if (first >= end) return;
+    const uint64_t lo = r->base + first * kPage;
+    for (RegionCursor cursor; Region* o = cursor.next();) {      // a page in two regions: its protection is not this region's alone
+        if (o == r) continue;
+        const uint64_t olo = o->base, ohi = o->base + o->npages * kPage;
+        if (ohi <= lo || olo >= r->base + end * kPage) continue;
+        if (olo <= lo) return;
+        end = std::min<uint64_t>(end, (olo - r->base) / kPage);
+    }
+    if (freeze_overlaps(lo, r->base + end * kPage)) return;
+    uint64_t q = first;
+    for (; q < end; ++q) {
+        const uint64_t b = bit(q), w = q >> 6;
+        if (test(r->guard.get(), q) || !(r->prot[w].load(std::memory_order_acquire) & b)) break;
+        r->releasing[q].fetch_add(1, std::memory_order_seq_cst);
+        if (!(r->prot[w].fetch_and(~b, std::memory_order_acq_rel) & b)) {      // another thread's fault took it: it releases it
+            r->releasing[q].fetch_sub(1, std::memory_order_seq_cst);
+            break;
+        }
+        r->valid[w].fetch_and(~b, std::memory_order_acq_rel);
+        r->written[w].fetch_or(b, std::memory_order_acq_rel);
+    }
+    if (q == first) return;
+    DWORD was = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(lo), static_cast<SIZE_T>((q - first) * kPage), PAGE_READWRITE, &was)) {
+        for (uint64_t k = first; k < q; ++k) {      // still read-only: armed again (their written bits only cost a copy)
+            r->prot[k >> 6].fetch_or(bit(k), std::memory_order_acq_rel);
+            r->releasing[k].fetch_sub(1, std::memory_order_seq_cst);
+        }
+        return;
+    }
+    for (uint64_t k = first; k < q; ++k) r->releasing[k].fetch_sub(1, std::memory_order_seq_cst);
+    r->any_written.store(true, std::memory_order_release);
+    g_coalesced.fetch_add(q - first, std::memory_order_relaxed);
 }
 
 // [diag] ww_stats (env NXRT_DIAG_WW_STATS=1): faults per region and per 64 KiB block, the 10 busiest blocks logged every 10 s.
@@ -324,6 +377,32 @@ bool guarded_at(uint64_t addr) {
 
 void drop_guard(uint64_t addr, uint64_t size);   // below
 
+// A write fault on a heap page that is read-write by the time this handler looks, with no region claiming it: the page was read-only
+// only for a moment, nearly always an import freeze (ImportFreeze) that ended between the fault and freeze_overlaps above (the destructor
+// gives the pages back and only then clears its slot, so the freeze is gone before the handler sees it). The write can simply run again.
+// Seen on an Arc B390 with [nvn] pool_slabs = false (issue 81, 2026-11-17): a guest write to the first page of a 4 KiB pool being imported
+// crashed with the page read-write in the report and no owner. Bounded per thread, so a fault that keeps coming back still reports.
+std::atomic<uint64_t> g_late_retries{0};
+bool heap_write_landed_late(uint64_t addr) {
+    if (addr < kHeapBase || addr - kHeapBase >= kHeapMax) return false;
+    thread_local uint64_t t_addr = 0;
+    thread_local int t_count = 0;
+    const uint64_t pg = addr & ~(kPage - 1);
+    if (pg != t_addr) {
+        t_addr = pg;
+        t_count = 0;
+    }
+    if (++t_count > 8) return false;
+    const DWORD pr = page_protect(addr);
+    if (pr & PAGE_GUARD) return false;
+    const DWORD p = pr & 0xff;
+    if (p != PAGE_READWRITE && p != PAGE_EXECUTE_READWRITE) return false;
+    if (g_late_retries.fetch_add(1, std::memory_order_relaxed) == 0)
+        NXLOG_W(kTag, "write fault at %llx on a page that is read-write again (an import freeze ended meanwhile): the write runs again",
+                static_cast<unsigned long long>(addr));
+    return true;
+}
+
 LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
@@ -331,6 +410,7 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
     const ULONG_PTR kind = rec->ExceptionInformation[0];     // 0 read, 1 write, 8 execute
     if (kind != 0 && kind != 1) return EXCEPTION_CONTINUE_SEARCH;
     const uint64_t addr = static_cast<uint64_t>(rec->ExceptionInformation[1]);
+    if (heap_lazy_fault(addr)) return EXCEPTION_CONTINUE_EXECUTION;   // [memory] heap_lazy_commit: the first use of a heap page
     // A write into a range an import has frozen (ImportFreeze): wait for the import, then let the write run again (the page is
     // read-write again, or armed and handled below on the next fault).
     if (kind == 1 && freeze_overlaps(addr, addr + 1)) {
@@ -389,7 +469,21 @@ retry:
             if (test(r->guard.get(), pg)) { guarded_now = true; continue; }
             if (pass == 0 && !test(r->prot.get(), pg)) continue;
             const bool mine = release_page(r, pg);
-            if (mine) fault_stat(r, addr);
+            if (mine) {
+                fault_stat(r, addr);
+                if (pass == 0 && coalesce_on()) {      // neighbouring pages written in order: release the next ones with this one
+                    thread_local const Region* t_r = nullptr;
+                    thread_local uint64_t t_pg = 0, t_run = 0;
+                    t_run = t_r == r && pg == t_pg + 1 ? t_run + 1 : 1;
+                    t_r = r;
+                    t_pg = pg;
+                    if (t_run >= 3) {
+                        const uint64_t n = t_run >= 5 ? 16 : 8;
+                        release_ahead(r, pg, n);
+                        t_pg = pg + n;      // a write that goes on past the released pages faults on the next one: still in order
+                    }
+                }
+            }
             ours |= mine;
         }
     }
@@ -420,6 +514,7 @@ retry:
         }
     }
     g_busy.fetch_sub(1, std::memory_order_seq_cst);
+    if (!ours && heap_write_landed_late(addr)) return EXCEPTION_CONTINUE_EXECUTION;
     if (!ours) return EXCEPTION_CONTINUE_SEARCH;
     g_faults.fetch_add(1, std::memory_order_relaxed);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -472,6 +567,7 @@ Region* region_create(uint64_t addr, uint64_t size, const char* owner) {
     if (!size || !heap_exists()) return nullptr;
     const uint64_t start = addr & ~(kPage - 1), end = (addr + size + kPage - 1) & ~(kPage - 1);
     if (start < kHeapBase || end > kHeapBase + heap_reserved()) return nullptr;
+    g_coalesce.store(config_get_bool("memory", "write_watch_coalesce", true), std::memory_order_relaxed);
     auto r = std::make_unique<Region>();
     r->owner = owner ? owner : "unspecified";
     r->base = start;
@@ -708,6 +804,18 @@ bool all_valid_or_armed(const Region* r, uint64_t first, uint64_t count, const s
 
 uint64_t guard_faults() { return g_guard_faults.load(std::memory_order_relaxed); }
 
+void take_written_if_any(Region* r, std::vector<uint64_t>& out) {
+    if (!r || !r->any_written.exchange(false, std::memory_order_acq_rel)) return;
+    take_written(r, out);
+}
+
+uint64_t count_valid(const Region* r) {
+    if (!r) return 0;
+    uint64_t n = 0;
+    for (uint64_t w = 0; w < r->nwords; ++w) n += static_cast<uint64_t>(__builtin_popcountll(r->valid[w].load(std::memory_order_relaxed)));
+    return n;
+}
+
 void take_written(Region* r, std::vector<uint64_t>& out) {
     if (!r) return;
     for (uint64_t w = 0; w < r->nwords; ++w) {
@@ -792,9 +900,53 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
         }
         if (slot_ < 0) Sleep(i < 1000 ? 0 : 1);
     }
+    // [memory] freeze_table (default on): when the heap's page table says every page of the range is committed read-write (the guest's own
+    // protection), the read-write runs are the pages no region has armed or guarded (our read-only pages, by their bits), and no VirtualQuery
+    // is needed. Each VirtualQuery on the heap's section view walks the whole run of identical pages after the address (5 to 85 ms on a 10 GiB
+    // heap), and this loop ran under the exclusive lock that arm() and every write fault wait for: render-thread frames of 200-500 ms with
+    // "write-watch arming" 180 ms next to each pool import. The table is read before the lock (memory.cpp takes its lock first and the
+    // tracker's inside it); a change since shows in the epoch, and then, or with another freeze over the range, the walk is done as before.
+    const bool use_table = config_get_bool("memory", "freeze_table", true);   // read per freeze (imports are rare): the tests switch it
+    const uint64_t epoch = use_table ? heap_epoch() : 0;
+    const int table = use_table ? heap_rw_pages(lo, hi - lo) : -1;
     // Exclusive against arm() and region destruction: the read-write runs found here are ours until the destructor gives them back.
     AcquireSRWLockExclusive(&g_transitions);
-    for (uint64_t a = lo; a < hi;) {
+    bool done = false;
+    if (table == 1 && heap_epoch() == epoch) {
+        bool other = false;
+        for (int k = 0; k < kFreezeSlots && !other; ++k) {
+            if (k == slot_) continue;
+            const uint64_t h = g_frz[k].hi.load(std::memory_order_seq_cst);
+            other = h && g_frz[k].lo.load(std::memory_order_seq_cst) < hi && lo < h;
+        }
+        if (!other) {
+            const uint64_t np = (hi - lo) / kPage;
+            std::vector<uint64_t> ours((np + 63) / 64, 0);   // pages read-only (or no-access) because a region armed or guarded them
+            g_busy.fetch_add(1, std::memory_order_seq_cst);
+            for (RegionCursor cursor; Region* r = cursor.next();) {
+                const uint64_t rlo = std::max(lo, r->base), rhi = std::min(hi, r->base + r->npages * kPage);
+                for (uint64_t a = rlo; a < rhi; a += kPage)
+                    if (test(r->prot.get(), (a - r->base) / kPage)) {
+                        const uint64_t q = (a - lo) / kPage;
+                        ours[q >> 6] |= uint64_t{1} << (q & 63);
+                    }
+            }
+            g_busy.fetch_sub(1, std::memory_order_seq_cst);
+            for (uint64_t q = 0; q < np;) {
+                while (q < np && (ours[q >> 6] >> (q & 63) & 1)) ++q;
+                const uint64_t s = q;
+                while (q < np && !(ours[q >> 6] >> (q & 63) & 1)) ++q;
+                if (q > s) {
+                    DWORD was = 0;
+                    const uint64_t a = lo + s * kPage, e = lo + q * kPage;
+                    if (VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(e - a), PAGE_READONLY, &was)) runs_.emplace_back(a, e);
+                }
+            }
+            done = true;
+            g_freeze_table_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    for (uint64_t a = lo; !done && a < hi;) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi) != sizeof mbi) break;
         const uint64_t end = std::min<uint64_t>(hi, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
@@ -805,6 +957,20 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
         a = end;
     }
     ReleaseSRWLockExclusive(&g_transitions);
+}
+
+uint64_t freeze_table_hits() { return g_freeze_table_hits.load(std::memory_order_relaxed); }
+
+bool any_guarded(uint64_t lo, uint64_t hi) {
+    bool any = false;
+    g_busy.fetch_add(1, std::memory_order_seq_cst);
+    for (RegionCursor cursor; Region* r = cursor.next();) {
+        if (any) break;
+        const uint64_t a = std::max(lo, r->base), e = std::min(hi, r->base + r->npages * kPage);
+        if (a < e) any = any_set(r->guard.get(), (a - r->base) / kPage, (e - a + kPage - 1) / kPage);
+    }
+    g_busy.fetch_sub(1, std::memory_order_seq_cst);
+    return any;
 }
 
 ImportFreeze::~ImportFreeze() {
@@ -872,12 +1038,14 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
             if (test(r->prot.get(), q)) release_page(r, q);
         set_bits(r->valid.get(), first, count, false);
         set_bits(r->written.get(), first, count, true);
+        r->any_written.store(true, std::memory_order_release);   // after the bits, as release_page: take_written_if_any must see them
     });
 }
 
 void ban_section(uint64_t offset, uint64_t size) { forget(kHeapBase + offset, size, true); }
 
 uint64_t faults() { return g_faults.load(std::memory_order_relaxed); }
+uint64_t coalesced_pages() { return g_coalesced.load(std::memory_order_relaxed); }
 uint64_t fault_waits() { return g_waits.load(std::memory_order_relaxed); }
 
 }  // namespace nxrt::mem::ww

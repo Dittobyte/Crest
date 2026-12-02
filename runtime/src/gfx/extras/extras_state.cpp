@@ -9,6 +9,7 @@
 #include <mutex>
 
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/log.h"
 #include "extras/hdr_math.h"
 
@@ -20,11 +21,26 @@ std::string lower(std::string s) {
     return s;
 }
 
+bool temporal_mode(UpscaleMode m) { return m == UpscaleMode::Fsr3 || m == UpscaleMode::Dlss || m == UpscaleMode::Dlaa || m == UpscaleMode::Xess; }
+
+// The mode that runs: a game that upscales its own scene (game::Info::own_upscaler) takes no temporal [upscale] mode on top of it (the
+// settings keep the word, so the file is written back unchanged). Logged once per mode.
+UpscaleMode effective_mode(UpscaleMode m) {
+    if (!temporal_mode(m) || !game::info().own_upscaler) return m;
+    static std::atomic<int> logged{-1};
+    if (logged.exchange(static_cast<int>(m)) != static_cast<int>(m))
+        NXLOG_I("extras", "[upscale] mode %s is ignored: this game upscales its own scene ([dlss] upscaler answers its DLSS calls), so a second "
+                          "temporal upscaler would only add work; FSR 1 and NIS still scale the picture to the window",
+                m == UpscaleMode::Fsr3 ? "fsr3" : m == UpscaleMode::Dlss ? "dlss" : m == UpscaleMode::Dlaa ? "dlaa" : "xess");
+    return UpscaleMode::Off;
+}
+
 std::mutex g_mu;
 Settings g_settings;
 bool g_settings_set = false;
 std::atomic<int> g_upscale_mode{-1};          // -1: not read yet
 std::atomic<float> g_upscale_sharp{0.8f};
+std::atomic<int> g_dlss_preset{0};
 std::atomic<int> g_scene_scale{100};
 std::atomic<int> g_upscale_quality{static_cast<int>(UpscaleQuality::Quality)};
 std::atomic<float> g_pic_contrast{1.0f}, g_pic_saturation{1.0f}, g_pic_black{0.0f}, g_pic_gamma{1.0f};
@@ -49,7 +65,7 @@ const char* output_kind_name(OutputKind k) {
 Settings settings_from_config() {
     Settings s;
     const std::string hm = lower(config_get_str("hdr", "mode", "auto"));
-    s.hdr.mode = hm == "off" || hm == "0" || hm == "false" ? HdrMode::Off : hm == "on" || hm == "1" || hm == "true" ? HdrMode::On : hm == "native" ? HdrMode::Native : HdrMode::Auto;
+    s.hdr.mode = hm == "off" || hm == "0" || hm == "false" ? HdrMode::Off : hm == "on" || hm == "1" || hm == "true" ? HdrMode::On : hm == "native" || hm == "game" ? HdrMode::Native : HdrMode::Auto;
     const std::string hf = lower(config_get_str("hdr", "format", "auto"));
     s.hdr.format = hf == "hdr10" ? HdrFormat::Hdr10 : hf == "scrgb" ? HdrFormat::ScRgb : HdrFormat::Auto;
     s.hdr.peak_nits = std::clamp(config_get_double("hdr", "peak_nits", 0.0), 0.0, 10000.0);
@@ -65,6 +81,7 @@ Settings settings_from_config() {
                       : uq == "performance" ? UpscaleQuality::Performance : uq == "ultra_performance" || uq == "ultraperformance" ? UpscaleQuality::UltraPerformance
                       : uq == "custom" ? UpscaleQuality::Custom : UpscaleQuality::Quality;
     s.upscale.sharpness = std::clamp(config_get_double("upscale", "sharpness", 0.8), 0.0, 1.0);
+    s.upscale.dlss_preset = std::max(0, dlss_preset_from_word(lower(config_get_str("upscale", "dlss_preset", "default"))));
     s.upscale.scene_scale = static_cast<int>(std::clamp<int64_t>(config_get_int("upscale", "scene_scale", 100), 25, 100));
     s.upscale.fsr_dll = config_get_str("upscale", "fsr_dll", "");
     s.upscale.dlss_dll = config_get_str("upscale", "dlss_dll", "");
@@ -92,8 +109,9 @@ Settings settings() {
     if (!g_settings_set) {
         g_settings = settings_from_config();
         g_settings_set = true;
-        g_upscale_mode.store(static_cast<int>(g_settings.upscale.mode));
+        g_upscale_mode.store(static_cast<int>(effective_mode(g_settings.upscale.mode)));
         g_upscale_sharp.store(static_cast<float>(g_settings.upscale.sharpness));
+        g_dlss_preset.store(g_settings.upscale.dlss_preset);
         g_scene_scale.store(g_settings.upscale.scene_scale);
         g_upscale_quality.store(static_cast<int>(g_settings.upscale.quality));
         set_picture_live(g_settings.picture);
@@ -105,8 +123,9 @@ void set_settings(const Settings& s) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_settings = s;
     g_settings_set = true;
-    g_upscale_mode.store(static_cast<int>(s.upscale.mode));
+    g_upscale_mode.store(static_cast<int>(effective_mode(s.upscale.mode)));
     g_upscale_sharp.store(static_cast<float>(s.upscale.sharpness));
+    g_dlss_preset.store(s.upscale.dlss_preset);
     g_scene_scale.store(s.upscale.scene_scale);
     g_upscale_quality.store(static_cast<int>(s.upscale.quality));
     set_picture_live(s.picture);
@@ -151,7 +170,18 @@ UpscaleMode upscale_mode() {
 }
 
 float upscale_sharpness() { return g_upscale_sharp.load(std::memory_order_relaxed); }
-
+// A game with its own upscaler menu (Fortune's Weave: ObeliskChamber.ini [dlss] preset, F1 > Upscaler) decides the preset here; it wins over
+// [upscale] dlss_preset.
+std::atomic<int> g_dlss_preset_over{-2};      // -2: [dlss] preset not read yet, -1: none
+int dlss_preset() {
+    int o = g_dlss_preset_over.load(std::memory_order_relaxed);
+    if (o == -2) {
+        o = config_has("dlss", "preset") ? dlss_preset_from_word(lower(config_get_str("dlss", "preset", "default"))) : -1;
+        g_dlss_preset_over.store(o);
+    }
+    return o >= 0 ? o : g_dlss_preset.load(std::memory_order_relaxed);
+}
+void set_dlss_preset_override(int preset) { g_dlss_preset_over.store(preset < 0 ? -1 : preset); }
 int upscale_scene_scale() {
     upscale_mode();      // reads the settings once
     if (upscale_mode() == UpscaleMode::Dlaa) return 100;
@@ -167,10 +197,7 @@ UpscaleQuality upscale_quality() {
     return static_cast<UpscaleQuality>(g_upscale_quality.load(std::memory_order_relaxed));
 }
 
-bool upscale_temporal() {
-    const UpscaleMode m = upscale_mode();
-    return m == UpscaleMode::Fsr3 || m == UpscaleMode::Dlss || m == UpscaleMode::Dlaa || m == UpscaleMode::Xess;
-}
+bool upscale_temporal() { return temporal_mode(upscale_mode()); }
 
 int quality_percent(UpscaleQuality q) {
     switch (q) {
@@ -205,14 +232,9 @@ void hdr_set_state(const HdrState& s) {
 
 void hdr_refresh_levels() {
     HdrState hs = hdr_state();
-    if (!hs.scene_hdr) return;
+    if (!hs.scene_hdr && !hs.game_pq) return;
     const Settings es = settings();
     hdr_resolve_levels(es.hdr, hs.display_hdr, hs.display_peak_nits, hs.display_sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
-    if (es.hdr.mode == HdrMode::Native && es.hdr.paper_white_nits <= 0 && hs.game_standard_nits >= 80.0f) {
-        // the game's SDR-graded range is what a Switch 2 shows at the TV's paper white; [hdr] paper_white_nits, when set, still wins
-        hs.paper_white_nits = std::clamp(hs.game_standard_nits, 80.0f, 500.0f);
-        hs.peak_nits = std::max(hs.peak_nits, hs.paper_white_nits);
-    }
     hs.peak_ratio = hs.output == OutputKind::Sdr8 ? 1.0f : peak_ratio(hs.peak_nits, hs.paper_white_nits, static_cast<float>(es.hdr.highlight_boost));
     hdr_set_state(hs);
 }
@@ -233,8 +255,8 @@ const char* output_space_name(OutputKind k) {
 // After a declaration: levels, a metadata resend, and the one decision line (again only when what it says changes).
 void after_note() {
     hdr_refresh_levels();
-    if (!hdr_mode_native()) return;
     const HdrState hs = hdr_state();
+    if (!hs.game_pq) return;
     char line[512];
     std::snprintf(line, sizeof line,
                   "HDR native: game path on (vi layer luminance standard %.0f, extended %.0f nits; NVN window colour space %d, content max %.0f), "

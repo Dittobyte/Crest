@@ -12,13 +12,16 @@
 #include <fstream>
 #include <map>
 #include <tuple>
+#include <condition_variable>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -51,6 +54,7 @@ std::map<LayoutKey, ProgLayout> g_layouts;
 // the same signature get the same VkPipelineLayout handle, so the shader parts compiled for one are found again for the other.
 struct SharedLayout { VkDescriptorSetLayout sets[5] = {}; VkPipelineLayout layout = VK_NULL_HANDLE; };
 std::map<std::string, SharedLayout> g_shared_layouts;
+std::map<const ProgLayout*, ProgLayout> g_alpha_layouts;   // alpha_layout, under g_layout_mu
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_modules;
 std::mutex g_module_id_mu;
 std::unordered_map<VkShaderModule, SubgroupShader> g_module_subgroups;
@@ -70,8 +74,16 @@ struct GfxEntry {
     VkPipeline second = VK_NULL_HANDLE;
     VkPipeline alt = VK_NULL_HANDLE;                 // measurement only ([nvn] gpl_ab): the optimised pipeline, kept next to the linked one
     std::shared_ptr<PipeUpgrade> up;
+    uint64_t retry_at = 0;                           // a build that ran out of memory: built again from this presented frame on (0: never)
 };
 std::unordered_map<uint64_t, std::vector<GfxEntry>> g_gfx;
+// Review item "failed pipelines cached as null": a pipeline whose build failed was kept as null for the session, so every draw or dispatch
+// with its key was skipped. A failure for lack of memory (VK_ERROR_OUT_OF_HOST_MEMORY / OUT_OF_DEVICE_MEMORY, more likely on 8 GB cards
+// near their limit) is tried again 600 presented frames later; other failures stay as they were.
+constexpr uint64_t kPipeRetryFrames = 600;
+thread_local VkResult t_build_result = VK_SUCCESS;  // the last build_graphics_pipeline / create_compute result of this thread
+bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+std::map<std::tuple<const ShaderInfo*, VkPipelineLayout, std::vector<uint32_t>>, uint64_t> g_compute_retry;   // g_compute keys: retry frame
 // Compute pipelines by (shader, layout, integer samplers: set << 17 | binding << 1 | signed, see spirv_int_samplers; empty for the translated module).
 std::map<std::tuple<const ShaderInfo*, VkPipelineLayout, std::vector<uint32_t>>, VkPipeline> g_compute;
 std::map<std::pair<const ShaderInfo*, std::vector<uint32_t>>, VkShaderModule> g_int_samplers;   // their modules (null: could not be made)
@@ -103,6 +115,32 @@ VkShaderStageFlagBits stage_bit(ShaderStage s) {
 
 std::mutex g_cache_mu;
 std::atomic<bool> g_cache_ready{false};
+PipelineCacheOrigin g_cache_origin = PipelineCacheOrigin::none;
+
+std::string cache_identity() {
+    const VkPhysicalDeviceProperties& p = device().properties();
+    std::string s;
+    char b[32];
+    std::snprintf(b, sizeof b, "%04x:%04x:", p.vendorID, p.deviceID);
+    s = b;
+    for (uint8_t c : p.pipelineCacheUUID) {
+        std::snprintf(b, sizeof b, "%02x", c);
+        s += b;
+    }
+    return s;
+}
+
+// The file's header (VkPipelineCacheHeaderVersionOne): length 32 or more, version 1, then vendor, device and the driver's cache UUID.
+PipelineCacheOrigin check_header(const std::vector<char>& data, std::string* why) {
+    struct Hdr { uint32_t len, ver, vendor, device; uint8_t uuid[VK_UUID_SIZE]; } h;
+    if (data.size() < sizeof h) { *why = "shorter than its header"; return PipelineCacheOrigin::unreadable; }
+    std::memcpy(&h, data.data(), sizeof h);
+    if (h.len < sizeof h || h.ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) { *why = "not a pipeline cache header"; return PipelineCacheOrigin::unreadable; }
+    const VkPhysicalDeviceProperties& p = device().properties();
+    if (h.vendor != p.vendorID || h.device != p.deviceID) { *why = "made on another GPU"; return PipelineCacheOrigin::stale; }
+    if (std::memcmp(h.uuid, p.pipelineCacheUUID, VK_UUID_SIZE) != 0) { *why = "made by another driver build (a driver update)"; return PipelineCacheOrigin::stale; }
+    return PipelineCacheOrigin::loaded;
+}
 
 void ensure_cache() {
     if (g_cache_ready.load(std::memory_order_acquire)) return;
@@ -113,15 +151,27 @@ void ensure_cache() {
     std::vector<char> data;
     if (!g_cache_path.empty()) {
         if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
-            std::fseek(f, 0, SEEK_END);
-            const long len = std::ftell(f);
-            std::fseek(f, 0, SEEK_SET);
+            _fseeki64(f, 0, SEEK_END);                                   // 64-bit: std::ftell is a long, 32 bits on Windows
+            const int64_t len = _ftelli64(f);
+            _fseeki64(f, 0, SEEK_SET);
             if (len > 0) {
                 data.resize(static_cast<size_t>(len));
                 if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
             }
             std::fclose(f);
         }
+    }
+    if (!data.empty()) {
+        std::string why;
+        g_cache_origin = check_header(data, &why);
+        if (g_cache_origin != PipelineCacheOrigin::loaded) {
+            NXLOG_W(kTag, "pipeline cache %s (%zu bytes) is %s: not used, pipelines build again from scratch this time (%s)", g_cache_path.c_str(), data.size(),
+                    g_cache_origin == PipelineCacheOrigin::stale ? "out of date" : "unreadable", why.c_str());
+            data.clear();
+            data.shrink_to_fit();
+        }
+    } else if (!g_cache_path.empty()) {
+        NXLOG_I(kTag, "pipeline cache: no file yet (%s): every pipeline builds from scratch once", g_cache_path.c_str());
     }
     g_cache_big = data.size() >= (64u << 20);
     VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -137,28 +187,47 @@ void ensure_cache() {
     g_cache_ready.store(true, std::memory_order_release);
 }
 
-void save_cache() {
-    if (!g_cache || g_cache_path.empty()) return;
+// The cache's data is read out in two calls (size, then data); compiles go on between them unless pipeline_cache_lock is on, so the second
+// call can answer VK_INCOMPLETE when the cache grew meanwhile: then it asks again with room to spare (review item 5). The "dirty" flag and
+// the count of new pipelines are cleared only once the file is in place; a save that fails puts them back, so the next save comes as it
+// would have (before, a failed save cleared them and the new pipelines waited for the next new one, or were lost at the end).
+bool save_cache() {
+    if (!g_cache || g_cache_path.empty()) return false;
+    static std::mutex save_mu;                    // the cache-save thread and the rewarm thread both write it, and share the .tmp name
+    std::lock_guard<std::mutex> save_lk(save_mu);
     NXFT("pipe.cache.save");
-    g_cache_dirty.store(false);
-    g_new_since_save.store(0);
+    const bool was_dirty = g_cache_dirty.exchange(false);
+    const uint32_t was_new = g_new_since_save.exchange(0);
+    auto failed = [&] {
+        if (was_dirty) g_cache_dirty.store(true);
+        g_new_since_save.fetch_add(was_new);
+        return false;
+    };
     size_t n = 0;
     std::vector<char> data;
     {
         // no compile into the cache while the driver reads it out (Intel only by default: pipeline_cache_locked, #124)
         std::unique_lock<std::shared_mutex> lk;
         if (pipeline_cache_locked()) lk = std::unique_lock<std::shared_mutex>(pipeline_cache_mutex());
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
-        data.resize(n);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS) return;
+        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return failed();
+        VkResult r = VK_INCOMPLETE;
+        for (int attempt = 0; attempt < 4 && r == VK_INCOMPLETE; ++attempt) {
+            n += n / 4 + 4096;                    // room for what compiles add meanwhile
+            data.resize(n);
+            r = vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data());   // n becomes the size written
+        }
+        if (r != VK_SUCCESS) {
+            NXLOG_W(kTag, "pipeline cache: reading it out for the save failed (%d); the next save tries again", static_cast<int>(r));
+            return failed();
+        }
     }
     // written to a temporary file and renamed, so a process that ends in the middle of it leaves the old cache intact
     const std::string tmp = g_cache_path + ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return;
+        if (!f) return failed();
         f.write(data.data(), static_cast<std::streamsize>(n));
-        if (!f) return;
+        if (!f) return failed();
     }
     std::error_code ec;
     std::filesystem::rename(tmp, g_cache_path, ec);
@@ -166,6 +235,7 @@ void save_cache() {
         std::filesystem::remove(g_cache_path, ec);
         std::filesystem::rename(tmp, g_cache_path, ec);
     }
+    return ec ? failed() : true;
 }
 
 }  // namespace
@@ -191,10 +261,29 @@ bool pipeline_cache_dirty() {
     if (!g_cache_dirty.load(std::memory_order_relaxed)) return false;
     return !g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 3000;
 }
-void pipeline_cache_save() { save_cache(); }
+bool pipeline_cache_save() { return save_cache(); }
+PipelineCacheOrigin pipeline_cache_open() {
+    ensure_cache();
+    return g_cache_origin;
+}
+std::string pipeline_cache_identity() { return cache_identity(); }
+PipelineCacheOrigin pipeline_cache_peek() {
+    if (g_cache_ready.load(std::memory_order_acquire)) return g_cache_origin;
+    const std::string path = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
+    if (path.empty()) return PipelineCacheOrigin::none;
+    std::vector<char> head(32);
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return PipelineCacheOrigin::none;
+    const size_t n = std::fread(head.data(), 1, head.size(), f);
+    std::fclose(f);
+    if (n == 0) return PipelineCacheOrigin::none;                 // ensure_cache treats an empty file as no file
+    head.resize(n);
+    std::string why;
+    return check_header(head, &why);
+}
 // The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
 void pipeline_cache_flush() {
-    if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
+    if (g_cache_dirty.load(std::memory_order_relaxed) && (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300)) save_cache();
 }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
@@ -215,7 +304,52 @@ uint64_t GraphicsKey::hash() const {
 
 // A module for SPIR-V words. The translator declares OpCapability Float64 in every module although no module uses a 64-bit float;
 // devices without shaderFloat64 (Intel iGPUs) reject that, so the capability is dropped when no OpTypeFloat 64 exists.
-static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
+static VkShaderModule create_module(const std::vector<uint32_t>& words_in, const char* what) {
+    // [nvn] shader_replace_dir (measurement, default empty): a folder of replacement modules. A file named <hash>_<words>.spv, the shader's
+    // 16-digit hash and the word count of the module being made, takes that module's place before any of the changes below. The word
+    // count keeps a replacement for the translated shader away from the variants made from it (private outputs, HDR). It is for testing
+    // whether the same shader built another way (optimised, or decompiled and compiled again) runs faster; nothing ships such a file.
+    static const std::string replace_dir = config_get_str("nvn", "shader_replace_dir", "");
+    std::vector<uint32_t> replaced;
+    if (!replace_dir.empty() && what) {
+        const std::filesystem::path f = std::filesystem::path(replace_dir) / (std::string(what) + "_" + std::to_string(words_in.size()) + ".spv");
+        std::error_code ec;
+        const uintmax_t bytes = std::filesystem::file_size(f, ec);
+        if (!ec && bytes >= 20 && bytes % 4 == 0) {
+            std::vector<uint32_t> w(bytes / 4);
+            std::ifstream in(f, std::ios::binary);
+            if (in.read(reinterpret_cast<char*>(w.data()), static_cast<std::streamsize>(bytes)) && w[0] == 0x07230203u) {
+                replaced = std::move(w);
+                NXLOG_I(kTag, "%s: module of %zu words replaced by %s (%zu words; [nvn] shader_replace_dir)", what, words_in.size(),
+                        f.filename().string().c_str(), replaced.size());
+            } else {
+                NXLOG_W(kTag, "%s: %s is not a SPIR-V module, not used ([nvn] shader_replace_dir)", what, f.filename().string().c_str());
+            }
+        } else {
+            // A file for this hash under another word count: say which count this module has, so the file can be named for it.
+            static const std::unordered_set<std::string> hashes = [] {
+                std::unordered_set<std::string> v;
+                std::error_code e;
+                for (const auto& d : std::filesystem::directory_iterator(replace_dir, e)) {
+                    const std::string n = d.path().filename().string();
+                    const size_t u = n.find('_');
+                    if (u != std::string::npos) v.insert(n.substr(0, u));
+                }
+                NXLOG_I(kTag, "[nvn] shader_replace_dir = %s: files for %zu shader(s)", replace_dir.c_str(), v.size());
+                return v;
+            }();
+            static std::atomic<int> noted{0};
+            if (hashes.count(what) && noted.fetch_add(1, std::memory_order_relaxed) < 16) {
+                // The module as it is made is written beside the file as <hash>_<words>.orig.spv, to build the replacement from.
+                std::filesystem::path o = f;
+                o.replace_extension(".orig.spv");
+                if (!std::filesystem::exists(o, ec)) std::ofstream(o, std::ios::binary).write(reinterpret_cast<const char*>(words_in.data()), static_cast<std::streamsize>(words_in.size() * 4));
+                NXLOG_W(kTag, "%s: this module has %zu words and the folder has no %s; written as %s ([nvn] shader_replace_dir)", what, words_in.size(),
+                        f.filename().string().c_str(), o.filename().string().c_str());
+            }
+        }
+    }
+    const std::vector<uint32_t>& words = replaced.empty() ? words_in : replaced;
     std::vector<uint32_t> fixed;
     const std::vector<uint32_t>* code = &words;
     {
@@ -233,6 +367,22 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
             fixed = w;
             fixed.erase(fixed.begin() + static_cast<std::ptrdiff_t>(cap_at), fixed.begin() + static_cast<std::ptrdiff_t>(cap_at) + 2);
             code = &fixed;
+        } else if (uses64 && !device().features().shader_float64) {
+            // A GPU without shaderFloat64 (Intel Arc, Iris Xe: issue #81) loses the device on such a module. Four of Fortune's Weave's
+            // compute shaders (auto exposure) use doubles; Set up's [setup] intel_shaders translates them without, and this lowers the
+            // ones already translated with them. [gfx] lower_float64 = false: leave them (to test the translation path alone).
+            static const bool lower = config_get_bool("gfx", "lower_float64", true);
+            static std::mutex mu;
+            static int noted = 0;
+            const bool ok = lower && spirv_lower_float64(w, fixed);
+            if (ok) code = &fixed;
+            std::lock_guard<std::mutex> lk(mu);
+            if (noted++ < 16) {
+                if (ok) NXLOG_I(kTag, "%s: 64-bit floats made 32-bit for this GPU (no shaderFloat64; [gfx] lower_float64)", what ? what : "shader");
+                else NXLOG_W(kTag, "%s uses 64-bit floats, which this GPU lacks (no shaderFloat64), in a form that is not made 32-bit here: it may "
+                                   "hang the GPU. Set [setup] intel_shaders = true in ObeliskChamber.ini and press Set up%s",
+                             what ? what : "a shader", lower ? "" : " ([gfx] lower_float64 is false)");
+            }
         }
     }
     // Every Location output of a vertex / tessellation evaluation / geometry shader starts at (0,0,0,1) as on the console: a component the
@@ -241,6 +391,72 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // A float add to a storage buffer comes from the translator as a compare-and-swap loop; with shaderBufferFloat32AtomicAdd it becomes one
+    // OpAtomicFAddEXT (spirv_native_float_add): one atomic in place of a load and a retried CAS, and no loop for the driver to get wrong.
+    // [nvn] float_atomic_add = false: keep the loops (A/B).
+    static const bool float_add = config_get_bool("nvn", "float_atomic_add", true) && device().features().buffer_float32_atomic_add;
+    std::vector<uint32_t> native_add;
+    static std::once_flag float_add_note;
+    std::call_once(float_add_note, [] {
+        NXLOG_I(kTag, "float adds to buffers: %s", float_add ? "native atomic adds (VK_EXT_shader_atomic_float)"
+                                                              : (config_get_bool("nvn", "float_atomic_add", true) ? "compare-and-swap loops (the GPU has no shaderBufferFloat32AtomicAdd)"
+                                                                                                                  : "compare-and-swap loops ([nvn] float_atomic_add is false)"));
+    });
+    if (float_add) {
+        const int n = spirv_native_float_add(*code, native_add);
+        if (n > 0) {
+            code = &native_add;
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                NXLOG_I(kTag, "%s: %d float add loop(s) to a buffer are native atomic adds", what ? what : "shader", n);
+        }
+    }
+    // [nvn] relax_exact (measurement, default empty): shader hash prefixes, separated by commas or spaces, or `all`. Those modules lose
+    // their NoContraction decorations (spirv_relax_exact), so the driver's compiler may fuse and reorder their float maths. The Nsight
+    // trace of 0.3.1 shows the lighting shader 6385c299 holding 165 live registers; this tests whether the exact marks cost registers.
+    static const auto hash_list = [](const char* key) {
+        std::vector<std::string> v;
+        std::string cur;
+        for (const char c : config_get_str("nvn", key, "") + " ") {
+            if (c == ',' || c == ' ' || c == ';') {
+                if (!cur.empty()) v.push_back(cur);
+                cur.clear();
+            } else {
+                cur.push_back(c);
+            }
+        }
+        return v;
+    };
+    static const auto listed = [](const std::vector<std::string>& list, const char* hash) {
+        if (list.empty() || !hash) return false;
+        const std::string h = hash;
+        for (const std::string& r : list)
+            if (r == "all" || h.compare(0, r.size(), r) == 0) return true;
+        return false;
+    };
+    static const std::vector<std::string> relax = hash_list("relax_exact");
+    std::vector<uint32_t> relaxed;
+    if (listed(relax, what)) {
+        const int n = spirv_relax_exact(*code, relaxed);
+        if (n > 0) {
+            code = &relaxed;
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) NXLOG_I(kTag, "%s: %d exact-maths marks dropped ([nvn] relax_exact)", what, n);
+        }
+    }
+    // [nvn] no_unroll (measurement, default empty): the same kind of list. Every loop of those modules gets the DontUnroll loop control
+    // (spirv_no_unroll). Nsight shows the driver turning the lighting shader's 18,000 instructions into about 60,600 machine instructions,
+    // most likely by unrolling its 7 loops; this tests whether the hint is honoured and what it does to registers and time.
+    static const std::vector<std::string> no_unroll = hash_list("no_unroll");
+    std::vector<uint32_t> hinted;
+    if (listed(no_unroll, what)) {
+        const int n = spirv_no_unroll(*code, hinted);
+        if (n > 0) {
+            code = &hinted;
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) NXLOG_I(kTag, "%s: %d loop(s) marked DontUnroll ([nvn] no_unroll)", what, n);
+        }
+    }
     // [nvn] spirv_salt (measurement only): an OpSourceExtension with the salt in every module gives the driver a new shader hash, so a run
     // compiles every shader from scratch without touching the driver's own cache on disk.
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");
@@ -335,6 +551,26 @@ static VkShaderModule hdr_fragment_module(const ShaderInfo* fs) {
     std::vector<uint32_t> patched;
     VkShaderModule m = extras::hdr_tonemap_variant(fs->spirv, fs->hash, patched) ? create_module(patched, fs->hash.c_str()) : shader_module(fs);
     cache[fs] = m;
+    return m;
+}
+
+// The fragment shader with the game's alpha test (func; the reference is a push constant) as a kill before each return: one module per shader and function.
+static VkShaderModule alpha_test_module(const ShaderInfo* fs, uint32_t func) {
+    std::lock_guard<std::recursive_mutex> lk(g_module_mu);
+    static std::map<std::pair<const ShaderInfo*, uint32_t>, VkShaderModule> cache;
+    const auto key = std::make_pair(fs, func);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    VkShaderModule m = VK_NULL_HANDLE;
+    std::vector<uint32_t> patched;
+    if (spirv_alpha_test(fs->spirv, func, patched)) {
+        m = create_module(patched, fs->hash.c_str());
+        NXLOG_I(kTag, "%s: alpha test (function %u, reference from a push constant) added to the fragment shader", fs->hash.c_str(), func);
+    } else {
+        NXLOG_W(kTag, "%s: alpha test (function %u) is on but the fragment shader has no vec4 float output at Location 0; the unpatched module is used", fs->hash.c_str(), func);
+        m = hdr_fragment_module(fs);
+    }
+    cache[key] = m;
     return m;
 }
 
@@ -553,7 +789,9 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             ci.bindingCount = static_cast<uint32_t>(lbs[set].size());
             ci.pBindings = lbs[set].data();
             if (vkCreateDescriptorSetLayout(vkdev(), &ci, nullptr, &nl.sets[set]) != VK_SUCCESS) {
-                NXLOG_E(kTag, "descriptor set layout %d failed", set);
+                static int logged = 0;
+                if (logged++ < 8) NXLOG_E(kTag, "descriptor set layout %d failed", set);
+                for (int k = 0; k < set; ++k) vkDestroyDescriptorSetLayout(vkdev(), nl.sets[k], nullptr);   // asked again next time: none left behind
                 return nullptr;
             }
         }
@@ -564,7 +802,9 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         pci.pushConstantRangeCount = pcr.size ? 1 : 0;
         pci.pPushConstantRanges = pcr.size ? &pcr : nullptr;
         if (vkCreatePipelineLayout(vkdev(), &pci, nullptr, &nl.layout) != VK_SUCCESS) {
-            NXLOG_E(kTag, "pipeline layout failed");
+            static int logged = 0;
+            if (logged++ < 8) NXLOG_E(kTag, "pipeline layout failed");
+            for (int k = 0; k < 4; ++k) vkDestroyDescriptorSetLayout(vkdev(), nl.sets[k], nullptr);
             return nullptr;
         }
         sh = g_shared_layouts.emplace(sig, nl).first;
@@ -573,6 +813,12 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     pl.layout = sh->second.layout;
     pl.push_stages = pcr.stageFlags;
     pl.push_bytes = pcr.size;
+    // ProgLayout::writes_storage: begin_draw walked every binding of the program for this on each draw that changed its descriptors
+    // (technique from EmblemWeave, ported to fefw-recomp in #82)
+    static const bool ssbo_ro_pass = config_get_bool("nvn", "gfx_ssbo_readonly", true);
+    for (const BindingDesc& d : pl.bindings)
+        pl.writes_storage |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !(ssbo_ro_pass && !d.shader->refl.bindings[d.index].written)) ||
+                             d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     return &g_layouts.emplace(key, std::move(pl)).first->second;
 }
 
@@ -614,6 +860,7 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
                            : (i == 0 && !int_slots.empty()) ? producer_module(key.stage[i], nullptr, int_slots)
                            : (i == 1 && key.no_out)      ? no_output_module(key.stage[i])
                            : (i == 1 && key.dual_src)    ? dual_source_module(key.stage[i])
+                           : (i == 1 && key.alpha_func) ? alpha_test_module(key.stage[i], key.alpha_func)
                            : (i == 1)                    ? hdr_fragment_module(key.stage[i])
                                                          : shader_module(key.stage[i]);
         if (!m) return false;
@@ -630,6 +877,36 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
     return true;
 }
 
+// [nvn] shading_rate / shading_rate_file set (to anything, also "off") on a GPU with VK_KHR_fragment_shading_rate: every pipeline gets the
+// fragment shading rate as dynamic state, and the replay sets it per draw (nvn_replay.cpp). Decided once: pipelines made with and without
+// that dynamic state do not mix.
+bool shading_rate_enabled() {
+    static const bool on = device().features().fragment_shading_rate && (nxrt::config_has("nvn", "shading_rate") || nxrt::config_has("nvn", "shading_rate_file"));
+    return on;
+}
+
+const ProgLayout* alpha_layout(const ProgLayout& base) {
+    if (base.push_bytes || base.alpha_push) return &base;   // a generated stage's push constants already use the range: no variant
+    std::lock_guard<std::mutex> lk(g_layout_mu);
+    auto it = g_alpha_layouts.find(&base);
+    if (it != g_alpha_layouts.end()) return &it->second;
+    const VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4};
+    VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pci.setLayoutCount = base.sets[kPoolSet] ? 5 : 4;
+    pci.pSetLayouts = base.sets;
+    pci.pushConstantRangeCount = 1;
+    pci.pPushConstantRanges = &pcr;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(vkdev(), &pci, nullptr, &layout) != VK_SUCCESS) {
+        NXLOG_E(kTag, "alpha test pipeline layout failed: the draws run without the alpha test");
+        return &base;
+    }
+    ProgLayout a = base;
+    a.layout = layout;
+    a.alpha_push = true;
+    return &g_alpha_layouts.emplace(&base, std::move(a)).first->second;
+}
+
 const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
     static const VkDynamicState dyn[] = {
         VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
@@ -638,9 +915,10 @@ const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
         VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
         VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE, VK_DYNAMIC_STATE_DEPTH_BIAS,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_LINE_WIDTH};
-    static const VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
-                                                        sizeof(dyn) / sizeof(dyn[0]), dyn};
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_LINE_WIDTH,
+        VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR};      // the last one only with shading_rate_enabled()
+    static const uint32_t n = static_cast<uint32_t>(sizeof(dyn) / sizeof(dyn[0])) - (shading_rate_enabled() ? 0u : 1u);
+    static const VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, n, dyn};
     return &dy;
 }
 
@@ -696,6 +974,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     ensure_cache();
     const auto t0 = std::chrono::steady_clock::now();
 
+    t_build_result = VK_ERROR_UNKNOWN;
     VkPipelineShaderStageCreateInfo stages[5] = {};
     uint32_t ns = 0;
     const VkShaderStageFlagBits bits[5] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
@@ -795,6 +1074,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     gi.layout = layout.layout;
     VkPipeline pipe = VK_NULL_HANDLE;
     const VkResult r = create_graphics_pipeline_tracked(vkdev(), g_cache, &gi, &pipe);
+    t_build_result = r;
     const double ms_taken = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "graphics pipeline failed (%d): vs %s fs %s, %u colour targets", static_cast<int>(r), key.stage[0] ? key.stage[0]->hash.c_str() : "-",
@@ -815,6 +1095,12 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     ensure_cache();
     const uint64_t h = key.hash();
     auto& bucket = g_gfx[h];
+    for (auto it = bucket.begin(); it != bucket.end(); ++it)
+        if (it->first == key && it->retry_at && !it->second && nxrt::diag_frame_count() >= it->retry_at) {
+            bucket.erase(it);                    // its build ran out of memory a while ago: built again below
+            g_gfx_keys.sub(1);
+            break;
+        }
     for (auto& e : bucket)
         if (e.first == key) {
             counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -825,13 +1111,18 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     prewarm_init();
     VkPipeline pipe = VK_NULL_HANDLE;
     std::shared_ptr<PipeUpgrade> later;          // the key file's whole pipeline, still being built: it replaces the linked one
-    // compiled ahead on a worker; one being compiled is linked from its parts meanwhile when they are built (else waited for)
-    if (prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, &later)) {
+    // compiled ahead on a worker; one being compiled is linked from its parts meanwhile when they are built, else waited for, or, with
+    // [nvn] prewarm_wait = false (default) while frames are flowing, the draw is skipped until it is done (a cold driver cache, e.g. after a
+    // driver update, makes each of those builds tens to hundreds of ms on the render thread)
+    static const bool prewarm_wait = nxrt::config_get_bool("nvn", "prewarm_wait", false);
+    bool busy = false;
+    if (prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, &later, (!prewarm_wait && gpl_frames_flowing()) ? &busy : nullptr)) {
         ++g_pipeline_count;
         g_gfx_keys.add(1);
         bucket.push_back({key, pipe, VK_NULL_HANDLE, nullptr});
         return pipe;
     }
+    if (busy) return VK_NULL_HANDLE;             // nothing recorded: the next draw with this key asks again
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
     pipe = gpl_link(key, layout, later ? nullptr : &up, &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
@@ -850,11 +1141,16 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     }
     NXFT("pipe.create");
     pipe = build_graphics_pipeline(key, layout);
+    uint64_t retry_at = 0;
     if (pipe) {
         ++g_pipeline_count;
         g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
+    } else if (!up && out_of_memory(t_build_result)) {   // (with the key file's build under way, that one replaces it anyway)
+        retry_at = nxrt::diag_frame_count() + kPipeRetryFrames;
+        NXLOG_W(kTag, "graphics pipeline: out of memory (%d); its draws are skipped and it is built again in %llu frames",
+                static_cast<int>(t_build_result), static_cast<unsigned long long>(kPipeRetryFrames));
     }
-    bucket.push_back({key, pipe, VK_NULL_HANDLE, up});   // up: the key file's build, when one is under way, replaces this one (same pipeline)
+    bucket.push_back({key, pipe, VK_NULL_HANDLE, up, retry_at});   // up: the key file's build, when one is under way, replaces this one (same pipeline)
     return pipe;
 }
 
@@ -878,40 +1174,175 @@ static VkShaderModule int_sampler_module(const ShaderInfo* cs, const std::vector
     return m;
 }
 
+// One compute pipeline (any thread: the render thread at a dispatch, or a pipeline-library thread for compute_prebuild).
+static VkPipeline create_compute(const ShaderInfo* cs, VkPipelineLayout layout, VkShaderModule m) {
+    ensure_cache();
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, ubo_robustness()};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = m;
+    ci.stage.pName = "main";
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
+    configure_guest_subgroup(ci.stage, subgroup_size);
+    ci.layout = layout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
+    const uint64_t tp0 = nxrt::hitch_ticks();
+    std::shared_lock<std::shared_mutex> cache_lk;   // pipeline_cache_locked (#124)
+    if (g_cache && pipeline_cache_locked()) cache_lk = std::shared_lock<std::shared_mutex>(pipeline_cache_mutex());
+    const VkResult cr = vkCreateComputePipelines(vkdev(), g_cache, 1, &ci, nullptr, &pipe);
+    t_build_result = cr;
+    if (cache_lk.owns_lock()) cache_lk.unlock();
+    if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - tp0);
+    compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
+    if (cr != VK_SUCCESS) {
+        NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
+        return VK_NULL_HANDLE;
+    }
+    counters().pipelines_created.fetch_add(1);
+    g_pipes_created.add(1);
+    g_cache_dirty.store(true, std::memory_order_relaxed);
+    g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+    return pipe;
+}
+
+// ---- compute pipelines built ahead ([nvn] compute_async, nvn_pipeline.h compute_prebuild) ----------------------------------------
+// The key file and the shader parts cover graphics pipelines only: a compute shader the driver has not seen was compiled by the render thread at
+// its first dispatch. Now the game's nvnProgramSetShaders queues it for the pipeline-library threads; the dispatch takes the finished pipeline.
+namespace {
+struct CompJob {
+    int state = 0;                               // 0 queued, 1 building, 2 done, 3 taken over by the dispatch (g_comp_mu)
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+};
+std::mutex g_comp_mu;
+std::condition_variable g_comp_cv;
+std::unordered_map<const ShaderInfo*, std::shared_ptr<CompJob>> g_comp_jobs;
+struct CompStats {
+    uint64_t queued = 0, built = 0, taken = 0, waited = 0, claimed = 0, skipped = 0;
+    double wait_ms = 0, build_ms = 0;
+};
+CompStats g_comp_stats;
+int compute_async_mode() {                       // 0 off, 1 prebuild (wait for a build under way), 2 skip the dispatch while it builds
+    static const int m = [] {
+        const std::string v = nxrt::config_get_str("nvn", "compute_async", "prebuild");
+        return (v == "off" || v == "false" || v == "0") ? 0 : v == "skip" ? 2 : 1;
+    }();
+    return m;
+}
+}  // namespace
+
+void compute_prebuild(const ShaderInfo* cs) {
+    if (!cs || !compute_async_mode()) return;
+    auto job = std::make_shared<CompJob>();
+    {
+        std::lock_guard<std::mutex> lk(g_comp_mu);
+        if (!g_comp_jobs.emplace(cs, job).second) return;
+        ++g_comp_stats.queued;
+    }
+    const bool queued = gpl_queue_task([cs, job] {
+        {
+            std::lock_guard<std::mutex> lk(g_comp_mu);
+            if (job->state != 0) return;         // the dispatch came first and builds it itself
+            job->state = 1;
+        }
+        NXFT("pipe.compute.ahead");
+        const auto t0 = std::chrono::steady_clock::now();
+        const ShaderInfo* st[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
+        const ProgLayout* pl = prog_layout(st);
+        const VkShaderModule m = pl ? shader_module(cs) : VK_NULL_HANDLE;
+        const VkPipeline p = m ? create_compute(cs, pl->layout, m) : VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> lk(g_comp_mu);
+            job->pipe = p;
+            job->layout = pl ? pl->layout : VK_NULL_HANDLE;
+            job->state = 2;
+            ++g_comp_stats.built;
+            g_comp_stats.build_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        g_comp_cv.notify_all();
+    });
+    if (!queued) {                               // no pipeline-library threads: built at the dispatch as before
+        std::lock_guard<std::mutex> lk(g_comp_mu);
+        g_comp_jobs.erase(cs);
+        --g_comp_stats.queued;
+    }
+}
+
+// One line when something changed since the last call (the prewarm's saver thread calls it every 2 s).
+void compute_progress_log() {
+    std::lock_guard<std::mutex> lk(g_comp_mu);
+    static uint64_t last = 0;
+    const CompStats& c = g_comp_stats;
+    const uint64_t sig = c.queued + c.built * 3 + c.taken * 5 + c.waited * 7 + c.claimed * 11 + c.skipped * 13;
+    if (sig == last) return;
+    last = sig;
+    NXLOG_I(kTag, "compute pipelines ahead: %llu queued, %llu built (%.0f ms on workers), %llu taken by dispatches (%llu waited %.1f ms), %llu built by "
+                  "the dispatch itself, %llu dispatches skipped while building",
+            static_cast<unsigned long long>(c.queued), static_cast<unsigned long long>(c.built), c.build_ms, static_cast<unsigned long long>(c.taken),
+            static_cast<unsigned long long>(c.waited), c.wait_ms, static_cast<unsigned long long>(c.claimed), static_cast<unsigned long long>(c.skipped));
+}
+
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout, const std::vector<SpvIntSampler>& ints) {
     ensure_cache();
     std::vector<uint32_t> ikey;
     for (const SpvIntSampler& s : ints) ikey.push_back(s.set << 17 | s.binding << 1 | (s.is_signed ? 1u : 0u));
     const auto k = std::make_tuple(cs, layout.layout, ikey);
     auto it = g_compute.find(k);
-    if (it != g_compute.end()) return it->second;
-    VkShaderModule m = ints.empty() ? shader_module(cs) : int_sampler_module(cs, ints, ikey);
-    VkPipeline pipe = VK_NULL_HANDLE;
-    if (m) {
-        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, ubo_robustness()};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = m;
-        ci.stage.pName = "main";
-        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
-        configure_guest_subgroup(ci.stage, subgroup_size);
-        ci.layout = layout.layout;
-        const uint64_t tp0 = nxrt::hitch_ticks();
-        std::shared_lock<std::shared_mutex> cache_lk;   // pipeline_cache_locked (#124)
-        if (g_cache && pipeline_cache_locked()) cache_lk = std::shared_lock<std::shared_mutex>(pipeline_cache_mutex());
-        const VkResult cr = vkCreateComputePipelines(vkdev(), g_cache, 1, &ci, nullptr, &pipe);
-        if (cache_lk.owns_lock()) cache_lk.unlock();
-        if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - tp0);
-        if (cr != VK_SUCCESS) {
-            NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
-            pipe = VK_NULL_HANDLE;
-        } else {
-            counters().pipelines_created.fetch_add(1);
-            ++g_pipeline_count;
-            g_pipes_created.add(1);
-            g_cache_dirty.store(true, std::memory_order_relaxed);
-    g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+    if (it != g_compute.end()) {
+        const auto rt = it->second ? g_compute_retry.end() : g_compute_retry.find(k);
+        if (rt == g_compute_retry.end() || nxrt::diag_frame_count() < rt->second) return it->second;
+        g_compute_retry.erase(rt);               // its build ran out of memory a while ago: built again below
+        g_compute.erase(it);
+        g_compute_keys.sub(1);
+    }
+    if (ints.empty() && compute_async_mode()) {  // built ahead (compute_prebuild)?
+        std::unique_lock<std::mutex> lk(g_comp_mu);
+        auto jt = g_comp_jobs.find(cs);
+        if (jt != g_comp_jobs.end()) {
+            std::shared_ptr<CompJob> j = jt->second;
+            if (j->state == 0) {                 // still queued: build it here, now
+                j->state = 3;
+                g_comp_jobs.erase(jt);
+                ++g_comp_stats.claimed;
+            } else {
+                if (j->state == 1) {
+                    if (compute_async_mode() == 2 && gpl_frames_flowing()) {
+                        ++g_comp_stats.skipped;
+                        return VK_NULL_HANDLE;   // nothing recorded: the next dispatch asks again
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    {
+                        NXFT("pipe.compute.wait");
+                        g_comp_cv.wait(lk, [&] { return j->state == 2; });
+                    }
+                    ++g_comp_stats.waited;
+                    g_comp_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+                g_comp_jobs.erase(cs);
+                const VkPipeline built = j->pipe;
+                j->pipe = VK_NULL_HANDLE;
+                const bool same = j->state == 2 && j->layout == layout.layout;
+                if (same) ++g_comp_stats.taken;
+                lk.unlock();
+                if (same) {
+                    if (built) ++g_pipeline_count;
+                    g_compute[k] = built;
+                    g_compute_keys.add(1);
+                    return built;
+                }
+                if (built) vkDestroyPipeline(vkdev(), built, nullptr);   // another layout (not expected): built here below
+            }
         }
+    }
+    VkShaderModule m = ints.empty() ? shader_module(cs) : int_sampler_module(cs, ints, ikey);
+    t_build_result = VK_ERROR_UNKNOWN;
+    VkPipeline pipe = m ? create_compute(cs, layout.layout, m) : VK_NULL_HANDLE;
+    if (pipe) ++g_pipeline_count;
+    else if (out_of_memory(t_build_result)) {
+        g_compute_retry[k] = nxrt::diag_frame_count() + kPipeRetryFrames;
+        NXLOG_W(kTag, "compute pipeline for %s: out of memory (%d); its dispatches are skipped and it is built again in %llu frames", cs->hash.c_str(),
+                static_cast<int>(t_build_result), static_cast<unsigned long long>(kPipeRetryFrames));
     }
     g_compute[k] = pipe;                         // new key: the lookup above missed
     g_compute_keys.add(1);
@@ -973,6 +1404,7 @@ struct PoolCopy {
     uint64_t tex_version = 0, smp_version = 0;  // the registrations it holds
     uint64_t used = 0, used_before = 0;         // serial of the last submission that bound it, and of the one before that
     std::vector<uint32_t> pending;              // texture ids holding the dummy until their texture is in its sampled layout
+    std::vector<uint32_t> held;                 // the same for textures whose first upload waits for a later frame (pool_hold): looked at once a frame
 };
 struct PoolPair {
     Ref<TexturePool> tp;
@@ -1000,6 +1432,12 @@ struct PoolRes {
 std::vector<std::unique_ptr<PoolPair>> g_pool_pairs;
 std::vector<std::unique_ptr<PoolRes>> g_pool_res;
 std::vector<Ref<Texture>> g_layout_moves;       // pool_note_layout, drained by pool_textures_to_prepare
+// pool_hold ([nvn] pool_upload_ms): textures whose first upload waits for a later frame. Until the frame ends they are left out of the watch
+// lists and the sets' pending lists, which every draw that indexes the pools looks through (thousands of them while a load-in streams in);
+// at the first look of the next frame they are looked at again (one full scan, and back into the pending lists). Render thread.
+std::unordered_set<Texture*> g_held;
+uint64_t g_held_present = 0;
+size_t g_held_prev = 0;                         // how many the last frame that held any held back
 constexpr size_t kPoolWatchMax = 4096;          // a longer watch list becomes "look at every texture" (PoolRes::all)
 // Bumped by everything that may change whether a watched texture is ready to be sampled (a layout change, a CPU write). The end of a pass,
 // after which the replay no longer leaves its attachments alone, needs none: end_pass marks every binding dirty, so the next draw looks anyway.
@@ -1043,6 +1481,10 @@ VkDescriptorImageInfo pool_image(const TexturePool::Entry& e, VkImageViewType ty
     const bool flat = target == NVN_TEXTURE_TARGET_2D || target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_RECTANGLE ||
                       target == NVN_TEXTURE_TARGET_CUBEMAP || target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
     if (type == VK_IMAGE_VIEW_TYPE_CUBE ? !cube : !flat) return ii;
+    if (!t->gpu && !g_held.empty() && g_held.count(t)) {       // held back for a later frame, no image yet (pool_hold): the dummy meanwhile
+        *not_ready = true;
+        return ii;
+    }
     if (!tex_gpu(t)) return ii;
     if (tex_layout(t) != tex_sampled_layout(t)) {
         *not_ready = true;
@@ -1085,14 +1527,18 @@ VkDescriptorImageInfo pool_image(const TexturePool::Entry& e, VkImageViewType ty
 // Writes the elements of `ids` (all ids when null) of one set from the pools as they are now.
 void write_pool_textures(PoolCopy& c, TexturePool* tp, const std::vector<uint32_t>* ids) {
     static std::vector<VkDescriptorImageInfo> flat, cube;
-    std::vector<uint32_t> pending;
+    std::vector<uint32_t> pending, held;
     std::vector<VkWriteDescriptorSet> writes;
     auto element = [&](const TexturePool::Entry* e, uint32_t id, size_t at) {
         bool not_ready = false;
         static const TexturePool::Entry kNone;
         flat[at] = pool_image(e ? *e : kNone, VK_IMAGE_VIEW_TYPE_2D, &not_ready);
         cube[at] = pool_image(e ? *e : kNone, VK_IMAGE_VIEW_TYPE_CUBE, &not_ready);
-        if (not_ready) pending.push_back(id);
+        if (not_ready) {
+            Texture* t = e && e->used ? e->tex.get() : nullptr;
+            if (t && !g_held.empty() && g_held.count(t)) held.push_back(id);
+            else pending.push_back(id);
+        }
     };
     std::shared_lock<std::shared_mutex> lk;
     if (tp) lk = std::shared_lock<std::shared_mutex>(tp->lock);
@@ -1120,6 +1566,7 @@ void write_pool_textures(PoolCopy& c, TexturePool* tp, const std::vector<uint32_
             writes.push_back(w);
         }
         c.pending.clear();
+        c.held.clear();
     } else {
         flat.resize(ids->size());
         cube.resize(ids->size());
@@ -1137,14 +1584,18 @@ void write_pool_textures(PoolCopy& c, TexturePool* tp, const std::vector<uint32_
                 writes.push_back(w);
             }
         }
-        // the ids written now are no longer pending (unless they still are)
-        c.pending.erase(std::remove_if(c.pending.begin(), c.pending.end(), [&](uint32_t id) { return std::find(ids->begin(), ids->end(), id) != ids->end(); }),
-                        c.pending.end());
+        // the ids written now are no longer pending (unless they still are); sorted copy: a load-in streams in thousands of them
+        std::vector<uint32_t> written(ids->begin(), ids->end());
+        std::sort(written.begin(), written.end());
+        auto was_written = [&](uint32_t id) { return std::binary_search(written.begin(), written.end(), id); };
+        c.pending.erase(std::remove_if(c.pending.begin(), c.pending.end(), was_written), c.pending.end());
+        c.held.erase(std::remove_if(c.held.begin(), c.held.end(), was_written), c.held.end());
     }
     lk = {};
     vkUpdateDescriptorSets(vkdev(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     g_pool_writes.add(static_cast<int64_t>(ids ? ids->size() * 2 : 2ull * kPoolTextureCount));
     c.pending.insert(c.pending.end(), pending.begin(), pending.end());
+    c.held.insert(c.held.end(), held.begin(), held.end());
 }
 
 void write_pool_samplers(PoolCopy& c, SamplerPool* sp, const std::vector<uint32_t>* ids) {
@@ -1200,6 +1651,24 @@ bool changed_since(Pool* p, uint64_t from, uint64_t* now, std::vector<uint32_t>&
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     ids.erase(std::remove_if(ids.begin(), ids.end(), [](uint32_t id) { return id >= kPoolTextureCount; }), ids.end());
+    return true;
+}
+
+// The held textures of the frame that ended go back to being looked at (pool_hold). True when there were any.
+bool release_held() {
+    if (counters().presents.load(std::memory_order_relaxed) == g_held_present) return false;
+    if (g_held.empty()) {
+        g_held_prev = 0;                        // a frame went by without holding anything: no backlog
+        return false;
+    }
+    g_held_prev = g_held.size();
+    g_held.clear();
+    for (auto& r : g_pool_res) r->all = true;
+    for (auto& pp : g_pool_pairs)
+        for (PoolCopy& c : pp->copies) {
+            c.pending.insert(c.pending.end(), c.held.begin(), c.held.end());
+            c.held.clear();
+        }
     return true;
 }
 
@@ -1492,8 +1961,20 @@ void pool_texture_remade(Texture* t) {
     }
 }
 
+size_t pool_held_backlog() {
+    // the textures held in the frame that ended (released at the first look of this one), or held so far in this one
+    return std::max(g_held_prev, g_held.size());
+}
+
+void pool_hold(Texture* t) {
+    if (!t) return;
+    g_held.insert(t);
+    g_held_present = counters().presents.load(std::memory_order_relaxed);
+}
+
 void pool_textures_to_prepare(TexturePool* tp, std::vector<Texture*>& out) {
     if (!tp) return;
+    release_held();
     PoolRes& r = pool_res(tp);
     const uint64_t serial = current_serial();
     r.last_use = serial;
@@ -1587,6 +2068,11 @@ void pool_textures_to_prepare(TexturePool* tp, std::vector<Texture*>& out) {
     const size_t first = out.size();
     static const bool depth_readiness = config_get_bool("nvn", "depth_pool_readiness", true);
     auto look = [&](Texture* t) {
+        if (!g_held.empty() && g_held.count(t)) return;            // held back for this frame (pool_hold)
+        if (!t->gpu && tex_first_upload_deferrable(t)) {             // pending, its image made when its upload's turn comes
+            out.push_back(t);
+            return;
+        }
         if ((t->destroyed.load(std::memory_order_relaxed) && !t->gpu && !texture_registry_find_alias(t)) || !tex_gpu(t)) return;
         const bool pending = depth_readiness ? tex_pool_preparation_pending(t)
             : t->cpu_dirty.load(std::memory_order_relaxed) || tex_layout(t) != tex_sampled_layout(t);
@@ -1624,6 +2110,7 @@ void pool_textures_to_prepare(TexturePool* tp, std::vector<Texture*>& out) {
 }
 
 bool pool_state_moved(TexturePool* tp, SamplerPool* sp) {
+    if (release_held()) return true;
     if (!g_layout_moves.empty()) return true;
     PoolRes* r = nullptr;
     for (auto& x : g_pool_res)
@@ -1699,7 +2186,15 @@ void pipeline_shutdown() {
     VkDevice d = vkdev();
     prewarm_shutdown();
     gpl_stop();
-    if (!g_cache_big || g_new_since_save.load() >= 300) save_cache();
+    {
+        std::lock_guard<std::mutex> lk(g_comp_mu);
+        for (auto& [cs, j] : g_comp_jobs)
+            if (j->pipe) vkDestroyPipeline(d, j->pipe, nullptr);     // built ahead, never dispatched
+        g_comp_jobs.clear();
+        g_comp_stats = CompStats{};
+    }
+    // nothing new since the last save (the saver thread, a pipeline build): the file on disk is the cache already
+    if (g_cache_dirty.load() && (!g_cache_big || g_new_since_save.load() >= 300)) save_cache();
     for (auto& [h, bucket] : g_gfx)
         for (auto& e : bucket) {
             if (e.second) vkDestroyPipeline(d, e.second, nullptr);
@@ -1712,10 +2207,14 @@ void pipeline_shutdown() {
     for (auto& [k, p] : g_compute)
         if (p) vkDestroyPipeline(d, p, nullptr);
     g_compute.clear();
+    g_compute_retry.clear();
     for (auto& [k, m] : g_int_samplers)
         if (m) vkDestroyShaderModule(d, m, nullptr);
     g_int_samplers.clear();
     g_compute_keys.sub(g_compute_keys.get());
+    for (auto& [k, a] : g_alpha_layouts)
+        if (a.layout) vkDestroyPipelineLayout(d, a.layout, nullptr);
+    g_alpha_layouts.clear();
     g_layouts.clear();
     for (auto& [k, l] : g_shared_layouts) {          // the handles in g_layouts were copies of these
         if (l.layout) vkDestroyPipelineLayout(d, l.layout, nullptr);

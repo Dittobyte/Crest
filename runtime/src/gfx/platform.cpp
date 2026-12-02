@@ -486,6 +486,17 @@ float display_refresh_hz() {
     return m ? m->refresh_rate : 0.f;
 }
 
+bool desktop_pixel_size(int* w, int* h) {
+    *w = *h = 0;
+    if (!g_window) return false;
+    const SDL_DisplayMode* m = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(g_window));
+    if (!m || m->w <= 0 || m->h <= 0) return false;
+    const float d = m->pixel_density > 0.f ? m->pixel_density : 1.f;   // the mode is in screen coordinates; pixels = size x density
+    *w = static_cast<int>(m->w * d + 0.5f);
+    *h = static_cast<int>(m->h * d + 0.5f);
+    return true;
+}
+
 // ---- displays -----------------------------------------------------------------------------------------------------
 
 namespace {
@@ -505,7 +516,7 @@ int display_count() { return static_cast<int>(display_ids().size()); }
 
 bool display_name(int number, char* out, int cap) {
     if (!out || cap <= 0) return false;
-    out[0] = ' ';
+    out[0] = '\0';
     const std::vector<SDL_DisplayID> ids = display_ids();
     if (number < 1 || number > static_cast<int>(ids.size())) return false;
     const SDL_DisplayID id = ids[static_cast<size_t>(number - 1)];

@@ -140,7 +140,7 @@ void poll_capture(UiHost& host, Page& p) {
         if (p.fps_capture) {
             // The frame rate hotkey takes keyboard keys only; a mouse button or a wheel notch is dropped and the capture ends.
             if (reserved) {
-                set_notice(p, name + " opens this menu and cannot be the frame rate hotkey. Press another key, Escape cancels.", true);
+                set_notice(p, name + " opens this menu or the Mods window and cannot be the frame rate hotkey. Press another key, Escape cancels.", true);
                 host.begin_capture();
                 return;
             }
@@ -153,7 +153,7 @@ void poll_capture(UiHost& host, Page& p) {
         } else if (p.rebind >= 0 && p.rebind < static_cast<int>(p.edit.bindings.size())) {
             const Settings cur = host.settings();
             if (reserved || (id.kind == InKind::Key && id == cur.fps.key)) {
-                set_notice(p, name + (reserved ? " opens this menu" : " is the frame rate counter hotkey") + " and cannot be bound. Press another input, Escape cancels.", true);
+                set_notice(p, name + (reserved ? " opens this menu or the Mods window" : " is the frame rate counter hotkey") + " and cannot be bound. Press another input, Escape cancels.", true);
                 host.begin_capture();
                 return;
             }
@@ -612,8 +612,8 @@ void hdr_group(Page& p) {
 
     const int mode = static_cast<int>(h.mode);
     const bool mode_open = ImGui::BeginCombo("Mode##hdr_mode", kHdrModeNames[mode]);
-    tip("Off keeps the SDR picture, Auto uses HDR when the display and Windows offer it, On runs the HDR pipeline even without an HDR display. "
-        "Native is On with the levels the game declares for an HDR TV on Switch 2.");
+    tip("Off keeps the SDR picture. Auto and On turn the game's SDR picture into HDR (Auto when the display and Windows offer HDR, On always). "
+        "Native is the game's own HDR picture, as on a Switch 2 with an HDR TV (its Brightness options apply); it needs an HDR10 signal, else it works as On.");
     if (mode_open) {
         for (int i = 0; i < 4; ++i) {
             if (ImGui::Selectable(kHdrModeNames[i], i == mode) && i != mode) {
@@ -696,6 +696,26 @@ void upscale_group(Page& p) {
         }
         tip("The scene's render size per side: Native 100%, Quality 67%, Balanced 59%, Performance 50%, Ultra performance 33%, Custom the scene resolution "
             "below. Takes effect where the game renders its scene below the output size; otherwise the upscaler runs as native anti-aliasing.");
+    }
+
+    if (u.mode == extras::UpscaleMode::Dlss || u.mode == extras::UpscaleMode::Dlaa || extras::temporal_dlss_started()) {
+        static const int kPresets[] = {0, 11, 10, 12, 13, 5, 6};
+        static const char* const kPresetNames[] = {"Default (the DLSS file decides)", "K (transformer)", "J (transformer)", "L (transformer, 2nd generation)",
+                                                   "M (transformer, 2nd generation, faster)", "E (older model, lightest)", "F (older model)"};
+        int cur = 0;
+        for (int i = 0; i < 7; ++i)
+            if (kPresets[i] == u.dlss_preset) cur = i;
+        if (ImGui::BeginCombo("DLSS model##dlss_preset", kPresetNames[cur])) {
+            for (int i = 0; i < 7; ++i) {
+                if (ImGui::Selectable(kPresetNames[i], i == cur) && i != cur) {
+                    u.dlss_preset = kPresets[i];
+                    mark(p);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        tip("The neural network DLSS and DLAA run. The transformer models (K, J, L, M) look best and cost the most GPU time, above all on RTX 20 and 30 cards; "
+            "E and F are the older, lighter models. A DLSS file that no longer has the chosen model uses its default. Applies live.");
     }
 
     if (slider("Sharpness", &u.sharpness, 0.0, 1.0, "%.2f")) mark(p);
@@ -1097,6 +1117,22 @@ void audio_page(Page& p) {
     }
     restart_badge();
     tip("Where the sound plays. The game opens its audio device once, so a new choice takes effect at the next start. [audio] device in the ini wins over this.");
+    const bool surround = a.channels == 6;
+    if (ImGui::BeginCombo("Speakers", surround ? "5.1 surround" : "Stereo")) {
+        if (ImGui::Selectable("Stereo", !surround) && surround) {
+            a.channels = 2;
+            mark(p);
+        }
+        if (ImGui::Selectable("5.1 surround", surround) && !surround) {
+            a.channels = 6;
+            mark(p);
+        }
+        ImGui::EndCombo();
+    }
+    restart_badge();
+    tip("The channel layout the game mixes for: Stereo, or 5.1 surround (front left and right, centre, LFE, rear left and right). Windows "
+        "downmixes 5.1 to stereo on a stereo device, so pick 5.1 only for a 5.1 or 7.1 output (Windows sound settings: Configure speakers). "
+        "Takes effect at the next start. [audio] channels in the ini wins over this.");
     if (ImGui::Button("Refresh the device list")) load_audio_devices(p);
     ImGui::SameLine();
     ImGui::TextDisabled("%d devices", static_cast<int>(p.audio_devices.size()));

@@ -27,7 +27,22 @@ namespace {
 
 const std::string kSpvDirStr = nxtest::project_path("work/shader_cache/spirv");
 const char* kSpvDir = kSpvDirStr.c_str();
-const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+// spirv-val of the Vulkan SDK: %VULKAN_SDK%\Bin (set by the SDK installer), else the newest C:\VulkanSDK\<version>\Bin.
+std::string find_spirv_val() {
+    std::error_code ec;
+    if (const char* sdk = std::getenv("VULKAN_SDK"); sdk && *sdk) {
+        const fs::path p = fs::path(sdk) / "Bin" / "spirv-val.exe";
+        if (fs::exists(p, ec)) return p.string();
+    }
+    fs::path best;
+    for (const auto& e : fs::directory_iterator("C:\\VulkanSDK", ec)) {
+        const fs::path p = e.path() / "Bin" / "spirv-val.exe";
+        if (fs::exists(p, ec) && (best.empty() || e.path().filename().string() > best.parent_path().parent_path().filename().string())) best = p;
+    }
+    return best.empty() ? std::string("spirv-val.exe (not found)") : best.string();
+}
+const std::string kSpirvValStr = find_spirv_val();
+const char* kSpirvVal = kSpirvValStr.c_str();
 const char* kVertexHash = "a656883b0cdb8ebc";      // position only, no varyings
 const char* kConstFragHash = "062cfa5657f5388d";   // constant colour fragment shader, no Location 1 output
 
@@ -40,7 +55,7 @@ const char* absent_input() {
     std::error_code ec;
     if (!fs::exists(fs::path(kSpvDir) / (std::string(kVertexHash) + ".spv"), ec))
         return "shader cache absent (a656883b0cdb8ebc.spv not under work/shader_cache/spirv)";
-    if (!fs::exists(kSpirvVal, ec)) return "spirv-val not found at C:\\VulkanSDK\\1.4.363.0\\Bin";
+    if (!fs::exists(kSpirvVal, ec)) return "spirv-val not found (VULKAN_SDK\\Bin or C:\\VulkanSDK\\<version>\\Bin)";
     return nullptr;
 }
 
@@ -68,7 +83,10 @@ bool write_words(const std::string& path, const std::vector<uint32_t>& w) {
 int run_spirv_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
     const std::string spv = tag + ".spv", txt = tag + ".log";
     if (!write_words(spv, w)) return -1;
-    const std::string cmd = std::string(kSpirvVal) + " --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1";
+    // a path with spaces is quoted, and the whole line again: cmd /c drops the outer pair of quotes
+    const std::string exe = kSpirvValStr.find(' ') == std::string::npos ? kSpirvValStr : "\"" + kSpirvValStr + "\"";
+    std::string cmd = exe + " --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1";
+    if (exe[0] == '"') cmd = "\"" + cmd + "\"";
     const int rc = std::system(cmd.c_str());
     std::ifstream f(txt);
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -581,4 +599,229 @@ NXTEST(predict_int_fetches_retypes_the_light_grid) {
     REQUIRE(load_hash(kConstFragHash, plain));
     CHECK(gpu::spirv_predict_int_fetches(plain).empty());
     CHECK(gpu::spirv_predict_int_fetches(std::vector<uint32_t>{1u, 2u}).empty());
+}
+
+// The compute shader that adds floats to a buffer through the translator's compare-and-swap loop (issue #81 test build, big win #14):
+// the loop's CAS becomes OpAtomicFAddEXT through a float alias of set 1 binding 0, and the module stays valid.
+NXTEST(native_float_add_on_real_compute_shader) {
+    const char* kFloatAddHash = "ef6da91df3826bd7";
+    std::error_code ec;
+    if (!fs::exists(fs::path(kSpvDir) / (std::string(kFloatAddHash) + ".spv"), ec)) {
+        nxtest::skip("ef6da91df3826bd7.spv not under work/shader_cache/spirv");
+        return;
+    }
+    std::vector<uint32_t> in;
+    REQUIRE(load_hash(kFloatAddHash, in));
+    const std::vector<uint32_t> before = in;
+    std::vector<uint32_t> out;
+    CHECK_EQ(gpu::spirv_native_float_add(in, out), 1);
+    CHECK(in == before);
+    int cas = 0, fadd = 0;
+    for (size_t i = 5; i < out.size();) {
+        const uint32_t len = out[i] >> 16;
+        REQUIRE(len && i + len <= out.size());
+        if ((out[i] & 0xffff) == 230) ++cas;
+        if ((out[i] & 0xffff) == 6035) ++fadd;
+        i += len;
+    }
+    CHECK_EQ(fadd, 1);
+    CHECK_EQ(cas, 0);
+    std::vector<uint32_t> again = {7u};
+    CHECK_EQ(gpu::spirv_native_float_add(out, again), 0);   // nothing left to rewrite: out untouched
+    CHECK_EQ(again.size(), size_t(1));
+    if (!fs::exists(kSpirvVal, ec)) {
+        nxtest::skip("spirv-val not found (VULKAN_SDK\\Bin or C:\\VulkanSDK\\<version>\\Bin)");
+        return;
+    }
+    std::string log;
+    const int rc = run_spirv_val(out, "spirv_patch_fadd", log);
+    CHECK_MSG(rc == 0, "spirv-val exit " + std::to_string(rc) + ": " + log);
+}
+
+NXTEST(native_float_add_ignores_other_modules) {
+    std::vector<uint32_t> out = {7u};
+    CHECK_EQ(gpu::spirv_native_float_add(std::vector<uint32_t>{0x07230203u, 0x10300u, 0, 1, 0}, out), 0);
+    CHECK_EQ(gpu::spirv_native_float_add(std::vector<uint32_t>{1u, 2u}, out), 0);
+    CHECK_EQ(out.size(), size_t(1));
+    if (absent_input()) return;
+    std::vector<uint32_t> vs;
+    REQUIRE(load_hash(kVertexHash, vs));
+    CHECK_EQ(gpu::spirv_native_float_add(vs, out), 0);
+}
+
+// ---- spirv_relax_exact ([nvn] relax_exact) ----------------------------------------------------------------------------------------
+NXTEST(relax_exact_drops_only_no_contraction) {
+    std::vector<uint32_t> w = {0x07230203u, 0x00010300u, 0u, 20u, 0u};
+    auto op = [&](uint32_t code, std::initializer_list<uint32_t> operands) {
+        w.push_back(static_cast<uint32_t>((operands.size() + 1) << 16) | code);
+        w.insert(w.end(), operands.begin(), operands.end());
+    };
+    op(17, {1});                  // Capability Shader
+    op(14, {0, 1});               // MemoryModel Logical GLSL450
+    op(71, {9, 42});              // Decorate %9 NoContraction
+    op(71, {7, 30, 0});           // Decorate %7 Location 0
+    op(71, {10, 42});             // Decorate %10 NoContraction
+    op(71, {8, 0});               // Decorate %8 RelaxedPrecision
+    op(22, {5, 32});              // %5 float
+    const std::vector<uint32_t> before = w;
+    std::vector<uint32_t> out;
+    CHECK_EQ(gpu::spirv_relax_exact(w, out), 2);
+    CHECK(w == before);
+    CHECK_EQ(out.size(), before.size() - 6);
+    int decorations = 0;
+    for (size_t i = 5; i < out.size();) {
+        const uint32_t len = out[i] >> 16;
+        REQUIRE(len && i + len <= out.size());
+        if ((out[i] & 0xffff) == 71) {
+            ++decorations;
+            CHECK(out[i + 2] != 42u);
+        }
+        i += len;
+    }
+    CHECK_EQ(decorations, 2);
+    std::vector<uint32_t> again = {7u};
+    CHECK_EQ(gpu::spirv_relax_exact(out, again), 0);     // nothing left: out untouched
+    CHECK_EQ(again.size(), size_t(1));
+    CHECK_EQ(gpu::spirv_relax_exact(std::vector<uint32_t>{1u, 2u}, again), 0);
+    CHECK_EQ(gpu::spirv_relax_exact(std::vector<uint32_t>{0x07230203u, 0x10300u, 0, 1, 0, 0x00050047u, 1}, again), 0);   // a cut-off instruction
+    CHECK_EQ(again.size(), size_t(1));
+}
+
+// ---- spirv_no_unroll ([nvn] no_unroll) ----------------------------------------------------------------------------------------------
+NXTEST(no_unroll_marks_every_loop) {
+    std::vector<uint32_t> w = {0x07230203u, 0x00010300u, 0u, 20u, 0u};
+    auto op = [&](uint32_t code, std::initializer_list<uint32_t> operands) {
+        w.push_back(static_cast<uint32_t>((operands.size() + 1) << 16) | code);
+        w.insert(w.end(), operands.begin(), operands.end());
+    };
+    op(17, {1});                  // Capability Shader
+    op(246, {5, 6, 0});           // LoopMerge %5 %6 None
+    op(246, {7, 8, 1});           // LoopMerge %7 %8 Unroll
+    op(246, {9, 10, 2});          // LoopMerge %9 %10 DontUnroll (already)
+    op(247, {11, 0});             // SelectionMerge %11 None
+    const std::vector<uint32_t> before = w;
+    std::vector<uint32_t> out;
+    CHECK_EQ(gpu::spirv_no_unroll(w, out), 2);
+    CHECK(w == before);
+    REQUIRE(out.size() == before.size());
+    int loops = 0;
+    for (size_t i = 5; i < out.size();) {
+        const uint32_t len = out[i] >> 16;
+        REQUIRE(len && i + len <= out.size());
+        if ((out[i] & 0xffff) == 246) {
+            ++loops;
+            CHECK_EQ(out[i + 3], 2u);
+        } else {
+            for (uint32_t k = 0; k < len; ++k) CHECK_EQ(out[i + k], before[i + k]);
+        }
+        i += len;
+    }
+    CHECK_EQ(loops, 3);
+    std::vector<uint32_t> again = {7u};
+    CHECK_EQ(gpu::spirv_no_unroll(out, again), 0);     // nothing left: out untouched
+    CHECK_EQ(gpu::spirv_no_unroll(std::vector<uint32_t>{1u, 2u}, again), 0);
+    CHECK_EQ(again.size(), size_t(1));
+}
+
+// ---- spirv_lower_float64 (GPUs without shaderFloat64) ---------------------------------------------------------------------------
+namespace {
+// A compute module in the shape of the game's auto-exposure shaders: a double function variable, a double built by PackDouble2x32 of
+// a constant, FConvert both ways and a multiply. vector_of_doubles: also declares a vector of doubles (a shape that is refused).
+std::vector<uint32_t> f64_module(bool vector_of_doubles) {
+    std::vector<uint32_t> w = {0x07230203u, 0x00010300u, 0u, 40u, 0u};
+    auto op = [&](uint32_t code, std::initializer_list<uint32_t> operands) {
+        w.push_back(static_cast<uint32_t>((operands.size() + 1) << 16) | code);
+        w.insert(w.end(), operands.begin(), operands.end());
+    };
+    op(17, {1});                                                   // Capability Shader
+    op(17, {10});                                                  // Capability Float64
+    op(11, {1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u});        // %1 = ExtInstImport "GLSL.std.450"
+    op(14, {0, 1});                                                // MemoryModel Logical GLSL450
+    op(15, {5, 2, 0x6e69616du, 0u});                               // EntryPoint GLCompute %2 "main"
+    op(16, {2, 17, 1, 1, 1});                                      // ExecutionMode %2 LocalSize 1 1 1
+    op(19, {3});                                                   // %3 void
+    op(33, {4, 3});                                                // %4 fn void()
+    op(22, {5, 32});                                               // %5 float
+    op(22, {6, 64});                                               // %6 double
+    op(21, {7, 32, 0});                                            // %7 uint
+    op(23, {8, 7, 2});                                             // %8 uvec2
+    op(32, {9, 7, 6});                                             // %9 ptr Function double
+    if (vector_of_doubles) op(23, {30, 6, 2});                     // %30 dvec2
+    op(43, {7, 10, 0u});                                           // %10 uint 0
+    op(43, {7, 11, 0x41f00000u});                                  // %11 uint: the high word of 2^32 as a double
+    op(44, {8, 12, 10, 11});                                       // %12 uvec2(0, hi)
+    op(43, {5, 13, 0x3f800000u});                                  // %13 float 1.0
+    op(54, {3, 2, 0, 4});                                          // %2 = Function
+    op(248, {14});                                                 // Label
+    op(59, {9, 15, 7});                                            // %15 = Variable Function
+    op(12, {6, 16, 1, 59, 12});                                    // %16 = PackDouble2x32(%12)
+    op(115, {6, 17, 13});                                          // %17 = FConvert double(1.0)
+    op(133, {6, 18, 16, 17});                                      // %18 = FMul
+    op(62, {15, 18});                                              // Store
+    op(61, {6, 19, 15});                                           // %19 = Load
+    op(115, {5, 20, 19});                                          // %20 = FConvert float
+    op(253, {});                                                   // Return
+    op(56, {});                                                    // FunctionEnd
+    return w;
+}
+}  // namespace
+
+NXTEST(lower_float64_auto_exposure_shape) {
+    const std::vector<uint32_t> in = f64_module(false);
+    std::vector<uint32_t> out;
+    REQUIRE(gpu::spirv_lower_float64(in, out));
+    bool cap64 = false, type64 = false, const_2p32 = false, fconvert = false;
+    for (size_t i = 5; i < out.size();) {
+        const uint32_t len = out[i] >> 16, code = out[i] & 0xffff;
+        REQUIRE(len != 0);
+        if (code == 17 && out[i + 1] == 10) cap64 = true;
+        if (code == 22 && out[i + 2] == 64) type64 = true;
+        if (code == 43 && out[i + 1] == 5 && out[i + 3] == 0x4f800000u) const_2p32 = true;   // 2^32 as a float
+        if (code == 115) fconvert = true;
+        i += len;
+    }
+    CHECK(!cap64);
+    CHECK(!type64);
+    CHECK(const_2p32);
+    CHECK(!fconvert);
+    CHECK(out[3] == in[3] + 1);   // one new constant
+    std::error_code ec;
+    if (fs::exists(kSpirvVal, ec)) {
+        std::string log;
+        CHECK_MSG(run_spirv_val(in, "lower64_in", log) == 0, "the test module itself: " + log);
+        CHECK_MSG(run_spirv_val(out, "lower64_out", log) == 0, "spirv-val: " + log);
+    }
+    std::vector<uint32_t> untouched;
+    CHECK(!gpu::spirv_lower_float64(f64_module(true), untouched));   // a vector of doubles is not lowered
+    CHECK(untouched.empty());
+}
+
+// Every module of the shader cache that uses doubles (four in Fortune's Weave) is lowered, and spirv-val accepts the result.
+NXTEST(lower_float64_shader_cache) {
+    std::error_code ec;
+    if (!fs::exists(kSpvDir, ec) || !fs::exists(kSpirvVal, ec)) {
+        nxtest::skip("shader cache or spirv-val absent");
+        return;
+    }
+    int found = 0;
+    for (const auto& e : fs::directory_iterator(kSpvDir, ec)) {
+        if (e.path().extension() != ".spv") continue;
+        std::vector<uint32_t> w;
+        if (!load_words(e.path(), w)) continue;
+        bool uses64 = false;
+        for (size_t i = 5; i < w.size() && !uses64;) {
+            const uint32_t len = w[i] >> 16;
+            if (len == 0) break;
+            uses64 = (w[i] & 0xffff) == 22 && w[i + 2] == 64;
+            i += len;
+        }
+        if (!uses64) continue;
+        ++found;
+        std::vector<uint32_t> out;
+        CHECK_MSG(gpu::spirv_lower_float64(w, out), e.path().filename().string() + " was not lowered");
+        if (out.empty()) continue;
+        std::string log;
+        CHECK_MSG(run_spirv_val(out, "lower64_cache", log) == 0, e.path().filename().string() + ": " + log);
+    }
+    if (!found) nxtest::skip("no module of the shader cache uses doubles");
 }

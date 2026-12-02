@@ -67,7 +67,7 @@ constexpr uint64_t kJcmsRingSize = 0x2C8;      // per JcmsHandle index (npad * 2
 constexpr uint64_t kJcmsMinSize = 16 * kJcmsRingSize;
 // NmouseType bits (from the client: GetNmouseHandles asks for exactly 2 then exactly 4, the game asks 4 for its "right" side and 2 for
 // "left", GetMergedNmouseHandle takes the first entry with bit 0).
-constexpr uint32_t kNmTypeMerged = 1u << 0, kNmTypeJoyLeftJcms = 1u << 1, kNmTypeJoyRightJcms = 1u << 2;
+[[maybe_unused]] constexpr uint32_t kNmTypeMerged = 1u << 0, kNmTypeJoyLeftJcms = 1u << 1, kNmTypeJoyRightJcms = 1u << 2;
 constexpr uint64_t kNmHandleMerged = 0x4E4D0001, kNmHandleRight = 0x4E4D0002;   // opaque, only compared
 constexpr uint32_t kNmAttrConnected = 1u << 1;  // the game counts frames with this bit to switch to mouse controls
 
@@ -495,7 +495,7 @@ void jcms_setup(HidState& s) {
 //   late (a load or a stall is no reason to change hands). Auto mode sets it when the mouse really moves (jc2_wake raw counts within
 //   0.25 s), clicks or scrolls, and clears it at once on any key or pad input (Jc2Feed::other_seq): the last device used wins and a
 //   still or jittery mouse never takes over. The game leaves its mouse controls after its own timer (main 0x19c7024; Fortune's Weave's
-//   module cuts it short, fefw_mouse.cpp). On mode keeps the bit set while the window has focus. Motion while the mouse is lifted only
+//   module cuts it short, ObeliskChamber_mouse.cpp). On mode keeps the bit set while the window has focus. Motion while the mouse is lifted only
 //   counts toward the wake test.
 // Caller holds st().mu.
 void sample_nmouse(HidState& s, const InputSnapshot&) {

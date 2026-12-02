@@ -19,6 +19,13 @@ export function stepTitle(x) {
   return text === key ? x.title : text;
 }
 
+/** A setup step's note (`detail` from setup_status), "" when it has none. */
+export function stepDetail(x) {
+  if (!x.detail) return '';
+  const m = /^new hook sites from (.+): Set up lifts the game with them$/.exec(x.detail);
+  return m ? t('setup.stepDetail.modSites', { mods: m[1] }) : x.detail;
+}
+
 /** One entry of a dump check list ("exefs/main is decrypted", "supported version (...)"). */
 export function checkText(label) {
   if (label === 'exefs/main is decrypted') return t('setup.check.decrypted');
@@ -49,17 +56,32 @@ export function dumpText(s) {
 /** The line a run of the game ends with (play.rs). */
 export function statusText(s) {
   const m = (s && s.message) || '';
-  if (m === 'Starting fefw.exe...') return t('play.starting');
-  if (m === 'fefw.exe exited normally.') return t('play.exitedOk');
-  if (m === 'fefw.exe was ended by the system.') return t('play.killedBySystem');
-  let x = /^fefw\.exe started \(process (\d+)\)$/.exec(m);
+  if (m === 'Starting ObeliskChamber.exe...') return t('play.starting');
+  if (m === 'ObeliskChamber.exe exited normally.') return t('play.exitedOk');
+  if (m === 'ObeliskChamber.exe was ended by the system.') return t('play.killedBySystem');
+  let x = /^ObeliskChamber\.exe started \(process (\d+)\)$/.exec(m);
   if (x) return t('play.started', { pid: x[1] });
-  x = /^Could not start fefw\.exe: (.+)$/.exec(m);
+  x = /^Could not start ObeliskChamber\.exe: (.+)$/.exec(m);
   if (x) return t('play.startFailed', { error: x[1] });
-  x = /^Lost track of fefw\.exe: (.+)$/.exec(m);
+  x = /^Lost track of ObeliskChamber\.exe: (.+)$/.exec(m);
   if (x) return t('play.lostTrack', { error: x[1] });
-  x = /^fefw\.exe exited with code (-?\d+) \(0x([0-9A-Fa-f]+)\)\.$/.exec(m);
+  x = /^ObeliskChamber\.exe exited with code (-?\d+) \(0x([0-9A-Fa-f]+)\)\.$/.exec(m);
   if (x) return t('play.exitedCode', { code: x[1], hex: x[2].toUpperCase() });
+  // the pipeline build before play (pipelines.rs)
+  if (m === 'Building pipelines...') return t('play.buildStarting');
+  if (m === 'Stopping the pipeline build...') return t('play.buildStopping');
+  if (m === 'Pipelines are already built for this GPU and driver.') return t('play.buildReady');
+  if (m === 'The pipeline build stopped; what was built is kept.') return t('play.buildStopped');
+  x = /^Building pipelines: (\d+) of (\d+)$/.exec(m);
+  if (x) return t('play.buildProgress', { done: x[1], total: x[2] });
+  x = /^Pipelines built: (\d+) in (\d+) s\.$/.exec(m);
+  if (x) return t('play.buildDone', { built: x[1], seconds: x[2] });
+  x = /^Pipelines built: (\d+) in (\d+) s \((\d+) could not be built\)\.$/.exec(m);
+  if (x) return t('play.buildDoneFailed', { built: x[1], seconds: x[2], failed: x[3] });
+  x = /^The pipeline build ended without a result \(exit code (-?\d+|none)\)\. See (.+)\.$/.exec(m);
+  if (x) return t('play.buildNoResult', { code: x[1], log: x[2] });
+  x = /^The pipeline build failed: (.*)$/.exec(m);
+  if (x) return t('play.buildFailed', { error: x[1] });
   return m;
 }
 

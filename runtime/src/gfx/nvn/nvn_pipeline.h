@@ -42,12 +42,18 @@ struct ProgLayout {
     bool has_set[5] = {};
     VkShaderStageFlags push_stages = 0;         // push constant range [0, push_bytes) of generated stages (ShaderInfo::push_bytes); 0 = none
     uint32_t push_bytes = 0;
+    // The alpha-test variant of a program's layout (alpha_layout): the same sets and one more push constant range, FRAGMENT [0, 4) = the
+    // reference of the game's alpha test (spirv_alpha_test reads it). Draws that run the alpha-test fragment variant use this layout.
+    bool alpha_push = false;
     // Set 0 (the uniform buffers) is a push descriptor set ([nvn] push_uniforms): the replay pushes its buffers with each draw that changes
     // them (vkCmdPushDescriptorSetKHR) instead of finding or making a descriptor set for them. Every binding of it is a buffer.
     bool push_set0 = false;
     // Set 0 is pushed and nothing outside it depends on the uniform buffers (no texture handle read from a uniform block): a draw whose
     // only change is a uniform buffer binding pushes set 0 again and keeps the other sets it has bound ([nvn] ubo_only_rebind).
     bool ubo_only = false;
+    // A storage buffer the program's shaders write (one [nvn] gfx_ssbo_readonly proves read-only does not count) or a storage image: a draw of
+    // this program writes memory. A property of the program, worked out once in prog_layout instead of over every binding per draw.
+    bool writes_storage = false;
 };
 
 // [nvn] push_uniforms (default true): programs whose set 0 fits the device's push descriptor limit push it (ProgLayout::push_set0). False when the
@@ -56,6 +62,8 @@ bool push_uniforms_on();
 
 // Stages by NVN stage index (0 vertex, 1 fragment, 2 geometry, 5 compute); null = absent.
 const ProgLayout* prog_layout(const ShaderInfo* const stages[6]);
+// The layout of `base` with the alpha-test push constant (cached per base; `base` itself when it has push constants of its own).
+const ProgLayout* alpha_layout(const ProgLayout& base);
 
 // Vertex input for the key.
 struct KeyAttr {
@@ -91,6 +99,10 @@ struct GraphicsKey {
     // Tessellation control and evaluation stages (null: none). Last, so that the prewarm key file keeps its record layout (it records the bytes
     // before these and never a tessellated key). A key with them has topology PATCH_LIST and patch_control_points = the NVN patch size.
     const ShaderInfo* tess[2] = {};
+    // After the tessellation stages, so that the prewarm key file keeps its record layout (it records the bytes before them): the fixed-function
+    // alpha test of the game ([nvn] alpha_test). alpha_func = NVNalphaFunc 1..7 (0: none / ALWAYS); the fragment shader then runs as a variant
+    // that kills the invocation when the test fails (spirv_alpha_test); the reference is a push constant (ProgLayout::alpha_push).
+    uint8_t alpha_func = 0, alpha_pad[7] = {};
     bool operator==(const GraphicsKey& o) const;
     uint64_t hash() const;
 };
@@ -109,6 +121,7 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
 std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key);
 // The dynamic state list every graphics pipeline and pipeline library uses.
 const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state();
+bool shading_rate_enabled();     // the fragment shading rate is part of it ([nvn] shading_rate)
 // The pNext of every translated shader stage: robust uniform buffer access ([nvn] robust_ubo), or null when off or not supported.
 const void* ubo_robustness();
 VkPipelineCache pipeline_cache_handle();
@@ -116,8 +129,16 @@ void note_pipeline_created(double ms, const char* what);   // counters and the d
 
 // Pipeline cache on disk ([nvn] pipeline_cache): written by a background thread while new pipelines appear and at shutdown.
 bool pipeline_cache_dirty();
-void pipeline_cache_save();
+bool pipeline_cache_save();      // true when the file was written
 void pipeline_cache_flush();
+// What the file held at start (0.3.2): the header names the driver build and GPU (vendor, device, pipelineCacheUUID). A file from another
+// driver build is useless to the driver, which drops it without a word; it is now not handed over, and the log says so.
+enum class PipelineCacheOrigin { none, loaded, stale, unreadable };
+PipelineCacheOrigin pipeline_cache_open();          // opens the cache now if no build did yet
+std::string pipeline_cache_identity();              // "vendor:device:uuid" of this GPU and driver build
+// What pipeline_cache_open would find, from the file's header alone (32 bytes read; the cache is not created). For the pipeline build
+// (S1), which decides from it whether anything needs building before it reads a cache of hundreds of MB.
+PipelineCacheOrigin pipeline_cache_peek();
 
 // ---- prewarm (nvn_prewarm.cpp) ----------------------------------------------------------------------------------------------
 // Every pipeline that had to be created at a draw is recorded in a key file ([nvn] pipeline_keys). The next run compiles the recorded
@@ -132,17 +153,29 @@ void prewarm_record(const GraphicsKey& key);                              // a d
 size_t prewarm_program(const ShaderInfo* const stages[6]);                // a program got its shaders: its recorded pipelines go first in line (how many)
 // True with *out: the pipeline was built ahead. False: build it here, except that when a background build of it is under way and can_link()
 // says the draw can link it from parts now, *later gets the whole pipeline that will replace the linked one (link with no upgrade of its own).
-bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later);
+// busy (when given): the background build is under way and the draw cannot link it; instead of waiting for the build, false with *busy = true
+// (the caller skips the draw and asks again at the next one).
+bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later,
+                  bool* busy = nullptr);
 void prewarm_shutdown();                                                  // stops the workers (before the device is torn down)
 struct PrewarmStats {
-    uint64_t recorded = 0, loaded = 0, queued = 0, built = 0, taken = 0, waited = 0, claimed = 0;
+    uint64_t recorded = 0, loaded = 0, queued = 0, built = 0, taken = 0, waited = 0, claimed = 0, skipped_busy = 0;
     uint64_t failed = 0, promoted = 0, linked_meanwhile = 0;   // builds that failed; jobs moved ahead by a program set; draws linked while the whole build ran
     double wait_ms = 0;
 };
 PrewarmStats prewarm_stats();
+// The pipeline build before play (nxrt::nvn::build_pipelines, S1): every key of the key file into the pipeline cache, on many threads, with
+// no game running. Refused while the prewarm of this process is running (prewarm_init was called and not shut down).
+bool prewarm_build_all(const nxrt::nvn::PipelineBuildOptions& o, nxrt::nvn::PipelineBuildResult* r);
 // `ints`: samplers that read integer textures (spirv_int_samplers); null when that variant cannot be made (the caller then uses the
 // translated module with float views).
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout, const std::vector<SpvIntSampler>& ints = {});
+// [nvn] compute_async (default prebuild): a compute program's pipeline is built on a background thread as soon as the game sets its shader, so
+// the first dispatch (render thread) takes it ready instead of compiling it (tens to hundreds of ms on a cold driver cache). The dispatch waits
+// for a build under way and builds one still queued itself; `skip` skips the dispatch instead while a build runs and frames are flowing (visual
+// risk: a dispatch whose results later frames keep; for measurements). Any thread.
+void compute_prebuild(const ShaderInfo* cs);
+void compute_progress_log();                     // one log line when something changed since the last call
 VkShaderModule shader_module(const ShaderInfo* s);
 // A content id of a shader module (hash of the words it was made from): two modules made from the same words have the same id, so the shader
 // parts built for the stand-in shaders of the key file are found again by the game's own. Any thread.
@@ -170,6 +203,11 @@ VkDescriptorSet pool_set(TexturePool* tp, SamplerPool* sp, Frame& f);
 // moved: it looks at the ids registered since the last call and the textures tex_transition moved since (pool_note_layout), and at every
 // registered texture only when the CPU wrote textures since (g_tex_scan_epoch).
 void pool_textures_to_prepare(TexturePool* tp, std::vector<Texture*>& out);
+// The texture's first upload waits for a later frame ([nvn] pool_upload_ms): until this frame ends it is left out of the lists every draw looks
+// through (its pool elements keep the dummy); the next frame's first look takes it up again. Render thread.
+void pool_hold(Texture* t);
+// How many textures the last frame that held any held back (the backlog the pool upload budget looks at).
+size_t pool_held_backlog();
 // Some registration, layout move or CPU write since the pair was last made current: the replay sets its bindings again. O(1).
 bool pool_state_moved(TexturePool* tp, SamplerPool* sp);
 void pool_sets_shutdown();                       // device idle
@@ -201,6 +239,9 @@ void gpl_program_bound(const ShaderInfo* const stages[6]);           // a comman
 void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve, bool front);
 // True when the draw can link this key now: eligible, and its two shader parts are built.
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout);
+bool gpl_frames_flowing();                                           // a present within the last 100 ms (draws may be skipped rather than wait)
+// A job for the pipeline-library threads (compute pipelines, compute_prebuild): ahead of the hot programs' parts. False when they are off.
+bool gpl_queue_task(std::function<void()> fn);
 void gpl_progress_log();                                             // one log line when something changed since the last call
 void gpl_stop();                                                     // stops the workers (before modules and layouts go)
 void gpl_shutdown();                                                 // destroys the parts (after the pipelines)
@@ -217,6 +258,13 @@ struct GplStats {
 };
 GplStats gpl_stats();
 void set_compile_thread_priority(bool background = true);                                  // [nvn] compile_priority for the threads that build pipelines in the background
+// [nvn] compile_pace_ms / compile_pace_after_ms: called by a background compile thread after each speculative job (a cold part, a
+// key-file build ahead, an upgrade). When the last presented frame (or the one in progress) is over compile_pace_after_ms, the thread
+// sleeps 1 ms plus half the lateness, at most compile_pace_ms, so an area load's CPU work is not slowed by compiles nothing waits for.
+// Never before the second presented frame (the boot prewarm runs at full speed); never after work a draw waits for or will soon (a
+// part or key-file pipeline moved ahead because the game set its program), and never while such work is queued. Technique from
+// EmblemWeave (moistman7).
+void pace_shader_work();
 
 // ---- shader preparation (nvn_gpl.cpp, S24) ---------------------------------------------------------------------------------
 // Compiles the shader parts of every program in a list (setup writes it from the player's own game files: <shader cache>/../programs.bin)

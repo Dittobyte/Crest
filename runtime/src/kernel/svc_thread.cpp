@@ -9,6 +9,8 @@
 #include <string>
 
 #include <cstdio>
+#include "nxrt/pgo.h"
+#include "nxrt/gauge.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
@@ -44,7 +46,10 @@ void svc_exit_process(::Ctx* c) {
         NXLOG_I("svc", "svcExitProcess caller chain: %s", chain.c_str());
     }
     NXLOG_I("runtime", "state at svcExitProcess:\n%s", summary().c_str());
+    load_log_flush();
+    session_log("session at exit");
     log_flush();
+    profile_flush();                                 // profile-guided builds: ExitProcess skips the profile runtime's atexit
     ExitProcess(0);
 }
 
@@ -130,7 +135,7 @@ void svc_signal_event(::Ctx* c) {              // w0 event handle (writable)
     auto e = handle_as<KEvent>(static_cast<uint32_t>(X(c, 0)));
     if (!e) return svc_ret(c, kInvalidHandle);
     e->state->signaled = true;
-    notify_waitable_changed();
+    notify_waitable_changed(e->state.get());
     svc_ret(c, kOk);
 }
 
@@ -144,8 +149,7 @@ void svc_clear_event(::Ctx* c) {               // w0 event handle
 void svc_reset_signal(::Ctx* c) {              // w0 readable event handle: InvalidState when it was not signaled
     auto e = handle_as<KEvent>(static_cast<uint32_t>(X(c, 0)));
     if (!e) return svc_ret(c, kInvalidHandle);
-    if (!e->state->signaled) return svc_ret(c, kInvalidState);
-    e->state->signaled = false;
+    if (!e->state->signaled.exchange(false)) return svc_ret(c, kInvalidState);   // one of two racing resets gets it
     svc_ret(c, kOk);
 }
 

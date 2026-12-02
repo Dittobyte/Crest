@@ -5,7 +5,9 @@
 #include "nvn_texup.h"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -19,7 +21,10 @@
 #include <vector>
 
 #include <nxrt/config.h>
+#include <nxrt/cpu_limit.h>
+#include <nxrt/kernel.h>
 #include <nxrt/log.h>
+#include <nxrt/memory.h>
 
 namespace nxrt::nvn::be::texup {
 namespace {
@@ -101,11 +106,11 @@ namespace {
 // Caller holds mu.
 void read_settings_locked(State& s) {
     if (s.want_threads >= 0) return;
-    const int cpus = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    const int cpus = static_cast<int>(std::max(1u, nxrt::host_threads()));
     // Polish nothing waits for: one thread up to 15 hardware threads, two from 16 (it was up to four, which with the first pass kept a laptop's
     // cores busy for minutes after each new area, #122)
     s.want_threads = static_cast<int>(std::clamp<int64_t>(config_get_int("gfx", "astc_upgrade_threads", std::max(1, std::min(2, cpus / 8))), 0, 16));
-    s.budget = static_cast<uint64_t>(std::max<int64_t>(8, config_get_int("gfx", "astc_upgrade_mb", 192))) << 20;
+    s.budget = static_cast<uint64_t>(std::max<int64_t>(8, config_get_int("gfx", "astc_upgrade_mb", nxrt::mem::limit_by_ram(192, 128, 64)))) << 20;
     if (s.want_threads > 0)
         NXLOG_I(kTag, "texture cache upgrade: %d low-priority thread(s), up to %llu MB of waiting work", s.want_threads, static_cast<unsigned long long>(s.budget >> 20));
 }
@@ -116,6 +121,7 @@ void first_pass_end() { g_first_pass.fetch_sub(1, std::memory_order_relaxed); }
 
 void set_thread_eco(bool on) {
 #ifdef _WIN32
+    nxrt::kernel::sched_background_memory(on);   // [sched] high_qos, whatever texture_eco says
     static const bool eco = config_get_bool("gfx", "texture_eco", true);
     if (!eco) return;
     THREAD_POWER_THROTTLING_STATE st = {};

@@ -12,6 +12,7 @@
 // A network keeps one history (two rgba16f images at the output size, used in turn), as NGX keeps one per feature. The evaluation index does
 // not select it: Fortune's Weave alternates 0 and 1 every frame (main 0x648DE0), the console's per-frame slots of evaluation parameters.
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -32,6 +33,7 @@
 #include "nvn_gpu_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 #include "nxrt/render_status.h"
 
 namespace nxrt::nvn::be {
@@ -52,15 +54,23 @@ struct Settings {
     float sharpness = 0.0f;  // the SDK upscalers' sharpening
 };
 
+// The values a menu changes while the game runs (backend_upscale_tuning, backend_set_upscaler); below zero: the ini's.
+std::atomic<int> g_weight_x100{-1}, g_sharp_x1000{-1};
+std::atomic<int> g_upscaler_live{-1};   // an Upscaler
+
+// An [dlss] upscaler word; false (and Taau) for an unknown one.
+bool parse_upscaler(std::string u, Upscaler* out) {
+    for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    *out = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
+         : u == "xess" ? Upscaler::Xess : u == "auto" ? Upscaler::Auto : Upscaler::Taau;
+    return u == "taau" || u == "bilinear" || u == "spatial" || u == "fsr3" || u == "fsr" || u == "dlss" || u == "xess" || u == "auto";
+}
+
 const Settings& settings() {
     static const Settings s = [] {
         Settings r;
-        std::string u = config_get_str("dlss", "upscaler", "taau");
-        for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        r.upscaler = u == "bilinear" || u == "spatial" ? Upscaler::Bilinear : u == "fsr3" || u == "fsr" ? Upscaler::Fsr3 : u == "dlss" ? Upscaler::Dlss
-                   : u == "xess" ? Upscaler::Xess : u == "auto" ? Upscaler::Auto : Upscaler::Taau;
-        if (u != "taau" && u != "bilinear" && u != "spatial" && u != "fsr3" && u != "fsr" && u != "dlss" && u != "xess" && u != "auto")
-            NXLOG_W(kTag, "[dlss] upscaler = %s is not known: taau", u.c_str());
+        const std::string u = config_get_str("dlss", "upscaler", "taau");
+        if (!parse_upscaler(u, &r.upscaler)) NXLOG_W(kTag, "[dlss] upscaler = %s is not known: taau", u.c_str());
         r.jitter_sign = static_cast<int>(config_get_int("dlss", "jitter_sign", 0));
         r.mv_sign = static_cast<int>(config_get_int("dlss", "mv_sign", 0));
         r.max_weight = static_cast<float>(std::clamp(config_get_double("dlss", "history_weight", 12.0), 2.0, 64.0));
@@ -68,6 +78,15 @@ const Settings& settings() {
         return r;
     }();
     return s;
+}
+
+float live_max_weight() {
+    const int v = g_weight_x100.load(std::memory_order_relaxed);
+    return v >= 0 ? static_cast<float>(v) / 100.0f : settings().max_weight;
+}
+float live_sharpness() {
+    const int v = g_sharp_x1000.load(std::memory_order_relaxed);
+    return v >= 0 ? static_cast<float>(v) / 1000.0f : settings().sharpness;
 }
 
 const char* upscaler_name(Upscaler u) {
@@ -114,6 +133,7 @@ struct NetGpu {
     History hist;
     Img sdk[4];          // the SDK upscalers' colour, depth, motion (input size) and output (output size)
     bool sdk_valid = false;   // the SDK upscaler's own history holds this network's last frame
+    int sdk_u = -1;           // the SDK upscaler that history belongs to (a menu can switch it: backend_set_upscaler)
     VkExtent2D sdk_in = {}, sdk_out = {};
     Img dump;            // [dlss] dump_every: the input region as rgba16f
     bool dump_pair = false;   // the next evaluation is dumped too
@@ -172,7 +192,7 @@ NetGpu* net_gpu(DlssNet& net) {
 void retire(Img& i) {
     if (!i.img) return;
     gfx::Image old = i.img;
-    gpu::defer_destroy([old]() mutable { device().destroy_image(old); });
+    gpu::defer_destroy_vk([old]() mutable { device().destroy_image(old); });
     i = Img();
 }
 
@@ -460,7 +480,7 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.mv_scale[1] = static_cast<float>(in.height);
     tf.reset = reset;
     tf.frame_ms = frame_ms;
-    tf.sharpness = settings().sharpness;
+    tf.sharpness = live_sharpness();
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
     if (!be->evaluate(f.cb, tf)) {
@@ -472,8 +492,8 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
 }
 
 // [dlss] frame_gen: the frame's depth and motion (the SDK input images; made here when the built-in upscaler ran) go to frame generation.
-void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExtent2D in, const float jitter[2], bool reset, bool depth_inverted,
-                   bool prepared) {
+void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExtent2D in, VkExtent2D out, const float jitter[2], bool reset,
+                   bool depth_inverted, bool prepared) {
     if (!extras::framegen_requested()) return;
     if (!prepared) {
         extras::Taau* t = extras::Taau::get(device());
@@ -501,7 +521,7 @@ void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExt
     fi.depth_inverted = depth_inverted;
     fi.flip_y = gpu::window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
     extras::framegen_inputs(&device(), f.cb, fi);
-    gpu::fg_note_eval();
+    gpu::fg_note_eval(out);   // the HUD-less capture has to be of this size (nvn_framegen_select.h)
 }
 
 }  // namespace
@@ -531,8 +551,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     NetGpu& n = *net_gpu(net);
     History& h = n.hist;
 
-    Upscaler u = s.upscaler;
-    const render_status::Backend configured = status_backend(s.upscaler);
+    const int live_u = g_upscaler_live.load(std::memory_order_relaxed);
+    const Upscaler chosen = live_u >= 0 ? static_cast<Upscaler>(live_u) : s.upscaler;
+    Upscaler u = chosen;
+    const render_status::Backend configured = status_backend(chosen);
     if (u == Upscaler::Auto)
         u = extras::temporal_dlss_started() ? Upscaler::Dlss
           : extras::temporal_xess_ready()   ? Upscaler::Xess
@@ -595,7 +617,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         aux_map(rk, tf.in_size[0], tf.in_size[1], tf.mask_base, tf.mask_ratio);
     }
     tf.depth_inverted = (net.flags & kDlssFlagDepthInverted) != 0;
-    tf.max_weight = s.max_weight;
+    tf.max_weight = live_max_weight();
 
     const auto now = std::chrono::steady_clock::now();
     const float frame_ms = n.evals ? static_cast<float>(std::clamp(std::chrono::duration<double, std::milli>(now - n.last).count(), 1.0, 100.0)) : 16.7f;
@@ -625,12 +647,13 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     std::copy(tf.mv_offset, tf.mv_offset + 2, prep.mv_offset);
 
     if (u == Upscaler::Fsr3 || u == Upscaler::Dlss || u == Upscaler::Xess) {
-        const bool sdk_reset = p.reset != 0 || !n.sdk_valid || n.sdk_in.width != in_img.width || n.sdk_in.height != in_img.height ||
-                               n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
+        const bool sdk_reset = p.reset != 0 || !n.sdk_valid || n.sdk_u != static_cast<int>(u) || n.sdk_in.width != in_img.width ||
+                               n.sdk_in.height != in_img.height || n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
         const char* why = nullptr;
         if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms, &why)) {
             blit_out(f, n.sdk[3].img, out, ro);
             n.sdk_valid = true;
+            n.sdk_u = static_cast<int>(u);
             n.sdk_in = in_img;
             n.sdk_out = out_img;
             n.resets += sdk_reset ? 1 : 0;
@@ -640,12 +663,12 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             render_status::set_upscaler(configured, status_backend(u), static_cast<int>(in_img.width), static_cast<int>(in_img.height),
                                         static_cast<int>(out_img.width), static_cast<int>(out_img.height));
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img);
-            feed_framegen(f, n, prep, in_img, tf.jitter, sdk_reset, tf.depth_inverted, true);
+            feed_framegen(f, n, prep, in_img, out_img, tf.jitter, sdk_reset, tf.depth_inverted, true);   // FSR 3, DLSS, XeSS: out_img is the evaluated picture
             return;
         }
-        static bool told = false;
-        if (!told) {
-            told = true;
+        static bool told[6] = {};   // once per upscaler: a menu can switch to another one that cannot run either
+        if (!told[static_cast<int>(u)] && !(why && why[0])) {   // a per-frame failure is logged by the backend, with its retry
+            told[static_cast<int>(u)] = true;
             NXLOG_W(kTag, "%s is not available (its DLLs, or Streamline not started): the built-in temporal upscaler is used", upscaler_name(u));
         }
         {
@@ -697,7 +720,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
                                 static_cast<int>(in_img.height), static_cast<int>(out_img.width), static_cast<int>(out_img.height));
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img);
-    feed_framegen(f, n, prep, in_img, tf.jitter, reset, tf.depth_inverted, false);
+    feed_framegen(f, n, prep, in_img, out_img, tf.jitter, reset, tf.depth_inverted, false);
     if (n.evals % 1800 == 0)
         NXLOG_I(kTag, "network %u: %llu evaluations, %llu history resets, %s %ux%u -> %ux%u", net.id, static_cast<unsigned long long>(n.evals),
                 static_cast<unsigned long long>(n.resets), upscaler_name(u), in_img.width, in_img.height, out_img.width, out_img.height);
@@ -721,3 +744,33 @@ void dlss_replay_shutdown() {
 }
 
 }  // namespace nxrt::nvn::be
+
+namespace nxrt::nvn {
+void backend_upscale_tuning(double history_weight, double sharpness) {
+    if (history_weight >= 0.0) be::g_weight_x100.store(static_cast<int>(std::lround(std::clamp(history_weight, 2.0, 64.0) * 100.0)));
+    if (sharpness >= 0.0) be::g_sharp_x1000.store(static_cast<int>(std::lround(std::clamp(sharpness, 0.0, 1.0) * 1000.0)));
+    NXLOG_I("nvn.dlss", "[live] TAAU history weight %.0f, sharpening %.2f", static_cast<double>(be::live_max_weight()),
+            static_cast<double>(be::live_sharpness()));
+}
+void backend_set_upscaler(const char* word) {
+    be::Upscaler u;
+    if (!word || !be::parse_upscaler(word, &u)) {
+        be::g_upscaler_live.store(-1);
+        return;
+    }
+    be::g_upscaler_live.store(static_cast<int>(u));
+    NXLOG_I("nvn.dlss", "[live] upscaler %s%s", be::upscaler_name(u),
+            backend_upscaler_ready(word) ? "" : " (not set up in this run: TAAU until the next start)");
+}
+
+bool backend_upscaler_ready(const char* word) {
+    be::Upscaler u;
+    if (!word || !be::parse_upscaler(word, &u)) return true;
+    switch (u) {
+        case be::Upscaler::Dlss: return extras::temporal_dlss_started();
+        case be::Upscaler::Xess: return extras::temporal_xess_ready();
+        case be::Upscaler::Fsr3: return extras::temporal_ffx_available();
+        default: return true;   // TAAU, bilinear; Auto picks among what is ready
+    }
+}
+}  // namespace nxrt::nvn

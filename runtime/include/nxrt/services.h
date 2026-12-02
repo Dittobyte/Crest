@@ -14,6 +14,7 @@
 //   * buffers: ipc::Request::in_buf(n) / out_buf(n) already pick A/X and B/C; pointers are host pointers.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -71,12 +72,15 @@ private:
 
 // Shared memory handed to the guest (hid, pl:u, the audio renderer's work buffer ...). `host()` is where the service writes: it is the
 // kernel-region buffer until the guest maps the object (MapSharedMemory), and the guest's view afterwards (the kernel tracks that in
-// KSharedMemory::host), so always write through host(), never through a pointer cached at creation.
+// KSharedMemory::host), so always write through host(), never through a pointer cached at creation. A thread that writes while the guest
+// may be mapping or unmapping the object uses with_host().
 class ServiceSharedMemory {
 public:
     explicit ServiceSharedMemory(uint64_t size, const char* name = "");
     uint64_t host() const { return obj_ ? obj_->host : 0; }
     uint64_t size() const { return obj_ ? obj_->size : 0; }
+    // fn(host()) with the memory held in place (kernel::with_shared_memory_host); not called when there is no memory.
+    void with_host(const std::function<void(uint64_t host)>& fn) const;
     uint32_t new_handle() const;            // a new handle onto the same object (each handle is closed by the guest)
     bool ok() const { return obj_ != nullptr; }
 
@@ -124,6 +128,36 @@ uint64_t language_code_u64(Language l);  // the same string as the little-endian
 // The host folder game data is served from ([fs] romfs, default "game/romfs" relative to the working directory, resolved at first
 // use) and the folder save data lives in ([fs] save_dir, default %APPDATA%\<game save folder>\save, nxrt/game.h).
 std::string romfs_dir();
+// [fs] prescan (C1): start reading the RomFS folder and the RomFS mods' folders on a background thread (services/fs.cpp). Once [fs] romfs
+// is final; a no-op after the first call or with prescan = false.
+void start_romfs_prescan();
 std::string save_dir();
+// A file of the game's RomFS as the game sees it (a packed .nup or a folder, with RomFS mods and code mods' edits applied), by its path in
+// the image ("/Font/x.bffnt.zst", case sensitive). False when it is not there, is larger than max_bytes or cannot be read.
+bool read_romfs_file(const std::string& path, std::vector<uint8_t>& out, uint64_t max_bytes = 64ull << 20);
+
+// The mods folder ([fs] mods) as a list, for a mod menu: every mod found (a folder holding romfs/ or exefs/), with the switches of its
+// mod.ini (romfs = on|off, exefs = on|off; missing = on). A part that is off is left out of the run as if it were not there: RomFS
+// files are not laid over the game's, exefs DLLs are not loaded, and Set up does not apply its exefs patches. mods_set writes the file;
+// it takes effect at the next start (RomFS, DLLs) or the next Set up (exefs patches).
+struct ModInfo {
+    std::string name;    // path below the mods folder, '/'-separated
+    std::string dir;     // the mod's host folder (UTF-8)
+    bool has_romfs = false, has_exefs = false;
+    bool romfs_on = true, exefs_on = true;
+    bool exefs_patches = false;   // exefs/ or a folder in it holds .ips / .ips32 / .pchtxt patches (applied by Set up, not at start)
+};
+std::vector<ModInfo> mods_list();
+// Whether an exefs/ folder (UTF-8) holds patch files Set up applies: .ips, .ips32 or .pchtxt, in it or in a folder below it (not one
+// whose name starts with '.'), as fefw_build.py exefs_files and EmblemWeave's patches.rs find them.
+bool exefs_patch_files(const std::string& exefs_dir);
+bool mods_set(const std::string& dir, bool romfs_on, bool exefs_on, std::string* err);
+
+// A game module's say over the paths of the account save data. The hook gets the save's host folder (UTF-8), the normalised guest path
+// ("/a/b", it may rewrite it) and whether the command changes the file system; it runs on the calling guest thread before the path is
+// used. With a hook set the save has no size limit (the hook may keep several copies of the game's save in the folder). Set it before
+// the game mounts its save data; nullptr removes it.
+using SavePathHook = void (*)(const std::string& host_root, std::string* path, bool write);
+void set_save_path_hook(SavePathHook hook);
 
 }  // namespace nxrt::services

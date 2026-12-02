@@ -21,6 +21,9 @@ void add(const std::string& name, ipc::ServiceFactory f);
 // Convenience for "a service made of a command table": builds a Service named `name`, lets `setup` add its commands.
 std::shared_ptr<ipc::Service> make_iface(const char* name, const std::function<void(ipc::Service&)>& setup);
 
+// time.cpp, for tests: adds `ns` to the host clock the time service reads, as setting the clock would. time_reset() puts it back to 0.
+void time_set_host_skew_for_test(int64_t ns);
+
 // Forwards one stored vibration value to the sink registered with nxrt::hid::set_vibration_sink (input_source.cpp). npad_slot is the input
 // slot (0..9), hand 0 = left or the only device, 1 = right. Does nothing when no sink is registered.
 void vibration_dispatch(uint32_t npad_slot, int hand, const nxrt::hid::VibrationValue& v);
@@ -56,13 +59,15 @@ std::vector<AddOnContent> installed_aoc();
 // common.cpp: RomFS mods under [fs] mods (default "mods"), the layout emulators use, so mods made for them work as they are: any folder
 // below it (up to 4 levels) holding romfs/ or exefs/ is a mod ("mods/<name>/romfs", "mods/contents/<title id>/<name>/romfs"). A folder
 // whose name starts with '-', '_' or '.' is off, and so is a folder named by another title's id. Sorted by their path below the mods
-// folder, ignoring case: when two mods have the same file, the one sorted last wins (01-..., 02-...). exefs/ (code patches) is not
-// applied, since the code is compiled ahead of time; such mods are reported with has_exefs. The layout and rules follow Hookshot
+// folder, ignoring case; when two mods have the same file, [fs] mod_priority decides (fs.cpp rom_image: by default the first by name bytes, as on Eden). exefs/ (code patches) is not
+// applied, since the code is compiled ahead of time; such mods are reported with has_exefs (exefs/*.dll code mods are loaded by
+// mods_dll.cpp instead, nxrt/mod_api.h). The layout and rules follow Hookshot
 // host/mods.c (NotRexed/Hookshot, GPL-3.0-or-later; from SkyboundTotk's loader), so a mods folder works the same in both.
 struct RomfsMod {
     std::string name;    // path below the mods folder, '/'-separated
     std::string romfs;   // host folder, empty when the mod has only exefs/
     bool has_exefs = false;
+    std::string exefs;   // host folder of exefs/, empty when there is none
 };
 std::string mods_dir();
 std::vector<RomfsMod> installed_mods();

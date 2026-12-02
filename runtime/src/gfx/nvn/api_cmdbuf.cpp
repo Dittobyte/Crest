@@ -45,6 +45,7 @@ const CommandBuffer* cb_of(const NVNcommandBuffer* c) { return host_of<CommandBu
 // buffer (Finalize, or Initialize over it) drops the rest.
 nxrt::GaugeCounter g_command_buffers("nvn.command_buffers");
 nxrt::GaugeCounter g_command_memory("nvn.command_memory.bytes");
+nxrt::GaugeCounter g_cmdlist_capacity("nvn.cmdlist.capacity_bytes");
 std::atomic<uint64_t> g_overflow_serial{0};   // numbers the overflow rings (CommandBuffer::overflow_base)
 std::atomic<uint64_t> g_cb_calls{0}, g_cb_added{0}, g_cb_fallbacks{0};   // callbacks run, that added memory, run-outs that fell back
 
@@ -195,7 +196,7 @@ void nvnCommandBufferFinalize(NVNcommandBuffer* c) {
     CommandBuffer* cb = cb_of(c);
     if (!cb) return;
     {
-        std::lock_guard<std::mutex> lk(cb->lock);
+        std::lock_guard<CmdLock> lk(cb->lock);
         for (uint64_t h : cb->handles) handle_release_unbacked(h);   // lists in command memory outlive the buffer (nvn_cmd_handles.cpp)
         cb->handles.clear();
         command_buffer_gone(cb);
@@ -217,7 +218,7 @@ void nvnCommandBufferSetRecordingMode(NVNcommandBuffer* c, int mode) {
     CommandBuffer* cb = cb_of(c);
     if (!cb) return;
     {
-        std::lock_guard<std::mutex> lk(cb->lock);
+        std::lock_guard<CmdLock> lk(cb->lock);
         cb->recording_mode = mode;
     }
     static std::atomic<uint32_t> seen{0};
@@ -244,7 +245,7 @@ void nvnCommandBufferAddCommandMemory(NVNcommandBuffer* c, const NVNmemoryPool* 
     CommandBuffer* cb = cb_of(c);
     if (!cb) return;
     const MemoryPool* mp = host_of<MemoryPool>(pool);
-    std::lock_guard<std::mutex> lk(cb->lock);
+    std::lock_guard<CmdLock> lk(cb->lock);
     const uint64_t addr = mp ? mp->gpu_base + static_cast<uint64_t>(offset) : static_cast<uint64_t>(offset);
     cb->command_blocks.push_back({addr, static_cast<uint64_t>(offset), size});
     g_command_memory.add(static_cast<int64_t>(size));
@@ -265,7 +266,7 @@ void nvnCommandBufferAddCommandMemory(NVNcommandBuffer* c, const NVNmemoryPool* 
 void nvnCommandBufferAddControlMemory(NVNcommandBuffer* c, void* memory, size_t size) {
     CommandBuffer* cb = cb_of(c);
     if (!cb) return;
-    std::lock_guard<std::mutex> lk(cb->lock);
+    std::lock_guard<CmdLock> lk(cb->lock);
     (void)memory;
     cb->control_total = size;
     cb->control_used = 0;
@@ -282,6 +283,9 @@ size_t nvnCommandBufferGetControlMemoryUsed(const NVNcommandBuffer* c) { const C
 size_t nvnCommandBufferGetControlMemoryFree(const NVNcommandBuffer* c) { const CommandBuffer* cb = cb_of(c); return cb ? cb->control_total - std::min(cb->control_used, cb->control_total) : 0; }
 
 }  // namespace
+
+void be::cmdlist_capacity_add(int64_t bytes) { g_cmdlist_capacity.add(bytes); }
+
 
 // Charges one record (nvn_cmd.h).
 void be::cmdmem_charge(CommandBuffer* cb, Op op, uint32_t blob_size) {
@@ -313,7 +317,7 @@ void abi::cmdmem_run_pending(::Ctx* c) {
         if (event == kEventCommand ? !p.cmd : !p.ctl) continue;
         uint64_t fn = 0, data = 0, serial = 0;
         {
-            std::lock_guard<std::mutex> lk(cb->lock);
+            std::lock_guard<CmdLock> lk(cb->lock);
             fn = cb->callback;
             data = cb->callback_data;
             serial = event == kEventCommand ? cb->cmd_serial : cb->ctl_serial;
@@ -326,7 +330,7 @@ void abi::cmdmem_run_pending(::Ctx* c) {
             const CallbackScope scope;
             gcall4(c, fn, cb->guest, static_cast<uint64_t>(event), min_size, data);
         }
-        std::lock_guard<std::mutex> lk(cb->lock);
+        std::lock_guard<CmdLock> lk(cb->lock);
         if (event == kEventCommand) {
             const uint64_t n = cb->pend_cmd;
             cb->pend_cmd = 0;
@@ -359,9 +363,11 @@ NVNboolean nvnCommandBufferIsRecording(const NVNcommandBuffer* c) {
 void nvnCommandBufferBeginRecording(NVNcommandBuffer* c) {
     CommandBuffer* cb = cb_of(c);
     if (!cb) return;
-    std::lock_guard<std::mutex> lk(cb->lock);
+    std::lock_guard<CmdLock> lk(cb->lock);
     cb->rec = Ref<CmdList>(new CmdList());
     cb->rec->meter = cb;
+    if (cb->bytes_hint) cb->rec->bytes.reserve(cb->bytes_hint + cb->bytes_hint / 8);
+    if (cb->held_hint) cb->rec->held.reserve(cb->held_hint + cb->held_hint / 8);
     cb->recording = true;
     cb->tpool = nullptr;
     cb->ctl_group = false;
@@ -378,12 +384,18 @@ NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer* c) {
     if (!cb) return 0;
     Ref<CmdList> list;
     {
-        std::lock_guard<std::mutex> lk(cb->lock);
+        std::lock_guard<CmdLock> lk(cb->lock);
         if (!cb->recording || !cb->rec) return 0;
         list = std::move(cb->rec);
         cb->recording = false;
+        // the next list of this buffer starts with room for one like this; a much smaller one lets the hint decay (lists of one buffer vary)
+        constexpr size_t kHintMax = 64u << 20;
+        cb->bytes_hint = std::min(kHintMax, std::max(list->bytes.size(), cb->bytes_hint - cb->bytes_hint / 4));
+        cb->held_hint = std::min<size_t>(1u << 20, std::max(list->held.size(), cb->held_hint - cb->held_hint / 4));
         cb->tpool = nullptr;
         list->meter = nullptr;
+        list->counted_capacity = static_cast<int64_t>(list->bytes.capacity() + list->held.capacity() * sizeof(list->held[0]));
+        cmdlist_capacity_add(list->counted_capacity);
         flush_segment(cb);
         ctl_need(cb, 8);
         cb->ctl_group = false;
@@ -413,7 +425,7 @@ NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer* c) {
         }
     }
     const uint64_t h = handle_register(list);
-    std::lock_guard<std::mutex> lk(cb->lock);
+    std::lock_guard<CmdLock> lk(cb->lock);
     cb->handles.push_back(h);
     if (cb->handles.size() > 4096) cb->handles.erase(cb->handles.begin(), cb->handles.begin() + 2048);   // old ones are dropped by region anyway
     return h;
@@ -422,7 +434,7 @@ NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer* c) {
 void nvnCommandBufferCallCommands(NVNcommandBuffer* c, int count, const NVNcommandHandle* handles) {
     CommandBuffer* cb = cb_of(c);
     if (!cb || count <= 0 || !handles) return;
-    std::lock_guard<std::mutex> lk(cb->lock);
+    std::lock_guard<CmdLock> lk(cb->lock);
     if (!cb->recording || !cb->rec) return;
     P_CallCommands p{static_cast<uint32_t>(count), 0};
     cb->rec->emit(Op::CallCommands, p, handles, static_cast<uint32_t>(count) * 8u);
@@ -432,7 +444,7 @@ void nvnCommandBufferCallCommands(NVNcommandBuffer* c, int count, const NVNcomma
 void nvnCommandBufferCopyCommands(NVNcommandBuffer* c, int count, const NVNcommandHandle* handles) {
     CommandBuffer* cb = cb_of(c);
     if (!cb || count <= 0 || !handles) return;
-    std::lock_guard<std::mutex> lk(cb->lock);
+    std::lock_guard<CmdLock> lk(cb->lock);
     if (!cb->recording || !cb->rec) return;
     for (int i = 0; i < count; ++i) {
         Ref<CmdList> src = handle_lookup(handles[i]);

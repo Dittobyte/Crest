@@ -16,6 +16,12 @@
 
 #include "nvn_core.h"
 
+#include <atomic>
+#include <thread>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
+
 namespace nxrt::nvn::be {
 
 enum class Op : uint16_t {
@@ -115,16 +121,44 @@ struct P_PushConstants { uint32_t compute, slot, offset, size; uint64_t address;
 // ---- lists --------------------------------------------------------------------------------------------------------------------
 struct RecHeader { uint16_t op; uint16_t flags; uint32_t size; };
 
+
+// The lock of a command buffer. Every recorded command takes it (several thousand times a frame, nearly always uncontended): with
+// std::mutex that was 3.9 % of the game's main thread in a profile (the SRW lock's acquire and release, a locked instruction each, behind
+// two calls). This one is one exchange to take and a plain store to give back; a taker that finds it held spins briefly, then yields.
+class CmdLock {
+public:
+    void lock() {
+        for (int spins = 0; held_.exchange(true, std::memory_order_acquire); ++spins) {
+            if (spins < 64) {
+#if defined(_M_X64) || defined(__x86_64__)
+                _mm_pause();
+#endif
+            } else std::this_thread::yield();
+        }
+    }
+    bool try_lock() { return !held_.exchange(true, std::memory_order_acquire); }
+    void unlock() { held_.store(false, std::memory_order_release); }
+
+private:
+    std::atomic<bool> held_{false};
+};
+
 struct CommandBuffer;
 // Console command / control memory model (api_cmdbuf.cpp): charges one record of the buffer being recorded, before it is
 // appended. Caller holds the buffer's lock (or has exclusive use of it). Running out queues the game's memory callback, which
 // runs when the NVN call returns (cmdmem_run_pending, from the thunk in nvn_abi.h).
 void cmdmem_charge(CommandBuffer* cb, Op op, uint32_t blob_size);
 
+// Bytes the recorded command lists alive hold (their record and object vectors' capacity, counted at EndRecording; gauge
+// nvn.cmdlist.capacity_bytes, api_cmdbuf.cpp): the soak's check that lists kept by the game do not keep growing (review Tier 4).
+void cmdlist_capacity_add(int64_t bytes);
+
 class CmdList : public Obj {
 public:
     static constexpr Kind kKind = Kind::CmdList;
     CmdList() : Obj(kKind) {}
+    ~CmdList() override { if (counted_capacity) cmdlist_capacity_add(-counted_capacity); }
+    int64_t counted_capacity = 0;          // what this list added to the gauge at EndRecording
     std::vector<uint8_t> bytes;
     std::vector<Ref<Obj>> held;           // objects the payloads point to
     uint64_t handle = 0;                  // NVNcommandHandle (0 until EndRecording)
@@ -188,6 +222,9 @@ struct CommandBuffer : Obj {
     CommandBuffer() : Obj(kKind) {}
     Ref<CmdList> rec;                 // the list being recorded (null when not recording)
     bool recording = false;
+    // The sizes of this buffer's last list: the next list reserves them up front, so recording a big list does not reallocate and copy its
+    // byte vector a dozen times as it grows (a fifth of the game thread's NVN recording time went to vector growth and its memcpy).
+    size_t bytes_hint = 0, held_hint = 0;
     // NVN2 nvnCommandBufferSetRecordingMode (the sdk keeps it at cmdbuf+0x18). It picks how the driver encodes the commands (a per-mode
     // header word ahead of each packet; a mode-2 buffer drops Barrier), not what they do, so the replay only keeps the value.
     int32_t recording_mode = 0;
@@ -217,7 +254,7 @@ struct CommandBuffer : Obj {
     std::vector<uint64_t> handles;                   // handles of the lists recorded here (released at Finalize)
     Device* device = nullptr;
     std::string label;
-    std::mutex lock;
+    CmdLock lock;
 };
 
 // Made-up command memory addresses of the overflow rings (above any GPU address a pool can have; one 64 GiB slot per buffer).

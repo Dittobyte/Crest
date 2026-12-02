@@ -35,12 +35,18 @@ void skip(const char* why) {
 int main(int argc, char** argv) {
     using namespace nxtest;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // The write-watch tests count faults page by page: no [memory] write_watch_coalesce unless a test turns it on.
+    if (!std::getenv("NXRT_MEMORY_WRITE_WATCH_COALESCE")) _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
 #ifdef NXRT_TEST_GAME_REGISTER
     NXRT_TEST_GAME_REGISTER();
 #endif
     // The runtime opens its shader cache only from [nvn] shader_cache / NXRT_NVN_SHADER_CACHE (no work-folder fallback),
     // so the test process points it at the game's cache unless the environment already sets it.
     if (!std::getenv("NXRT_NVN_SHADER_CACHE") && !project_root().empty()) _putenv_s("NXRT_NVN_SHADER_CACHE", project_path("work/shader_cache/spirv").c_str());
+    // Tests count log lines: no [log] repeat_limit in the test process unless the environment asks for one.
+    if (!std::getenv("NXRT_LOG_REPEAT_LIMIT")) _putenv_s("NXRT_LOG_REPEAT_LIMIT", "0");
+    // The memory tests check what heap_commit commits: the heap is committed eagerly unless a test turns [memory] heap_lazy_commit on.
+    if (!std::getenv("NXRT_MEMORY_HEAP_LAZY_COMMIT")) _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
     if (argc >= 2 && !std::strcmp(argv[1], "--list")) {
         std::set<std::string> groups;
         for (auto& c : cases()) groups.insert(c.group);

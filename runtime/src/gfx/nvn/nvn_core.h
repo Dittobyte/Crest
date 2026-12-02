@@ -166,6 +166,7 @@ struct Texture : Obj {
     uint32_t block_height_gobs = 0;         // level-0 block height in GOBs (block-linear layouts)
     bool block_linear = true;               // false: pitch-linear (NVN_TEXTURE_FLAGS_LINEAR)
     bool is_display = false;                // window texture
+    bool cpu_no_access = false;             // inside a CPU_NO_ACCESS pool: the game cannot write its storage, so the image is not uploaded from it
     bool cpu_coherent = false;              // in a CPU_UNCACHED pool: the CPU writes it without FlushMappedRange (watched by page protection)
     uint32_t levels = 1, layers = 1;        // levels clamped to the size; layers = array size / cube faces * count
     uint32_t id = 0;                        // unique, for logs
@@ -178,7 +179,9 @@ struct Texture : Obj {
     std::atomic<uint8_t> prep_flags{0};     // bit 0: the render thread uploaded it at least once
     std::atomic<uint32_t> prep_sched{0};    // 0x80000000 | prep_gen when a background job was requested for that generation
     std::atomic<uint32_t> prep_prov{0};     // 0x80000000 | prep_gen when the image holds a quick stand-in for that generation (texprep::provisional_uploaded)
+    std::atomic<uint32_t> image_format{0};  // VkFormat of the GPU image once it is made (0: none yet): a background job makes its data in it
     TexGpu* gpu = nullptr;                  // render thread only
+    bool released = false;                  // render thread only: the game finalized it and its release has run (tex_release)
     // Sparse textures kept as a Vulkan sparse-residency image (too big to back fully): the storage ranges [first, second) written or remapped
     // since the last upload, so only those 64 KiB tiles are uploaded again. sparse_all: everything (until the first upload).
     std::mutex sparse_mu;
@@ -279,6 +282,11 @@ std::vector<Ref<Texture>> texture_registry_all();
 uint32_t texture_clock_ms();
 // Per-load census lines ([diag] load_census; nvn_objects.cpp, nvn_gpu_pool.cpp, nvn_gpu_texture.cpp): what is alive by kind and size.
 void log_pool_census(const char* why);
+// Where the RAM is: the process, the game's heap (sampled), the part of it under the game's GPU pools and texture storage, and our own host
+// buffers (texture preparation, the staging ring). One nvn.census line.
+void log_ram_census(const char* why);   // nvn_gpu_texture.cpp
+// Every live non-virtual pool with storage, under the registry lock: kind 0 gpu only (CPU no access), 1 cpu cached, 2 cpu uncached, 3 shader code.
+void for_each_pool_range(void (*fn)(uint64_t lo, uint64_t size, int kind, void* user), void* user);
 
 // NVNtextureHandle = (sampler id << 20) | texture id
 constexpr uint64_t make_texture_handle(uint32_t tex_id, uint32_t sampler_id) { return (static_cast<uint64_t>(sampler_id) << 20) | (tex_id & 0xfffffu); }

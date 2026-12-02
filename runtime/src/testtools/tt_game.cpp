@@ -62,9 +62,12 @@ void no_game(std::string* err) {
 }  // namespace
 
 // ---- the game's probes ----
-void install_game_hooks() {
-    if (const GameProbes* p = P(); p && p->install_hooks) p->install_hooks();
-    else NXLOG_W("tt", "frame source hook: the game (%s) has no probes, no game hooks are registered", game::info().id);
+bool install_game_hooks() {
+    if (const GameProbes* p = P(); p && p->install_hooks) {
+        p->install_hooks();
+        return true;
+    }
+    return false;
 }
 bool read_state(GameState* out) {
     const GameProbes* p = P();
@@ -144,7 +147,6 @@ bool peek_memory(const std::string& in_path, const std::string& out_path, std::s
     FILE* out = std::fopen(out_path.c_str(), "wb");
     if (!out) { *err = "cannot write " + out_path; return false; }
     std::string line;
-    size_t n = 0;
     while (std::getline(in, line)) {
         std::istringstream ss(line);
         uint64_t addr = 0, len = 0;
@@ -166,7 +168,6 @@ bool peek_memory(const std::string& in_path, const std::string& out_path, std::s
         } else {
             std::fputs("-\n", out);
         }
-        n++;
     }
     std::fclose(out);
     return true;

@@ -12,10 +12,13 @@
 #include "nvn_shaders.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_residency.h"
+#include "nxrt/boot_timeline.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <cctype>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -396,7 +399,9 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     };
     std::vector<Chain> chains;   // access chains (block members of built-in blocks: builtins_used_*)
     std::unordered_map<uint32_t, uint32_t> ptr_root;   // result id of an access chain or copy -> the pointer it is made from
+    std::unordered_map<uint32_t, std::vector<uint32_t>> ptr_multi;   // OpSelect / OpPhi over pointers -> every pointer it may be
     std::vector<uint32_t> written_ptrs;                // pointers some store, atomic or call may write through
+    std::vector<uint32_t> atomic_ptrs;                 // pointers some atomic instruction (or a call) uses
     std::unordered_set<uint32_t> referenced;  // ids some instruction takes as an operand (approximation, see below)
     uint32_t entry_id = 0;
     bool have_entry = false;
@@ -470,23 +475,51 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
             if (n >= 4) chains.push_back({w[2], std::vector<uint32_t>(w + 3, w + n)});
             if (n >= 3) ptr_root[w[1]] = w[2];
             break;
-        case 67: case 68:   // OpPtrAccessChain, OpInBoundsPtrAccessChain
+        // Opcode numbers per the SPIR-V spec (fefw-recomp e218e54 / ebdb5a1, metrist38: 68 is OpArrayLength, not a pointer, and
+        // OpInBoundsPtrAccessChain is 70; image atomics go through OpImageTexelPointer, 60).
+        case 60:            // OpImageTexelPointer: result type, result id, image, coordinate, sample
+        case 67: case 70:   // OpPtrAccessChain, OpInBoundsPtrAccessChain
             if (n >= 3) ptr_root[w[1]] = w[2];
             break;
         case 83:            // OpCopyObject
+        case 124:           // OpBitcast
             if (n >= 3) ptr_root[w[1]] = w[2];
             break;
+        case 169:           // OpSelect: result type, result id, condition, object 1, object 2
+            if (n >= 5) {
+                auto it = types.find(w[0]);
+                if (it != types.end() && it->second.op == OpTypePointer) ptr_multi[w[1]] = {w[3], w[4]};
+            }
+            break;
+        case 245:           // OpPhi: result type, result id, (value, parent block) ...
+            if (n >= 4) {
+                auto it = types.find(w[0]);
+                if (it != types.end() && it->second.op == OpTypePointer) {
+                    auto& dst = ptr_multi[w[1]];
+                    for (size_t k = 2; k + 1 < n; k += 2) dst.push_back(w[k]);
+                }
+            }
+            break;
         case 62:            // OpStore pointer object
+        case 63:            // OpCopyMemory target source ...
+        case 64:            // OpCopyMemorySized target source size ...
             if (n >= 1) written_ptrs.push_back(w[0]);
+            break;
+        case 227:           // OpAtomicLoad: result type, result id, pointer
+            if (n >= 3) atomic_ptrs.push_back(w[2]);
             break;
         case 228:           // OpAtomicStore pointer ...
-            if (n >= 1) written_ptrs.push_back(w[0]);
+        case 319:           // OpAtomicFlagClear pointer ...
+            if (n >= 1) { written_ptrs.push_back(w[0]); atomic_ptrs.push_back(w[0]); }
             break;
         case 229: case 230: case 231: case 232: case 233: case 234: case 235: case 236: case 237: case 238: case 239: case 240: case 241: case 242:
-            if (n >= 3) written_ptrs.push_back(w[2]);   // OpAtomicExchange .. OpAtomicXor: result type, result id, pointer
+        case 318:           // OpAtomicFlagTestAndSet
+        case 5614: case 5615:   // OpAtomicFMinEXT, OpAtomicFMaxEXT
+        case 6035:          // OpAtomicFAddEXT ([nvn] float_atomic_add patches it into the lighting shader)
+            if (n >= 3) { written_ptrs.push_back(w[2]); atomic_ptrs.push_back(w[2]); }   // result type, result id, pointer
             break;
-        case 57:            // OpFunctionCall: a pointer argument may be written by the callee
-            for (size_t k = 3; k < n; k++) written_ptrs.push_back(w[k]);
+        case 57:            // OpFunctionCall: a pointer argument may be written (or used atomically) by the callee
+            for (size_t k = 3; k < n; k++) { written_ptrs.push_back(w[k]); atomic_ptrs.push_back(w[k]); }
             break;
         }
         i += wc;
@@ -526,15 +559,28 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         }
     };
 
-    std::unordered_set<uint32_t> written_vars;
-    for (uint32_t p : written_ptrs) {
-        for (int hop = 0; hop < 64; ++hop) {   // follow access chains and copies down to the variable
-            auto it = ptr_root.find(p);
-            if (it == ptr_root.end()) break;
-            p = it->second;
+    // Follows access chains, copies and selects of pointers down to the variables they come from.
+    auto collect_roots = [&](const std::vector<uint32_t>& ptrs) {
+        std::unordered_set<uint32_t> roots, visited;
+        std::vector<uint32_t> stack = ptrs;
+        while (!stack.empty()) {
+            uint32_t p = stack.back();
+            stack.pop_back();
+            for (int hop = 0; hop < 64; ++hop) {
+                if (!visited.insert(p).second) break;
+                if (auto mit = ptr_multi.find(p); mit != ptr_multi.end()) {
+                    for (uint32_t src : mit->second) stack.push_back(src);
+                    break;
+                }
+                auto it = ptr_root.find(p);
+                if (it == ptr_root.end()) { roots.insert(p); break; }
+                p = it->second;
+            }
         }
-        written_vars.insert(p);
-    }
+        return roots;
+    };
+    const std::unordered_set<uint32_t> written_vars = collect_roots(written_ptrs);
+    const std::unordered_set<uint32_t> atomic_vars = collect_roots(atomic_ptrs);
     for (const Var& v : vars) {
         const Type* ptr = type(v.ptr_type);
         if (!ptr || ptr->op != OpTypePointer || ptr->w.size() < 2) continue;
@@ -568,6 +614,7 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         b.declared_binding = b.binding;
         b.used = referenced.count(v.id) != 0;
         b.written = written_vars.count(v.id) != 0;
+        b.atomic = atomic_vars.count(v.id) != 0;
         if (auto it = names.find(v.id); it != names.end()) b.name = it->second;
         uint32_t inner = pointee;
         for (const Type* t = type(inner); t && (t->op == OpTypeArray || t->op == OpTypeRuntimeArray); t = type(inner)) {
@@ -1105,16 +1152,23 @@ void ShaderCache::pack_open() {
             stale ? (", " + std::to_string(stale) + " translated again since and read from their .spv files").c_str() : "");
 }
 
-bool ShaderCache::pack_read(const std::string& hash, std::string& out) {
+bool ShaderCache::pack_read(const std::string& hash, std::string& out, bool* from_mem) {
     if (!pack_file_) return false;
     auto it = pack_.find(hash);
     if (it == pack_.end()) return false;
     const PackEntry& e = it->second;
     thread_local std::string comp;
-    comp.resize(e.csize);
-    if (!read_at(pack_file_, e.offset, comp.data(), e.csize)) return false;
+    const char* src = nullptr;
+    if (pack_mem_ && e.offset + e.csize <= pack_mem_end_.load(std::memory_order_acquire)) {
+        src = pack_mem_.get() + e.offset;                            // resident ([nvn] shader_pack_resident): no disk access
+        if (from_mem) *from_mem = true;
+    } else {
+        comp.resize(e.csize);
+        if (!read_at(pack_file_, e.offset, comp.data(), e.csize)) return false;
+        src = comp.data();
+    }
     out.resize(e.usize);
-    const size_t n = ZSTD_decompress(out.data(), out.size(), comp.data(), comp.size());
+    const size_t n = ZSTD_decompress(out.data(), out.size(), src, e.csize);
     if (ZSTD_isError(n) || n != e.usize) {
         out.clear();
         return false;
@@ -1147,12 +1201,48 @@ static void retype_int_fetches(const std::string& hash, std::string& bytes) {
                 slots[0].set, slots[0].binding);
 }
 
-bool ShaderCache::read_spv(const std::string& hash, std::string& out) {
-    if (pack_read(hash, out)) {
+namespace {
+std::atomic<uint32_t> g_gpu_vendor{0};
+}
+
+void shaders_set_gpu_vendor(uint32_t vendor) { g_gpu_vendor.store(vendor, std::memory_order_relaxed); }
+
+// [nvn] edited_shaders = auto (the default): the edited modules on NVIDIA only. The lighting edit's A/B is from an RTX 3090 Ti
+// (4K DLAA: mean fps +2.4%, 1% low +6%); its pictures should be the same on AMD and Intel, its speed there is not measured.
+// true uses them on every GPU, false never.
+bool ShaderCache::edited_wanted() {
+    if (edited_always_) return true;
+    const uint32_t v = g_gpu_vendor.load(std::memory_order_relaxed);
+    if (v == 0x10de) return true;
+    static std::atomic<bool> noted{false};
+    if (v != 0 && !noted.exchange(true))
+        NXLOG_I("nvn", "edited shaders: not used on this GPU (vendor %04x; [nvn] edited_shaders = auto uses them on NVIDIA only, true on every GPU)", v);
+    return false;
+}
+
+bool ShaderCache::read_spv(const std::string& hash, std::string& out, int* source) {
+    // [nvn] edited_shaders: a module Set up's lighting shader step made from this shader (decompiled, edited, compiled again) takes
+    // the translated one's place here, before every change the runtime makes to a module itself.
+    if (!edited_.empty() && edited_.count(hash) && edited_wanted()) {
+        if (read_file(edited_dir_ + "/" + hash + ".spv", out) && out.size() >= 20 && out.size() % 4 == 0 && std::memcmp(out.data(), "\x03\x02\x23\x07", 4) == 0) {
+            if (source) *source = 3;
+            static std::atomic<int> noted{0};
+            if (noted.fetch_add(1, std::memory_order_relaxed) < 8)
+                NXLOG_I("nvn", "shader %s: the edited module is used (%zu words; [nvn] edited_shaders, %s)", hash.c_str(), out.size() / 4, edited_dir_.c_str());
+            retype_int_fetches(hash, out);
+            return true;
+        }
+        NXLOG_W("nvn", "shader %s: %s/%s.spv is not a SPIR-V module; the translated shader is used", hash.c_str(), edited_dir_.c_str(), hash.c_str());
+        out.clear();
+    }
+    bool mem = false;
+    if (pack_read(hash, out, &mem)) {
         pre_from_pack_.fetch_add(1, std::memory_order_relaxed);
+        if (source) *source = mem ? 1 : 2;
         retype_int_fetches(hash, out);
         return true;
     }
+    if (source) *source = 3;
     pre_from_files_.fetch_add(1, std::memory_order_relaxed);
     if (!read_file(dir_ + "/" + hash + ".spv", out)) return false;
     retype_int_fetches(hash, out);
@@ -1167,18 +1257,21 @@ void ShaderCache::pack_prefetch() {
     HANDLE f = CreateFileW(widen(pack_path(dir_, "")).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
-    std::vector<char> buf(8u << 20);
+    // pack_mem_ (start_preload, [nvn] shader_pack_resident): the frames are read into memory that stays
+    std::vector<char> buf(pack_mem_ ? 0 : (8u << 20));
     uint64_t off = 0;
     while (off < pack_data_end_ && !pack_stop_.load(std::memory_order_relaxed)) {
         DWORD got = 0;
-        const DWORD want = static_cast<DWORD>(std::min<uint64_t>(buf.size(), pack_data_end_ - off));
-        if (!ReadFile(f, buf.data(), want, &got, nullptr) || got == 0) break;
+        const DWORD want = static_cast<DWORD>(std::min<uint64_t>(8u << 20, pack_data_end_ - off));
+        if (!ReadFile(f, pack_mem_ ? pack_mem_.get() + off : buf.data(), want, &got, nullptr) || got == 0) break;
         off += got;
+        if (pack_mem_) pack_mem_end_.store(off, std::memory_order_release);
     }
     CloseHandle(f);
     const uint64_t ms = std::max<uint64_t>(1, now_ms() - t0);
-    NXLOG_I("nvn", "shader pack: read %llu MiB in %.1f s (%.0f MB/s)", static_cast<unsigned long long>(off >> 20), ms / 1000.0,
-            static_cast<double>(off) / 1000.0 / static_cast<double>(ms));
+    boot_mark("shader pack read");
+    NXLOG_I("nvn", "shader pack: read %llu MiB in %.1f s (%.0f MB/s)%s", static_cast<unsigned long long>(off >> 20), ms / 1000.0,
+            static_cast<double>(off) / 1000.0 / static_cast<double>(ms), pack_mem_ ? ", kept in memory" : "");
 }
 
 // The last preload worker, as it ends.
@@ -1193,14 +1286,19 @@ void ShaderCache::preload_done() {
 void ShaderCache::pack_build(size_t missing) {
     log_set_thread_name("nvn-pack-write");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    while (pre_live_.load() > 0 && now_ms() - pre_start_ms_ < 90000) {
+    // A big build (the whole cache, [nvn] shader_pack_all) reads thousands of separate files: in background mode (very low I/O and memory
+    // priority), so the game's own reads of the same disk go first, and not before the boot is over.
+    const bool big = missing >= 500;
+    if (big) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    while ((pre_live_.load() > 0 && now_ms() - pre_start_ms_ < 90000) || (big && now_ms() - pre_start_ms_ < 30000)) {
         if (pack_stop_.load()) return;
         Sleep(250);
     }
     const uint64_t t0 = now_ms();
     const std::string tmp_path = pack_path(dir_, ".tmp");
     const std::wstring tmp = widen(tmp_path), out = widen(pack_path(dir_, ".new"));
-    NXLOG_I("nvn", "shader pack: writing preload.pack.new (%zu shaders of the order file, %zu not in preload.pack yet)", pre_list_.size(), missing);
+    NXLOG_I("nvn", "shader pack: writing preload.pack.new (%zu shaders: %zu of the order file%s; %zu not in preload.pack yet)", pack_list_.size(),
+            pre_list_.size(), pack_list_.size() > pre_list_.size() ? ", then the rest of the cache" : "", missing);
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         NXLOG_W("nvn", "shader pack: cannot create %s (error %lu)", tmp_path.c_str(), static_cast<unsigned long>(GetLastError()));
@@ -1216,12 +1314,13 @@ void ShaderCache::pack_build(size_t missing) {
     bool ok = put(&h, sizeof h);     // count and index_offset are filled in at the end
     uint64_t off = sizeof h, raw_total = 0;
     std::vector<PackDiskEntry> idx;
-    idx.reserve(pre_list_.size());
+    idx.reserve(pack_list_.size());
     std::unordered_set<std::string> seen;
     std::string raw, comp;
     size_t reused = 0, compressed = 0, skipped = 0;
+    std::string unreadable;                          // -> <pack>.skip: not counted as missing again (no rebuild at every start)
     ZSTD_CCtx* cc = ZSTD_createCCtx();
-    for (const std::string& hash : pre_list_) {
+    for (const std::string& hash : pack_list_) {
         if (!ok || !cc) break;
         if (pack_stop_.load(std::memory_order_relaxed)) {
             ok = false;
@@ -1241,7 +1340,9 @@ void ShaderCache::pack_build(size_t missing) {
         }
         if (auto it = pack_.find(hash); it != pack_.end()) {          // still current in the old pack: its frame as it is
             comp.resize(it->second.csize);
-            if (!read_at(pack_file_, it->second.offset, comp.data(), it->second.csize)) {
+            if (pack_mem_ && it->second.offset + it->second.csize <= pack_mem_end_.load(std::memory_order_acquire)) {
+                std::memcpy(comp.data(), pack_mem_.get() + it->second.offset, it->second.csize);
+            } else if (!read_at(pack_file_, it->second.offset, comp.data(), it->second.csize)) {
                 skipped++;
                 continue;
             }
@@ -1250,6 +1351,8 @@ void ShaderCache::pack_build(size_t missing) {
         } else {
             if (!read_file(dir_ + "/" + hash + ".spv", raw) || raw.empty() || raw.size() % 4 || raw.size() > (64u << 20)) {
                 skipped++;
+                unreadable += hash;
+                unreadable += '\n';
                 continue;
             }
             comp.resize(ZSTD_compressBound(raw.size()));
@@ -1284,6 +1387,10 @@ void ShaderCache::pack_build(size_t missing) {
         if (!pack_stop_.load()) NXLOG_W("nvn", "shader pack: writing preload.pack.new failed (error %lu)", static_cast<unsigned long>(GetLastError()));
         return;
     }
+    {
+        std::ofstream sk(pack_path(dir_, ".skip"), std::ios::binary | std::ios::trunc);
+        if (sk) sk << unreadable;
+    }
     NXLOG_I("nvn", "shader pack: wrote preload.pack.new in %.1f s: %zu shaders (%zu from preload.pack, %zu compressed, %zu skipped), "
                    "%llu MiB of SPIR-V in %llu MiB; it is used from the next start", (now_ms() - t0) / 1000.0, idx.size(), reused, compressed, skipped,
             static_cast<unsigned long long>(raw_total >> 20), static_cast<unsigned long long>(off >> 20));
@@ -1312,11 +1419,9 @@ bool ShaderCache::open(const std::string& dir) {
             int col = 0;
             for (size_t start = 0;; col++) {
                 size_t tab = line.find('\t', start);
-                if (line.substr(start, tab == std::string_view::npos ? std::string_view::npos : tab - start) ==
-                    "resources") {
-                    resources_col = col;
-                    break;
-                }
+                const std::string_view name = line.substr(start, tab == std::string_view::npos ? std::string_view::npos : tab - start);
+                if (name == "resources") resources_col = col;
+                if (name == "spv_bytes") spv_bytes_col_ = col;
                 if (tab == std::string_view::npos) break;
                 start = tab + 1;
             }
@@ -1335,6 +1440,22 @@ bool ShaderCache::open(const std::string& dir) {
     dir_ = dir;
     open_ = true;
     NXLOG_I("nvn", "shader cache %s: %zu records", dir.c_str(), lines_.size());
+    // [nvn] edited_shaders (default auto: NVIDIA only, see edited_wanted): modules in <shader cache>/../edited (or [nvn]
+    // edited_shaders_dir) replace the translated shaders of the same hash. Set up's lighting shader step fills the folder (for every
+    // player); false ignores it.
+    std::string em = nxrt::config_get_str("nvn", "edited_shaders", "auto");
+    for (auto& ch : em) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    edited_always_ = em == "true" || em == "1" || em == "on" || em == "yes";
+    if (em != "false" && em != "0" && em != "off" && em != "no") {
+        edited_dir_ = nxrt::config_get_str("nvn", "edited_shaders_dir", "");
+        if (edited_dir_.empty()) edited_dir_ = (std::filesystem::path(dir).parent_path() / "edited").string();
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(edited_dir_, ec)) {
+            const std::filesystem::path f = e.path();
+            if (f.extension() == ".spv" && lines_.count(f.stem().string())) edited_.insert(f.stem().string());
+        }
+        if (!edited_.empty()) NXLOG_I("nvn", "edited shaders: %zu in %s ([nvn] edited_shaders)", edited_.size(), edited_dir_.c_str());
+    }
     pack_open();
     start_preload();
     return true;
@@ -1358,20 +1479,73 @@ void ShaderCache::start_preload() {
     }
     const int64_t threads = std::clamp<int64_t>(nxrt::config_get_int("nvn", "shader_preload_threads", 6), 0, 16);
     pre_budget_ = static_cast<size_t>(std::max<int64_t>(64, nxrt::config_get_int("nvn", "shader_preload_mb", 1024))) << 20;
-    if (pre_list_.empty() || threads == 0) return;
-    NXLOG_I("nvn", "shader preload: %zu shaders from %s on %lld threads", pre_list_.size(), order_path_.c_str(),
-            static_cast<long long>(threads));
+    // New lines of the order file are appended every few seconds by their own thread: a batch held until it was full (77 shaders) or until a
+    // shutdown that a closed window never runs was lost, and the next start preloaded none of those shaders.
+    order_thread_ = std::thread([this] { order_writer(); });
+    // [nvn] shader_pack_all (default on): the pack also holds every other shader of results.tsv that has SPIR-V, after the order file's.
+    static const bool pack_all = nxrt::config_get_bool("nvn", "shader_pack_all", true);
+    pack_list_ = pre_list_;
+    if (pack_all) {
+        std::unordered_set<std::string> unreadable;  // .spv files the last full build could not read (pack_build)
+        {
+            std::string sk;
+            if (read_file(pack_path(dir_, ".skip"), sk)) {
+                size_t p = 0;
+                while (p < sk.size()) {
+                    size_t nl = sk.find('\n', p);
+                    if (nl == std::string::npos) nl = sk.size();
+                    if (nl > p) unreadable.insert(sk.substr(p, nl - p));
+                    p = nl + 1;
+                }
+            }
+        }
+        std::vector<std::string> rest;
+        for (const auto& [h, ln] : lines_) {
+            if (order_known_.count(h) || unreadable.count(h)) continue;
+            if (spv_bytes_col_ >= 0) {
+                const std::string b = column_text(std::string_view(results_.data() + ln.first, ln.second), spv_bytes_col_);
+                if (b.empty() || b == "0") continue;          // not translated: no .spv
+            }
+            rest.push_back(h);
+        }
+        std::sort(rest.begin(), rest.end());
+        pack_list_.insert(pack_list_.end(), rest.begin(), rest.end());
+    }
     pre_start_ms_ = now_ms();
-    pre_live_.store(static_cast<int>(threads));
-    if (pack_file_ && !pack_.empty()) pack_prefetch_thread_ = std::thread([this] { pack_prefetch(); });
+    static const bool resident = nxrt::config_get_bool("nvn", "shader_pack_resident", true);
+    const bool prefetch = pack_file_ && !pack_.empty() && (resident || (!pre_list_.empty() && threads > 0));
+    if (prefetch && resident) pack_mem_.reset(new (std::nothrow) char[pack_data_end_]);   // before any reader can look at it
+    if (!pre_list_.empty() && threads > 0) {
+        NXLOG_I("nvn", "shader preload: %zu shaders from %s on %lld threads", pre_list_.size(), order_path_.c_str(),
+                static_cast<long long>(threads));
+        pre_live_.store(static_cast<int>(threads));
+    }
+    if (prefetch) pack_prefetch_thread_ = std::thread([this] { pack_prefetch(); });
     if (pack_enabled()) {
         size_t missing = 0;
-        for (const std::string& h : pre_list_)
+        for (const std::string& h : pack_list_)
             if (!pack_.count(h)) missing++;
         // A handful of new shaders is not worth rewriting a few hundred MB on the card: they are read from their files until more come.
-        if (missing >= 32 || (missing && missing * 50 >= pre_list_.size())) pack_build_thread_ = std::thread([this, missing] { pack_build(missing); });
+        if (missing >= 32 || (missing && missing * 50 >= pack_list_.size())) pack_build_thread_ = std::thread([this, missing] { pack_build(missing); });
     }
+    if (pre_list_.empty() || threads == 0) return;
     for (int64_t i = 0; i < threads; ++i) pre_threads_.emplace_back([this] { preload_worker(); });
+}
+
+// Appends the order file's new lines (note_order_locked) every 2 s, and the rest when the cache is destroyed. No file I/O on the game thread.
+void ShaderCache::order_writer() {
+    log_set_thread_name("nvn-order-write");
+    std::unique_lock lk(lock_);
+    for (;;) {
+        order_cv_.wait_for(lk, std::chrono::seconds(2), [this] { return order_stop_.load(); });
+        std::string lines;
+        lines.swap(order_pending_);
+        const bool stop = order_stop_.load();
+        lk.unlock();
+        flush_order(lines);
+        lk.lock();
+        if (stop) return;
+    }
 }
 
 void ShaderCache::preload_worker() {
@@ -1455,6 +1629,7 @@ void ShaderCache::note_order_locked(const std::string& hash, std::string& flush)
     if (order_path_.empty() || !order_known_.insert(hash).second) return;
     order_pending_ += hash;
     order_pending_ += '\n';
+    if (order_thread_.joinable()) return;            // order_writer appends it within 2 s
     if (order_pending_.size() < 32 * 41) return;
     flush.swap(order_pending_);
     order_pending_.clear();
@@ -1474,6 +1649,9 @@ ShaderCache::~ShaderCache() {
     }
     pre_cv_.notify_all();
     pack_stop_.store(true);
+    order_stop_.store(true);                         // without lock_: at process exit its owner may be gone (the writer wakes within 2 s anyway)
+    order_cv_.notify_all();
+    if (order_thread_.joinable()) order_thread_.join();
     for (std::thread& t : pre_threads_)
         if (t.joinable()) t.join();
     if (pack_prefetch_thread_.joinable()) pack_prefetch_thread_.join();
@@ -1572,13 +1750,15 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
         return nullptr;
     };
     NXFT("shader.load");
+    const auto t0 = std::chrono::steady_clock::now();
+    int source = 0;                                          // 0 preloaded words, 1 the pack in memory, 2 the pack file, 3 a .spv file
     std::unique_ptr<Preloaded> pre = take_preloaded(hash);   // waits for a worker that is reading this file: one read, not two
     std::vector<uint32_t> words;
     if (pre) {
         words = std::move(pre->words);
     } else {
         std::string bytes;
-        if (!read_spv(hash, bytes) || bytes.empty() || bytes.size() % 4) {
+        if (!read_spv(hash, bytes, &source) || bytes.empty() || bytes.size() % 4) {
             dump_missing_block(hash, code, control, code_size);
             return miss("no usable " + dir_ + "/" + hash + ".spv");
         }
@@ -1601,7 +1781,47 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
         }
     }
     flush_order(flush);
+    note_load(source, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     return out;
+}
+
+// What the game's shader loads cost (they run on the thread that sets the program, usually the game thread): counts by source, time, and a
+// line every 10 s while new ones come. The hitch line gets shader_loads / shader_file_reads (nxrt/gauge.h).
+namespace {
+std::atomic<uint64_t> g_hitch_loads{0}, g_hitch_file_reads{0}, g_hitch_load_ms{0};
+std::atomic<uint64_t> g_hitch_load_us_acc{0};
+}  // namespace
+
+void ShaderCache::note_load(int source, int64_t us) {
+    static const bool registered = [] {
+        nxrt::hitch_add_counter("shader_loads", []() -> uint64_t { return g_hitch_loads.load(std::memory_order_relaxed); });
+        nxrt::hitch_add_counter("shader_file_reads", []() -> uint64_t { return g_hitch_file_reads.load(std::memory_order_relaxed); });
+        nxrt::hitch_add_counter("shader_load_ms", []() -> uint64_t { return g_hitch_load_ms.load(std::memory_order_relaxed); });
+        return true;
+    }();
+    (void)registered;
+    const uint64_t u = static_cast<uint64_t>(std::max<int64_t>(0, us));
+    g_hitch_loads.fetch_add(1, std::memory_order_relaxed);
+    if (source == 3) g_hitch_file_reads.fetch_add(1, std::memory_order_relaxed);
+    g_hitch_load_ms.store((g_hitch_load_us_acc.fetch_add(u, std::memory_order_relaxed) + u) / 1000, std::memory_order_relaxed);
+    const uint64_t n = ld_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    (source == 0 ? ld_pre_ : source == 1 ? ld_pack_mem_ : source == 2 ? ld_pack_ : ld_files_).fetch_add(1, std::memory_order_relaxed);
+    ld_us_.fetch_add(u, std::memory_order_relaxed);
+    if (source == 3) ld_files_us_.fetch_add(u, std::memory_order_relaxed);
+    uint64_t w = ld_worst_us_.load(std::memory_order_relaxed);
+    while (u > w && !ld_worst_us_.compare_exchange_weak(w, u, std::memory_order_relaxed)) {}
+    if (u >= 20000)
+        NXLOG_W("nvn", "shader load took %.1f ms on thread %lu (%s)", u / 1000.0, static_cast<unsigned long>(GetCurrentThreadId()),
+                source == 0 ? "preloaded" : source == 1 ? "pack in memory" : source == 2 ? "read from the pack file" : "read from its .spv file");
+    const uint64_t now = now_ms();
+    uint64_t last = ld_logged_ms_.load(std::memory_order_relaxed);
+    if (now - last < 10000 || !ld_logged_ms_.compare_exchange_strong(last, now)) return;
+    const uint64_t since = n - ld_logged_count_.exchange(n);
+    NXLOG_I("nvn", "shader loads by the game: %llu (+%llu in the last 10 s): preloaded %llu, pack in memory %llu, pack file %llu, .spv files %llu "
+                   "(%.0f ms); %.0f ms in all, worst %.1f ms",
+            static_cast<unsigned long long>(n), static_cast<unsigned long long>(since), static_cast<unsigned long long>(ld_pre_.load()),
+            static_cast<unsigned long long>(ld_pack_mem_.load()), static_cast<unsigned long long>(ld_pack_.load()),
+            static_cast<unsigned long long>(ld_files_.load()), ld_files_us_.load() / 1000.0, ld_us_.load() / 1000.0, ld_worst_us_.load() / 1000.0);
 }
 
 const ShaderInfo* ShaderCache::load_stub(const std::string& hash) {

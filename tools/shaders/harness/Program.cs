@@ -3,7 +3,7 @@
 //   spirv_harness <code.bin> <ctrl.bin> [-o out.spv] [--glsl]
 //       one stage: code block + NVN control section as written by containers.py --extract
 //       (--glsl: Vulkan GLSL text instead of SPIR-V, to read what the translator made or compare backends)
-//   spirv_harness --batch <extracted dir> --out <dir> [--jobs 2] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env vulkan1.3] [--host desktop|moltenvk]
+//   spirv_harness --batch <extracted dir> --out <dir> [--jobs 2] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env vulkan1.3] [--host desktop|moltenvk] [--no-float64] [--no-divergent-barriers]
 //       every distinct code block named in any manifest.tsv under <extracted dir>; writes <hash>.spv, results.tsv
 //       (one line per block) and summary.txt (counts, exceptions and translator messages grouped by text).
 //       The translation runs in a child process (--worker, Batch.cs) that journals each block to <out>/journal.tsv, so a
@@ -59,9 +59,12 @@ namespace SpirvHarness
         {
             NoRetry = args.Contains("--no-retry");
             StaticGpuAccessor.DesktopHost = Opt(args, "--host", "desktop") != "moltenvk";
+            StaticGpuAccessor.NoFloat64 = args.Contains("--no-float64");
+            StaticGpuAccessor.NoDivergentBarriers = args.Contains("--no-divergent-barriers");
             StaticGpuAccessor.TexturePoolLength = int.Parse(Opt(args, "--texture-pool", "65536"));
             StaticGpuAccessor.SamplerPoolLength = int.Parse(Opt(args, "--sampler-pool", "4096"));
             Debug = args.Contains("--debug-mode");
+            AmpereTranslator.NativeIAbs = args.Contains("--native-iabs");
             try
             {
                 if (args.Length >= 2 && args[0] == "--warp-tests") return WarpTests.Run(args[1]);
@@ -74,7 +77,7 @@ namespace SpirvHarness
                 Console.Error.WriteLine(e.Message);
             }
             Console.Error.WriteLine("usage: spirv_harness <code.bin> <ctrl.bin> [-o out.spv] [--glsl] [--glslc <GLSLC output, NVN2>]\n" +
-                                    "       spirv_harness --batch <extracted dir> --out <dir> [--jobs N] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env E] [--host desktop|moltenvk] [--spirv-val PATH] [--reflect <Ampere corpus>] [--crash-budget N]");
+                                    "       spirv_harness --batch <extracted dir> --out <dir> [--jobs N] [--limit N] [--no-val] [--no-retry] [--debug-mode] [--target-env E] [--host desktop|moltenvk] [--no-float64] [--no-divergent-barriers] [--spirv-val PATH] [--reflect <Ampere corpus>] [--crash-budget N]");
             return 2;
         }
 

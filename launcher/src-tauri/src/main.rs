@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Launcher for the fefw recomp (fefw.exe). It works on a checkout of this repository: it reads the player's own dump, runs the
-//! repository's own lift and build scripts on this PC, writes fefw.ini in a run folder and starts the game. It ships no game files.
+//! Launcher for the fefw recomp (ObeliskChamber.exe). It works on a checkout of this repository: it reads the player's own dump, runs the
+//! repository's own lift and build scripts on this PC, writes ObeliskChamber.ini in a run folder and starts the game. It ships no game files.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod cpu;
 mod dump;
 mod ini;
 mod locale;
+mod mod_browse;
+mod mod_install;
+mod mods;
 mod nup;
+mod pipelines;
 mod play;
+mod prepare;
 mod settings;
 mod setup;
 mod steam;
@@ -31,18 +36,31 @@ struct Config {
     repo_dir: String,
     /// The dump folder the player picked (exefs/ and romfs/, or base/ and updates/).
     dump_dir: String,
-    /// Where fefw.ini, controls.ini, the log and the saves live. Empty: <repo>/work/play.
+    /// Where ObeliskChamber.ini, controls.ini, the log and the saves live. Empty: <repo>/work/play.
     game_dir: String,
     /// Build processes. 0: one fewer than the CPU threads.
     jobs: u32,
     minimize_on_play: bool,
     /// do not ask GitHub for a newer release when the launcher starts
     skip_update_check: bool,
-    /// Linux: the command that starts fefw.exe (Wine or Proton, e.g. `umu-run` or `wine`). Empty: Steam's own Proton if it is
+    /// Linux: the command that starts ObeliskChamber.exe (Wine or Proton, e.g. `umu-run` or `wine`). Empty: Steam's own Proton if it is
     /// installed, else umu-run, else wine. Unused on Windows.
     runner: String,
     /// The launcher's own interface language ("en", "zh", or the code of a language pack in locales/). Empty: English.
     lang: String,
+    /// Draw the launcher with the game's own menu art, read from the dump when the launcher starts (read_game_layout).
+    game_art: bool,
+    /// "Build pipelines before play" (pipelines.rs, S1): Play first builds the recorded pipelines when a build is due. Off unless ticked.
+    build_pipelines: bool,
+    /// The graphics drivers the last pipeline build that ended ran with (pipelines::driver_fingerprint; Windows only). Kept after a build
+    /// that failed too, so a failing build is not started again at every Play until something changes.
+    pipelines_driver: String,
+    /// pipelines::log_stamp of the ObeliskChamber.log a build was last started for (one build per cold session).
+    pipelines_cold_log: u64,
+    /// The Mods page's Browse tab (mod_browse.rs: GameBanana, on the player's request). Off unless ticked.
+    mods_browse: bool,
+    /// An https URL of a curated mod list (index.json in the format of metrist38/fefw-mods) shown first in Browse. Empty: none.
+    mods_registry: String,
 }
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -99,6 +117,12 @@ fn game_dir_of(cfg: &Config, repo: &Path) -> PathBuf {
     }
 }
 
+/// Where a .nup is unpacked: `nup_dump` in the install folder of the release package, `<repo>/game/nup_dump` in a checkout.
+fn nup_dir(cfg: &Config) -> Result<PathBuf, String> {
+    let repo = need_repo(cfg)?;
+    Ok(if package_tools().is_some() { game_dir_of(cfg, &repo).join("nup_dump") } else { repo.join("game").join("nup_dump") })
+}
+
 fn need_repo(cfg: &Config) -> Result<PathBuf, String> {
     repo_of(cfg).ok_or_else(|| "The repository was not found. Build the launcher inside a checkout of this project, or set the repository folder in Settings.".to_string())
 }
@@ -118,6 +142,9 @@ fn paths(cfg: &Config) -> Result<setup::Paths, String> {
         dlc: report.dlc_dir.map(PathBuf::from),
         game_dir,
         package: package_tools(),
+        // the edited lighting shader is made for every player (it was a Set up box, off by default, until its A/B: desktop 4K +2.4% mean
+        // fps, +6% 1% low, the pictures the same by eye); the game uses it on NVIDIA only by default ([nvn] edited_shaders = auto), false goes back
+        lighting_edit: true,
     })
 }
 
@@ -160,12 +187,52 @@ fn save_config(app: AppHandle, config: Config) -> Result<(), String> {
     settings::write_atomic(&config_path(&app)?, &text).map_err(|e| format!("cannot save launcher settings: {e}"))
 }
 
+/// The layout archives the launcher's "game art" look reads (launcher/src/gameart.js).
+const GAME_LAYOUTS: [&str; 4] = ["Title.arc", "CommonMenu.arc", "Common.arc", "Textures/Common.arc"];
+
+/// One of the game's layout archives, from the player's own dump, unpacked (zstd). The bytes go to the page as they are and are
+/// written nowhere. The archive is looked for in the dump's romfs/Layout: the folder itself, base/ and each of updates/.
+#[tauri::command]
+fn read_game_layout(app: AppHandle, name: String) -> Result<tauri::ipc::Response, String> {
+    if !GAME_LAYOUTS.contains(&name.as_str()) {
+        return Err(format!("not a layout the launcher reads: {name}"));
+    }
+    let cfg = load_config(&app);
+    if cfg.dump_dir.is_empty() {
+        return Err("no game files chosen yet".into());
+    }
+    let root = PathBuf::from(&cfg.dump_dir);
+    let mut places = vec![root.join("romfs"), root.join("base").join("romfs")];
+    if let Ok(entries) = fs::read_dir(root.join("updates")) {
+        for e in entries.flatten() {
+            places.push(e.path().join("romfs"));
+        }
+    }
+    let rel: PathBuf = name.split('/').collect();
+    for romfs in places {
+        let plain = romfs.join("Layout").join(&rel);
+        let mut packed = plain.clone().into_os_string();
+        packed.push(".zst");
+        let packed = PathBuf::from(packed);
+        if packed.is_file() {
+            let data = fs::read(&packed).map_err(|e| format!("cannot read {}: {}", packed.display(), e))?;
+            let bytes = zstd::stream::decode_all(&data[..]).map_err(|e| format!("cannot unpack {}: {}", packed.display(), e))?;
+            return Ok(tauri::ipc::Response::new(bytes));
+        }
+        if plain.is_file() {
+            let bytes = fs::read(&plain).map_err(|e| format!("cannot read {}: {}", plain.display(), e))?;
+            return Ok(tauri::ipc::Response::new(bytes));
+        }
+    }
+    Err(format!("{name} is not in the chosen game files"))
+}
+
 #[tauri::command]
 fn get_overview(app: AppHandle) -> Overview {
     let cfg = load_config(&app);
     match repo_of(&cfg) {
         Some(repo) => {
-            let exe = if package_tools().is_some() { game_dir_of(&cfg, &repo).join("fefw.exe") } else { setup::exe_path(&repo) };
+            let exe = if package_tools().is_some() { game_dir_of(&cfg, &repo).join("ObeliskChamber.exe") } else { setup::exe_path(&repo) };
             Overview {
                 repo_dir: dump::fwd(&repo),
                 repo_ok: true,
@@ -210,9 +277,7 @@ async fn import_nup(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: 
     if state.progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Pause it first.".into());
     }
-    let cfg = load_config(&app);
-    let repo = need_repo(&cfg)?;
-    let out = if package_tools().is_some() { game_dir_of(&cfg, &repo).join("nup_dump") } else { repo.join("game").join("nup_dump") };
+    let out = nup_dir(&load_config(&app))?;
     let src = PathBuf::from(path.trim());
     let emitter = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -277,6 +342,8 @@ struct UpscalerFiles {
     fsr_framegen: FeatureFiles,
     dlss: FeatureFiles,
     dlss_framegen: FeatureFiles,
+    /// NVIDIA files in the Streamline folder the game does not use (not needed by DLSS, nor by frame generation when it is off)
+    dlss_unused: Vec<String>,
     xess: FeatureFiles,
 }
 
@@ -319,11 +386,11 @@ fn files_in(dirs: &[PathBuf], sets: &[&[&str]], what: &str) -> FeatureFiles {
 }
 
 #[tauri::command]
-fn upscaler_files(app: AppHandle, fsr_dir: String, dlss_dir: String, xess_dir: Option<String>) -> Result<UpscalerFiles, String> {
+fn upscaler_files(app: AppHandle, fsr_dir: String, dlss_dir: String, xess_dir: Option<String>, frame_gen_dlss: Option<bool>) -> Result<UpscalerFiles, String> {
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
     let game = game_dir_of(&cfg, &repo);
-    let exe = if package_tools().is_some() { game.join("fefw.exe") } else { setup::exe_path(&repo) };
+    let exe = if package_tools().is_some() { game.join("ObeliskChamber.exe") } else { setup::exe_path(&repo) };
     let fsr = upscaler_dirs(&fsr_dir, "fsr", &game, &exe);
     // Streamline: the game takes the setting's folder, else the first default folder holding sl.interposer.dll, and needs every file there
     let sl = upscaler_dirs(&dlss_dir, "streamline", &game, &exe);
@@ -340,11 +407,28 @@ fn upscaler_files(app: AppHandle, fsr_dir: String, dlss_dir: String, xess_dir: O
     const DLSS: [&str; 4] = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"];
     const DLSS_G: [&str; 9] =
         ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll", "NvLowLatencyVk.dll"];
+    // Files of the Streamline SDK the game never asks for. Streamline skips the plugins, but NVIDIA's NGX still loads a stray nvngx_*.dll it finds
+    // there (nvngx_deepdvc.dll). sl.pcl.dll stays: the game's Streamline needs it. The frame generation files count as unused while it is off.
+    const DLSS_UNUSED: [&str; 7] = ["sl.deepdvc.dll", "sl.directsr.dll", "sl.dlss_d.dll", "sl.nis.dll", "sl.nvperf.dll", "nvngx_deepdvc.dll", "nvngx_dlssd.dll"];
+    const DLSS_UNUSED_NO_FG: [&str; 4] = ["sl.dlss_g.dll", "sl.reflex.dll", "nvngx_dlssg.dll", "NvLowLatencyVk.dll"];
+    let dlss_unused: Vec<String> = match sl_pick.iter().find(|d| d.join("sl.interposer.dll").is_file()) {
+        Some(d) => {
+            let fg = frame_gen_dlss.unwrap_or(false);
+            DLSS_UNUSED
+                .iter()
+                .chain(if fg { [].iter() } else { DLSS_UNUSED_NO_FG.iter() })
+                .filter(|f| d.join(f).is_file())
+                .map(|f| f.to_string())
+                .collect()
+        }
+        None => Vec::new(),
+    };
     Ok(UpscalerFiles {
         fsr_upscaling: files_in(&fsr, &[&["amd_fidelityfx_upscaler_vk.dll"], &["amd_fidelityfx_vk.dll"]], "amd_fidelityfx_upscaler_vk.dll"),
         fsr_framegen: files_in(&fsr, &[&["amd_fidelityfx_vk.dll"]], "amd_fidelityfx_vk.dll (FidelityFX SDK v1.1.4)"),
         dlss: files_in(&sl_pick, &[&DLSS], "the Streamline files"),
         dlss_framegen: files_in(&sl_pick, &[&DLSS_G], "the Streamline frame generation files"),
+        dlss_unused,
         xess: files_in(&xess, &[&["libxess.dll"]], "libxess.dll"),
     })
 }
@@ -436,10 +520,59 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
         return Err("Setup is not finished: open Setup and press Set up.".into());
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
+    if cfg.build_pipelines {
+        let driver = pipelines::driver_fingerprint();
+        let why = pipelines::reasons(&p.game_dir, &p.exe(), &cfg.pipelines_driver, driver.as_deref(), cfg.pipelines_cold_log);
+        if !why.is_empty() {
+            return start_pipeline_build(&app, &p, &cfg, driver, false, Some(cfg.minimize_on_play));
+        }
+    }
     play::start(&app, &p.exe(), &p.game_dir, &exe_dir(), cfg.minimize_on_play, &cfg.runner)
 }
 
-/// Linux: whether Steam is installed and the shortcut to fefw.exe exists.
+/// Runs ObeliskChamber.exe --build-pipelines (pipelines.rs); a finished build remembers the drivers it ran with.
+fn start_pipeline_build(app: &AppHandle, p: &setup::Paths, cfg: &Config, driver: Option<String>, force: bool, play_after: Option<bool>) -> Result<(), String> {
+    let app2 = app.clone();
+    let log_seen = pipelines::log_stamp(&p.game_dir);
+    let remember = Box::new(move |st: &pipelines::BuildStatus| {
+        let mut c = load_config(&app2);
+        let before = (c.pipelines_driver.clone(), c.pipelines_cold_log);
+        c.pipelines_cold_log = log_seen;
+        // a skipped build is resumed at the next Play (pipelines::reasons); one that ended (done, ready, or an error) is for these drivers
+        if let Some(d) = driver.filter(|_| st.state != "stopped") {
+            c.pipelines_driver = d;
+        }
+        if (c.pipelines_driver.clone(), c.pipelines_cold_log) != before {
+            if let (Ok(text), Ok(path)) = (serde_json::to_string_pretty(&c), config_path(&app2)) {
+                let _ = settings::write_atomic(&path, &text);
+            }
+        }
+    });
+    pipelines::start(app, &p.exe(), &p.game_dir, &exe_dir(), &cfg.runner, force, play_after, remember)
+}
+
+/// The Play page's "Build pipelines" button: builds what is not built yet for this GPU and driver (force: every recorded key).
+#[tauri::command]
+fn build_pipelines(app: AppHandle, state: State<Arc<setup::Shared>>, force: Option<bool>) -> Result<(), String> {
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Setup is running. Wait for it or pause it first.".into());
+    }
+    let cfg = load_config(&app);
+    let p = paths(&cfg)?;
+    if !setup::complete(&p) {
+        return Err("Setup is not finished: open Setup and press Set up.".into());
+    }
+    settings::ensure_play_paths(&p.game_dir, &p)?;
+    start_pipeline_build(&app, &p, &cfg, pipelines::driver_fingerprint(), force.unwrap_or(false), None)
+}
+
+/// Skip: the build saves what it has and ends (a Play that started it then starts the game).
+#[tauri::command]
+fn skip_pipelines() {
+    pipelines::skip();
+}
+
+/// Linux: whether Steam is installed and the shortcut to ObeliskChamber.exe exists.
 #[tauri::command]
 async fn steam_status(app: AppHandle) -> steam::State {
     // off the main thread: it reads the dump folder and walks /proc
@@ -455,7 +588,7 @@ async fn steam_status(app: AppHandle) -> steam::State {
     .unwrap_or(none)
 }
 
-/// Linux: adds fefw.exe to Steam as a non-Steam game. Steam has to be closed for that: when it runs, the player is asked first.
+/// Linux: adds ObeliskChamber.exe to Steam as a non-Steam game. Steam has to be closed for that: when it runs, the player is asked first.
 #[tauri::command]
 async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
@@ -463,7 +596,7 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     let p = paths(&cfg)?;
     let exe = p.exe();
     if !exe.is_file() {
-        return Err("fefw.exe is not built yet. Run Set up first.".into());
+        return Err("ObeliskChamber.exe is not built yet. Run Set up first.".into());
     }
     let close = if steam::state(&exe).running {
         app.dialog()
@@ -478,10 +611,10 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     if steam::state(&exe).running && !close {
         return Err("Not added: Steam is still running.".into());
     }
-    // the upscaler DLLs next to the launcher: fefw.exe finds them by itself when the run folder is the install folder
+    // the upscaler DLLs next to the launcher: ObeliskChamber.exe finds them by itself when the run folder is the install folder
     let launcher_dir = (p.game_dir != exe_dir()).then(|| dump::game_path(&exe_dir()));
     let game_dir = p.game_dir.clone();
-    // what fefw.ini points the game at, for Flatpak Steam's sandbox
+    // what ObeliskChamber.ini points the game at, for Flatpak Steam's sandbox
     let mut reads = vec![p.game_dir.clone(), p.romfs.clone(), p.plain_exefs(), exe_dir()];
     reads.extend(p.dlc.clone());
     tauri::async_runtime::spawn_blocking(move || steam::add(&exe, &game_dir, launcher_dir.as_deref(), &reads, close)).await.map_err(|e| e.to_string())?
@@ -520,6 +653,167 @@ fn open_mods_dir(app: AppHandle) -> Result<(), String> {
     let dir = game_dir_of(&cfg, &need_repo(&cfg)?).join("mods");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     play::open_with_shell(&dir)
+}
+
+// ---- the Mods page (mods.rs) ----
+
+/// The run folder whose mods/ the game reads.
+fn mods_game_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let cfg = load_config(app);
+    Ok(game_dir_of(&cfg, &need_repo(&cfg)?))
+}
+
+/// Changes to the mods wait while the game (it holds their files and reads mod.ini at its start) or Set up (it reads the patches) runs.
+fn mods_may_change(app: &AppHandle, state: &setup::Shared) -> Result<(), String> {
+    if play::busy(app) {
+        return Err("The game is running: close it first, then change the mods.".into());
+    }
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Set up is running: wait for it, then change the mods.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn mods_list(app: AppHandle) -> Result<mods::Snapshot, String> {
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::list(&dir)).await.map_err(|e| e.to_string())
+}
+
+// The changes run off the main thread: a rename or a delete of a large mod must not freeze the window.
+#[tauri::command]
+async fn mods_set_parts(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String, romfs: bool, exefs: bool) -> Result<String, String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::set_parts(&dir, &folder, romfs, exefs)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mods_reorder(app: AppHandle, state: State<'_, Arc<setup::Shared>>, order: Vec<String>) -> Result<std::collections::BTreeMap<String, String>, String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::reorder(&dir, &order)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mods_delete(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String) -> Result<(), String> {
+    mods_may_change(&app, &state)?;
+    let dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mods::delete(&dir, &folder)).await.map_err(|e| e.to_string())?
+}
+
+/// Chooses a mod archive (.zip, .7z) for the installer.
+#[tauri::command]
+async fn mods_pick_archive(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod archive").add_filter("Mod archive", &["zip", "7z"]).blocking_pick_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Chooses a mod folder for the installer.
+#[tauri::command]
+async fn mods_pick_folder(app: AppHandle) -> Option<String> {
+    app.dialog().file().set_title("Choose a mod folder").blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Looks into an archive or a folder for mods (mod_install.rs): unpacks an archive into a staging folder inside mods/.
+#[tauri::command]
+async fn mods_inspect(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: String) -> Result<mod_install::Preview, String> {
+    mods_may_change(&app, &state)?;
+    let mods_dir = mods_game_dir(&app)?.join("mods");
+    tauri::async_runtime::spawn_blocking(move || mod_install::inspect(&mods_dir, Path::new(&path))).await.map_err(|e| e.to_string())?
+}
+
+/// Installs the picked mods of an inspected source; `win`: the new mods are moved to the top of the order (they win clashes).
+#[tauri::command]
+async fn mods_install(app: AppHandle, state: State<'_, Arc<setup::Shared>>, session: String, picks: Vec<mod_install::Pick>, win: bool) -> Result<mod_install::Installed, String> {
+    mods_may_change(&app, &state)?;
+    let game_dir = mods_game_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut done = mod_install::install(&game_dir.join("mods"), &session, &picks)?;
+        if win && !done.names.is_empty() {
+            let tops: Vec<String> = mods::list(&game_dir).mods.into_iter().filter(|m| m.top_level).map(|m| m.folder).collect();
+            let mut order: Vec<String> = done.names.iter().filter(|n| tops.contains(n)).cloned().collect();
+            order.extend(tops.into_iter().filter(|f| !done.names.contains(f)));
+            // installed either way: a reorder that cannot be done is said, not an error of the install
+            if let Err(e) = mods::reorder(&game_dir, &order) {
+                done.note = Some(e);
+            }
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn browse_on(app: &AppHandle) -> Result<Config, String> {
+    let cfg = load_config(app);
+    if !cfg.mods_browse {
+        return Err("Browsing mods is off: turn it on in Settings, Launcher.".into());
+    }
+    Ok(cfg)
+}
+
+/// A page of mods from GameBanana (and the curated list, if set). Sends only the page, the sort and the search text.
+#[tauri::command]
+async fn mods_browse(app: AppHandle, source: String, sort: String, query: String, page: u32) -> Result<mod_browse::BrowsePage, String> {
+    let cfg = browse_on(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mod_browse::browse_mods(&cfg.mods_registry, &source, &sort, &query, page)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mods_browse_detail(app: AppHandle, source: String, id: String) -> Result<mod_browse::BrowseModDetail, String> {
+    let cfg = browse_on(&app)?;
+    tauri::async_runtime::spawn_blocking(move || mod_browse::fetch_mod_detail(&cfg.mods_registry, &source, &id)).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads one file of a mod and looks into it as the installer does ("mods-download" events give the progress); the Mods page then
+/// shows the same install panel as for an archive the player picked.
+#[tauri::command]
+async fn mods_download(app: AppHandle, state: State<'_, Arc<setup::Shared>>, item: mod_browse::BrowseModItem, file: mod_browse::BrowseFile) -> Result<mod_install::Preview, String> {
+    browse_on(&app)?;
+    mods_may_change(&app, &state)?;
+    let mods_dir = mods_game_dir(&app)?.join("mods");
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mod_browse::download_and_inspect(&mods_dir, &item, &file, |p| {
+            let _ = app2.emit("mods-download", p);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Opens a mod's page in the browser (https only).
+#[tauri::command]
+fn mods_open_page(url: String) -> Result<(), String> {
+    if !page_url_ok(&url) {
+        return Err("Only https pages can be opened.".into());
+    }
+    play::open_with_shell(Path::new(&url))
+}
+
+/// The page address goes to explorer.exe (xdg-open on Linux) as one argument: https, and only the characters a plain web address
+/// needs. No spaces, quotes, commas (explorer.exe splits its arguments on them) or anything a shell would read.
+fn page_url_ok(url: &str) -> bool {
+    url.len() <= 2048
+        && url.starts_with("https://")
+        && url.len() > "https://".len()
+        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+;=%".contains(&b))
+}
+
+/// What a running download, unpack or install is doing (the Mods page asks while it waits), or nothing.
+#[tauri::command]
+fn mods_progress() -> Option<mod_install::Progress> {
+    mod_install::progress()
+}
+
+#[tauri::command]
+fn mods_cancel_install(session: String) {
+    mod_install::cancel(&session);
+}
+
+#[tauri::command]
+fn mods_open(app: AppHandle, folder: String) -> Result<(), String> {
+    play::open_with_shell(&mods::dir_of(&mods_game_dir(&app)?, &folder)?)
 }
 
 #[tauri::command]
@@ -608,7 +902,13 @@ fn cancel_update(state: State<Arc<update::Shared>>) {
 fn restart_launcher(app: AppHandle) -> Result<(), String> {
     let exe = match std::env::var_os("APPIMAGE") {
         Some(a) if !cfg!(windows) => PathBuf::from(a),
-        _ => exe_dir().join(if cfg!(windows) { "fefw-launcher.exe" } else { "fefw-launcher" }),
+        // the launcher in the install folder: under its name, or the old one when the package is from before the rename
+        _ => {
+            let ext = if cfg!(windows) { ".exe" } else { "" };
+            let new = exe_dir().join(format!("ObeliskChamber-launcher{ext}"));
+            let old = exe_dir().join(format!("fefw-launcher{ext}"));
+            if !new.is_file() && old.is_file() { old } else { new }
+        }
     };
     let mut c = std::process::Command::new(&exe);
     setup::host_env(&mut c); // not this AppImage's environment: its mount goes away when this launcher exits
@@ -618,6 +918,10 @@ fn restart_launcher(app: AppHandle) -> Result<(), String> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if prepare::wanted(&args) {
+        std::process::exit(prepare::run(&args));
+    }
     if package_tools().is_some() {
         update::cleanup(&exe_dir());
     }
@@ -638,6 +942,7 @@ fn main() {
             get_config,
             save_config,
             get_overview,
+            read_game_layout,
             pick_folder,
             pick_nup,
             import_nup,
@@ -650,12 +955,29 @@ fn main() {
             start_setup,
             cancel_setup,
             play,
+            build_pipelines,
+            skip_pipelines,
             game_status,
             steam_status,
             add_to_steam,
             open_game_file,
             open_game_dir,
             open_mods_dir,
+            mods_list,
+            mods_set_parts,
+            mods_reorder,
+            mods_delete,
+            mods_open,
+            mods_pick_archive,
+            mods_pick_folder,
+            mods_inspect,
+            mods_install,
+            mods_cancel_install,
+            mods_progress,
+            mods_browse,
+            mods_browse_detail,
+            mods_download,
+            mods_open_page,
             open_setup_log,
             check_update,
             update_status,
@@ -667,4 +989,20 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running the launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_url_ok;
+
+    #[test]
+    fn only_plain_https_pages_open() {
+        assert!(page_url_ok("https://gamebanana.com/mods/501234"));
+        assert!(page_url_ok("https://example.org/a?b=1&c=%20#x"));
+        assert!(!page_url_ok("http://gamebanana.com/mods/1"));
+        assert!(!page_url_ok("https://"));
+        assert!(!page_url_ok("https://a.com/x,/select,C:\\Windows"));
+        assert!(!page_url_ok("https://a.com/x \"y\""));
+        assert!(!page_url_ok("https://a.com/x\\y"));
+    }
 }

@@ -17,9 +17,12 @@
 // part and teaches the prediction (the flags are added to the set that later programs get ahead).
 //
 // Pipelines whose exact key is in the key file are built whole by the prewarm (nvn_prewarm.cpp) and never reach this file.
+#include "nxrt/kernel.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -47,6 +50,7 @@
 #endif
 
 #include "nxrt/config.h"
+#include "nxrt/cpu_limit.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -91,6 +95,8 @@ std::deque<std::function<void()>> g_exact_q;   // [nvn] gpl_async: parts a defer
 std::unordered_set<std::string> g_exact_pending;
 std::atomic<int64_t> g_frame_seen_ns{0};      // when the replay last saw the present count move
 std::deque<std::function<void()>> g_pre_q;     // parts of the key file's pipelines (gpl_prebuild): after the hot programs, before the cold ones
+int g_pre_urgent = 0;                          // the first this many of g_pre_q were put in front because the game set their program (a draw is near)
+std::deque<std::function<void()>> g_task_q;    // gpl_queue_task (compute pipelines): after the exact parts, before the hot programs
 std::deque<Job> g_hot_q, g_cold_q;    // hot: programs a command buffer was recorded with (oldest first); cold: set but not yet bound (newest first)
 std::vector<RasterKey> g_rasters;
 std::deque<std::array<const ShaderInfo*, 3>> g_programs;   // the most recent programs, for the raster flags that show up later
@@ -117,7 +123,7 @@ int g_fail_streak = 0;
 int g_running = 0;                         // jobs being built by the workers right now
 
 // Tells the overlay how much shader work is waiting (queued + running). Caller holds g_mu.
-void publish_backlog_locked() { nxrt::gfx::set_shader_backlog(static_cast<int>(g_exact_q.size() + g_hot_q.size() + g_pre_q.size() + g_cold_q.size() + g_up_q.size()) + g_running + g_up_running); }
+void publish_backlog_locked() { nxrt::gfx::set_shader_backlog(static_cast<int>(g_exact_q.size() + g_task_q.size() + g_hot_q.size() + g_pre_q.size() + g_cold_q.size() + g_up_q.size()) + g_running + g_up_running); }
 
 thread_local const GraphicsKey* t_link_key = nullptr;      // the draw being linked on this thread, for the log line of a slow part
 
@@ -197,13 +203,16 @@ std::string fo_key(const GraphicsKey& key) {
 }
 
 // ---- the four builders ------------------------------------------------------------------------------------------------------------
-VkPipeline create_part(VkGraphicsPipelineCreateInfo& gi, const char* what) {
+// use_cache = false: parts without shader code (vertex input, fragment output) gain nothing from the pipeline cache, and the draw that makes
+// them should not wait on its lock ([nvn] gpl_link_cache).
+VkPipeline create_part(VkGraphicsPipelineCreateInfo& gi, const char* what, bool use_cache = true) {
     gi.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
     if (g_retain) gi.flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
     VkPipeline p = VK_NULL_HANDLE;
     const auto t0 = Clock::now();
     // shader preparation keeps nothing in the app cache file (it would grow to hundreds of MB); the driver's own cache holds the result
-    const VkResult r = create_graphics_pipeline_tracked(vkdev(), (g_discard.load(std::memory_order_relaxed) && !g_prepare_cache.load(std::memory_order_relaxed)) ? VK_NULL_HANDLE : pipeline_cache_handle(), &gi, &p);
+    const bool cache = use_cache && !(g_discard.load(std::memory_order_relaxed) && !g_prepare_cache.load(std::memory_order_relaxed));
+    const VkResult r = create_graphics_pipeline_tracked(vkdev(), cache ? pipeline_cache_handle() : VK_NULL_HANDLE, &gi, &p);
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "pipeline part (%s) failed (%d)", what, static_cast<int>(r));
         return VK_NULL_HANDLE;
@@ -293,7 +302,8 @@ VkPipeline build_vi(const GraphicsKey& key) {
     gi.pVertexInputState = &vi;
     gi.pInputAssemblyState = &ia;
     gi.pDynamicState = pipeline_dynamic_state();
-    return create_part(gi, "vertex input part");
+    static const bool link_cache = config_get_bool("nvn", "gpl_link_cache", false);
+    return create_part(gi, "vertex input part", link_cache || g_retain);
 }
 
 VkPipeline build_fo(const GraphicsKey& key) {
@@ -330,7 +340,8 @@ VkPipeline build_fo(const GraphicsKey& key) {
     gi.pColorBlendState = &cb;
     gi.pMultisampleState = &ms;
     gi.pDynamicState = pipeline_dynamic_state();
-    return create_part(gi, "fragment output part");
+    static const bool link_cache = config_get_bool("nvn", "gpl_link_cache", false);
+    return create_part(gi, "fragment output part", link_cache || g_retain);
 }
 
 // A draw that needs a part a background thread is still building waits for that thread, which runs at below-normal priority and in efficiency mode:
@@ -355,6 +366,7 @@ void boost_thread(void* handle) {
     st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
     st.StateMask = 0;                                    // explicitly not throttled
     SetThreadInformation(h, ThreadPowerThrottling, &st, sizeof st);
+    nxrt::kernel::sched_background_memory(false, h);     // [sched] high_qos: a draw waits on it, normal memory priority
 }
 void* self_handle() { return t_self.get(); }
 #else
@@ -487,31 +499,44 @@ void run_job(const Job& j) {
     }
 }
 
-void worker_main() {
-    log_set_thread_name("nvn-gpl");
+// burst: one of the [nvn] gpl_burst_threads, which only take what a draw or a dispatch is about to need (exact parts, compute pipelines, the
+// parts of programs a command buffer was recorded with), so a first-use burst (new area, spell, cutscene) is built with more threads while the
+// speculative backlog keeps the usual number.
+void worker_main(bool burst) {
+    log_set_thread_name(burst ? "nvn-gpl-burst" : "nvn-gpl");
     set_compile_thread_priority();
+    auto have = [burst] {
+        return !g_exact_q.empty() || !g_task_q.empty() || !g_hot_q.empty() || (!burst && (!g_pre_q.empty() || (g_cold && !g_cold_q.empty())));
+    };
     for (;;) {
         Job j;
+        bool cold = false;
         {
             std::unique_lock<std::mutex> lk(g_mu);
             if (!ab_pause_on()) {
-                g_cv.wait(lk, [] { return g_stop || !g_exact_q.empty() || !g_hot_q.empty() || !g_pre_q.empty() || (g_cold && !g_cold_q.empty()); });
+                g_cv.wait(lk, [&] { return g_stop || have(); });
                 if (g_stop) return;
             } else {
                 for (;;) {
                     if (g_stop) return;
-                    if ((!g_exact_q.empty() || !g_hot_q.empty() || !g_pre_q.empty() || (g_cold && !g_cold_q.empty())) && !workers_paused()) break;
+                    if (have() && !workers_paused()) break;
                     g_cv.wait_for(lk, std::chrono::milliseconds(20));
                 }
             }
-            if (!g_exact_q.empty() || (g_hot_q.empty() && !g_pre_q.empty())) {
-                auto& q = !g_exact_q.empty() ? g_exact_q : g_pre_q;
+            if (!g_exact_q.empty() || !g_task_q.empty() || (g_hot_q.empty() && !g_pre_q.empty())) {
+                auto& q = !g_exact_q.empty() ? g_exact_q : !g_task_q.empty() ? g_task_q : g_pre_q;
+                bool speculative = &q == &g_pre_q;           // key-file keys built ahead: nothing waits for them yet
+                if (speculative && g_pre_urgent > 0) {       // ...unless the game just set their program: a draw is near
+                    --g_pre_urgent;
+                    speculative = false;
+                }
                 std::function<void()> fn = std::move(q.front());
                 q.pop_front();
                 ++g_running;
                 publish_backlog_locked();
                 lk.unlock();
                 fn();
+                if (speculative) pace_shader_work();
                 lk.lock();
                 --g_running;
                 publish_backlog_locked();
@@ -520,14 +545,17 @@ void worker_main() {
             if (!g_hot_q.empty()) {
                 j = g_hot_q.front();
                 g_hot_q.pop_front();
+                cold = false;
             } else {                                 // the programs set last belong to the area being loaded now, which is drawn next
                 j = g_cold_q.back();
                 g_cold_q.pop_back();
+                cold = true;
             }
             ++g_running;
             publish_backlog_locked();
         }
         run_job(j);
+        if (cold) pace_shader_work();
         {
             std::lock_guard<std::mutex> lk(g_mu);
             --g_running;
@@ -570,6 +598,7 @@ void upgrade_main() {
         const double ms = ms_since(t0);
         j.up->pipe = p;
         j.up->state.store(1, std::memory_order_release);
+        pace_shader_work();                  // an upgrade replaces a pipeline that already works: never urgent
         {
             std::lock_guard<std::mutex> lk(g_mu);
             --g_up_running;
@@ -586,7 +615,16 @@ void init_once() {
     g_stop = false;
     g_enabled = config_get_bool("nvn", "gpl", true) && device().features().graphics_pipeline_library;
     g_lto = config_get_bool("nvn", "gpl_lto", false);
-    g_cold = config_get_bool("nvn", "gpl_cold", true);
+    // [nvn] gpl_cold: true / false, or auto (the default): off on a CPU with 8 hardware threads or fewer, where compiling the parts of every
+    // program the game sets (most are never drawn: 15% bound in a 2026-11-16 log, 12% in EmblemWeave's) takes cores from an area load; on
+    // more threads the spare cores build them ahead and a new program's first draw finds its parts ready.
+    {
+        const std::string c = config_get_str("nvn", "gpl_cold", "auto");
+        const unsigned hwc = std::max(1u, nxrt::host_threads());
+        g_cold = (c == "auto") ? hwc > 8 : !(c == "false" || c == "0" || c == "off");
+        NXLOG_I(kTag, "parts of programs not drawn yet: %s ([nvn] gpl_cold = %s%s)", g_cold ? "compiled ahead" : "compiled when a draw needs them",
+                c.c_str(), c == "auto" ? (hwc > 8 ? ", more than 8 hardware threads" : ", 8 hardware threads or fewer") : "");
+    }
     {
         const std::string m = config_get_str("nvn", "gpl_upgrade", "whole");
         g_up_mode = (m == "off" || m == "false" || m == "0") ? UpMode::Off : (m == "lto") ? UpMode::Lto : UpMode::Whole;
@@ -598,14 +636,19 @@ void init_once() {
         return;
     }
     g_rasters.assign(1, RasterKey{});
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const int64_t want = config_get_int("nvn", "gpl_threads", std::clamp<int64_t>(hw / 6, 1, 4));
-    for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
+    const unsigned hw = std::max(1u, nxrt::host_threads());
+    // a quarter of the hardware threads, 1 to 6 (was a sixth, 1 to 4: 2 threads on an 8-core / 16-thread CPU); they run below normal priority
+    const int64_t want = config_get_int("nvn", "gpl_threads", std::clamp<int64_t>(hw / 4, 1, 6));
+    for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main, false);
+    // [nvn] gpl_burst_threads (default 2): extra threads for the urgent jobs only (see worker_main); idle otherwise
+    const int64_t burst = std::clamp<int64_t>(config_get_int("nvn", "gpl_burst_threads", 2), 0, 8);
+    for (int64_t i = 0; i < burst; ++i) g_workers.emplace_back(worker_main, true);
     if (g_up_mode != UpMode::Off) {
         const int64_t nup = config_get_int("nvn", "gpl_upgrade_threads", 1);
         for (int64_t i = 0; i < nup; ++i) g_up_workers.emplace_back(upgrade_main);
     }
-    NXLOG_I(kTag, "pipeline libraries on: %zu background threads%s; linked pipelines are replaced by %s", g_workers.size(), g_lto ? ", link-time optimisation requested" : "",
+    NXLOG_I(kTag, "pipeline libraries on: %lld background threads + %lld for urgent parts%s; linked pipelines are replaced by %s", static_cast<long long>(want),
+            static_cast<long long>(burst), g_lto ? ", link-time optimisation requested" : "",
             g_up_mode == UpMode::Off ? "nothing (gpl_upgrade is off)" : g_up_mode == UpMode::Lto ? "link-time optimised links" : "whole pipelines");
 }
 
@@ -628,6 +671,68 @@ void learn_raster(const RasterKey& r) {
 
 }  // namespace
 
+#if defined(_WIN32)
+namespace {
+// A CPU with cores of more than one efficiency class (Intel P and E cores): where EcoQoS moves work to the slow cores. On the others it only
+// lowers the clock of the thread, which makes the background builds slower without freeing a core for the game.
+bool cpu_is_hybrid() {
+    static const bool hybrid = [] {
+        ULONG len = 0;
+        GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
+        if (len == 0) return false;
+        std::vector<uint8_t> buf(len);
+        if (!GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), len, &len, GetCurrentProcess(), 0)) return false;
+        int lo = 256, hi = -1;
+        for (ULONG off = 0; off + sizeof(DWORD) * 2 <= len;) {
+            const auto* e = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+            if (e->Size == 0) break;
+            if (e->Type == CpuSetInformation) {
+                lo = std::min<int>(lo, e->CpuSet.EfficiencyClass);
+                hi = std::max<int>(hi, e->CpuSet.EfficiencyClass);
+            }
+            off += e->Size;
+        }
+        return hi > lo;
+    }();
+    return hybrid;
+}
+}  // namespace
+#endif
+
+namespace {
+std::atomic<uint64_t> g_paced_n{0}, g_paced_ms{0}, g_paced_skipped{0};
+uint64_t g_paced_logged_n = 0, g_paced_logged_skipped = 0;
+
+// Work a draw or a dispatch waits for, or soon will: deferred draws' exact parts, compute pipelines, programs a command buffer was recorded with,
+// and key-file parts put in front because the game just set their program. A compile thread never sleeps while any of it is queued.
+bool urgent_shader_work_queued() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return !g_exact_q.empty() || !g_task_q.empty() || !g_hot_q.empty() || g_pre_urgent > 0;
+}
+}  // namespace
+
+void pace_shader_work() {
+    static const int64_t cap = std::clamp<int64_t>(config_get_int("nvn", "compile_pace_ms", 8), 0, 50);
+    static const double after = config_get_double("nvn", "compile_pace_after_ms", 20.0);
+    if (cap <= 0) return;
+    uint64_t frames = 0;
+    double age_ms = 0;
+    if (!hitch_frame_age(&frames, &age_ms) || frames < 2) return;    // before the second presented frame: the boot prewarm runs at full speed
+    float last = 0;
+    if (frame_times_recent(&last, 1) != 1) return;
+    const double late = std::max<double>(last, age_ms) - after;      // the last frame, or the one in progress when it is overdue already
+    if (late <= 0) return;
+    if (urgent_shader_work_queued()) {                               // the next job is one a draw is waiting for: no sleep
+        g_paced_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const int64_t ms = std::min<int64_t>(cap, 1 + static_cast<int64_t>(late / 2));
+    Sleep(static_cast<DWORD>(ms));
+    const uint64_t n = g_paced_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_paced_ms.fetch_add(static_cast<uint64_t>(ms), std::memory_order_relaxed);
+    if (n == 1) NXLOG_I(kTag, "compile threads step aside for late frames: up to %lld ms after a frame over %.0f ms ([nvn] compile_pace_ms)", static_cast<long long>(cap), after);
+}
+
 void set_compile_thread_priority(bool background) {
 #if defined(_WIN32)
     static const std::string mode = config_get_str("nvn", "compile_priority", "below");
@@ -635,9 +740,20 @@ void set_compile_thread_priority(bool background) {
     if (mode == "normal") p = THREAD_PRIORITY_NORMAL;
     else if (mode == "idle") p = THREAD_PRIORITY_IDLE;
     SetThreadPriority(GetCurrentThread(), p);
+    nxrt::kernel::sched_background_memory(background);   // [sched] high_qos: low memory priority while it builds in the background
     // Efficiency mode (EcoQoS): Windows runs the thread on the efficiency cores of a hybrid CPU and at a lower clock elsewhere, so a burst of
     // shader compiles does not take the fast cores from the game's own threads. Not for the shader preparation, which wants all the speed.
-    static const bool eco = config_get_bool("nvn", "compile_eco", true);
+    // [nvn] compile_eco: auto (default) = on only for a hybrid CPU; true / false force it.
+    static const bool eco = [] {
+        std::string v = config_get_str("nvn", "compile_eco", "auto");
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty() || v == "auto") {
+            const bool h = cpu_is_hybrid();
+            NXLOG_I(kTag, "[nvn] compile_eco = auto: background pipeline builds %s (%s CPU)", h ? "in efficiency mode" : "at full speed", h ? "hybrid" : "not a hybrid");
+            return h;
+        }
+        return !(v == "false" || v == "0" || v == "off" || v == "no");
+    }();
     if (background && eco) {
         THREAD_POWER_THROTTLING_STATE st = {};
         st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
@@ -798,7 +914,11 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
         VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &lci};
         if (g_lto) gi.flags |= VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT;
         gi.layout = layout.layout;
-        const VkResult res = create_graphics_pipeline_tracked(vkdev(), pipeline_cache_handle(), &gi, &pipe);
+        // [nvn] gpl_link_cache (default false): a fast link only joins the parts' code, the pipeline cache has nothing to give it; without the
+        // cache the draw's link cannot wait on the cache's lock while the saver thread serialises it (vkGetPipelineCacheData of hundreds of MB)
+        // or a background thread's compile holds it.
+        static const bool link_cache = config_get_bool("nvn", "gpl_link_cache", false);
+        const VkResult res = create_graphics_pipeline_tracked(vkdev(), (link_cache || g_lto) ? pipeline_cache_handle() : VK_NULL_HANDLE, &gi, &pipe);
         if (res != VK_SUCCESS) {
             pipe = VK_NULL_HANDLE;
             ok = false;
@@ -889,10 +1009,26 @@ void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve,
         }
         prebuild_parts(k, *pl);
     };
-    if (front) g_pre_q.push_front(std::move(fn));
-    else g_pre_q.push_back(std::move(fn));
+    if (front) {
+        g_pre_q.push_front(std::move(fn));
+        ++g_pre_urgent;
+    } else {
+        g_pre_q.push_back(std::move(fn));
+    }
     publish_backlog_locked();
     g_cv.notify_one();
+}
+
+bool gpl_frames_flowing() { return frames_flowing(); }
+
+bool gpl_queue_task(std::function<void()> fn) {
+    if (!gpl_active()) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_stop) return false;
+    g_task_q.push_back(std::move(fn));
+    publish_backlog_locked();
+    g_cv.notify_one();
+    return true;
 }
 
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout) {
@@ -923,7 +1059,7 @@ void gpl_take_upgrade(VkPipeline& current, VkPipeline& alt, std::shared_ptr<Pipe
         } else {
             const VkPipeline old = current;
             current = fresh;
-            defer_destroy([old] { vkDestroyPipeline(vkdev(), old, nullptr); });      // the frame being recorded may have bound it
+            defer_destroy_vk([old] { vkDestroyPipeline(vkdev(), old, nullptr); });      // the frame being recorded may have bound it
         }
         std::lock_guard<std::mutex> lk(g_mu);
         ++g_stats.upgrades_taken;
@@ -948,6 +1084,14 @@ void gpl_progress_log() {
             s.draw_part_ms, static_cast<unsigned long long>(s.parts_waited), s.wait_ms, static_cast<unsigned long long>(s.parts_hit), static_cast<unsigned long long>(s.link_failed),
             static_cast<unsigned long long>(s.upgrades_queued), static_cast<unsigned long long>(s.upgrades_done), s.upgrade_ms, static_cast<unsigned long long>(s.upgrades_taken),
             static_cast<unsigned long long>(s.upgrades_failed));
+    const uint64_t pn = g_paced_n.load(std::memory_order_relaxed), ps = g_paced_skipped.load(std::memory_order_relaxed);
+    if (pn != g_paced_logged_n || ps != g_paced_logged_skipped) {
+        g_paced_logged_n = pn;
+        g_paced_logged_skipped = ps;
+        NXLOG_I(kTag, "compile threads stepped aside for late frames: %llu times, %llu ms in all; not while urgent work was queued: %llu times",
+                static_cast<unsigned long long>(pn), static_cast<unsigned long long>(g_paced_ms.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(ps));
+    }
     NXLOG_I(kTag, "libraries ahead: programs set %llu (covered by the key file %llu, new %llu), bound %llu (new %llu); jobs queued %llu, run %llu, "
                   "no layout %llu, no modules %llu; draws deferred %llu for %llu parts; single-stage programs %llu; key-file keys queued %llu, run %llu",
             static_cast<unsigned long long>(s.prog_set), static_cast<unsigned long long>(s.prog_covered), static_cast<unsigned long long>(s.prog_new),
@@ -962,7 +1106,7 @@ void program_bound(const ShaderInfo* const stages[6]) { gpl_program_bound(stages
 GplStats gpl_stats() {
     std::lock_guard<std::mutex> lk(g_mu);
     GplStats s = g_stats;
-    s.jobs_pending = g_exact_q.size() + g_hot_q.size() + g_pre_q.size() + (g_cold ? g_cold_q.size() : 0) + static_cast<uint64_t>(g_running);
+    s.jobs_pending = g_exact_q.size() + g_task_q.size() + g_hot_q.size() + g_pre_q.size() + (g_cold ? g_cold_q.size() : 0) + static_cast<uint64_t>(g_running);
     return s;
 }
 
@@ -977,6 +1121,8 @@ void gpl_stop() {
         g_hot_q.clear();
         g_cold_q.clear();
         g_pre_q.clear();
+        g_pre_urgent = 0;
+        g_task_q.clear();
         g_exact_q.clear();
         g_exact_pending.clear();
         g_up_q.clear();
@@ -1070,7 +1216,7 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     std::sort(progs.begin(), progs.end(), [](const ProgHashes& a, const ProgHashes& b) {
         return a.fs != b.fs ? a.fs < b.fs : a.vs != b.vs ? a.vs < b.vs : a.gs < b.gs;
     });
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned hw = std::max(1u, nxrt::host_threads());
     const int threads = o.threads > 0 ? o.threads : static_cast<int>(hw > 3 ? hw - 2 : 1);
     {
         std::lock_guard<std::mutex> lk(g_mu);

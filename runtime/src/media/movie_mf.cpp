@@ -17,8 +17,12 @@
 //     +0x18 ReadAt(handle, offset, buf, n) -> bytes, +0x20 Close(handle), +0x28 GetSize(handle, int64*)
 // Results: 0 ok, 0x2000 end of data (GetTrackIndexForAvailableData / GetSampleTime / Read), 0x1011 no input buffer, 0x100e no output
 // buffer, 0x100b bad argument, 0x1000 failure.
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -97,8 +101,6 @@ inline uint64_t rd64(uint64_t a) { uint64_t v; std::memcpy(&v, reinterpret_cast<
 inline uint32_t rd32(uint64_t a) { uint32_t v; std::memcpy(&v, reinterpret_cast<const void*>(a), 4); return v; }
 inline void wr64(uint64_t a, uint64_t v) { std::memcpy(reinterpret_cast<void*>(a), &v, 8); }
 inline void wr32(uint64_t a, uint32_t v) { std::memcpy(reinterpret_cast<void*>(a), &v, 4); }
-inline void wr8(uint64_t a, uint8_t v) { *reinterpret_cast<uint8_t*>(a) = v; }
-inline uint8_t rd8(uint64_t a) { return *reinterpret_cast<const uint8_t*>(a); }
 
 // Calls a guest function with up to five arguments from inside a handler; returns x0. The handler's own argument registers are the
 // caller's business (they are saved here only so a handler may keep using them after the call).
@@ -126,6 +128,15 @@ bool mf_ready() {
         if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) t_com = true;
     }
     std::call_once(g_mf_once, [] {
+        // mfplat and mfreadwrite are delay-loaded (runtime/CMakeLists.txt): the first call into a DLL that is not there would end the process.
+        // Windows N editions ship without Media Foundation; there only the movies fail, with this line (after fefw-recomp #221).
+        for (const wchar_t* dll : {L"mfplat.dll", L"mfreadwrite.dll"}) {
+            if (LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) continue;
+            NXLOG_W("movie", "Media Foundation is not installed (%ls: error %lu), so this movie cannot play. A Windows N edition needs the "
+                             "Media Feature Pack",
+                    dll, static_cast<unsigned long>(GetLastError()));
+            return;     // g_mf_hr stays E_FAIL
+        }
         g_mf_hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         NXLOG_I("movie", "MFStartup 0x%08lx", static_cast<unsigned long>(g_mf_hr));
     });
@@ -193,7 +204,7 @@ void mdata_find_str(::Ctx* c) {
 }
 
 // ---- movie::Buffer -------------------------------------------------------------------------------------------------------------
-constexpr uint64_t B_OFFSET = 0x00, B_SIZE = 0x04, B_FLAGS = 0x0c, B_OWNS = 0x10, B_CAP = 0x18, B_I64 = 0x20, B_BASE = 0x28;
+[[maybe_unused]] constexpr uint64_t B_OFFSET = 0x00, B_SIZE = 0x04, B_FLAGS = 0x0c, B_OWNS = 0x10, B_CAP = 0x18, B_I64 = 0x20, B_BASE = 0x28;
 void buf_ctor(::Ctx* c) { std::memset(reinterpret_cast<void*>(A0), 0, 0x40); }
 void buf_ctor_mem(::Ctx* c) {            // Buffer(void* base, size_t capacity): memory the game owns
     std::memset(reinterpret_cast<void*>(A0), 0, 0x40);

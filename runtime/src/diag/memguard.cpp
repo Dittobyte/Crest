@@ -66,7 +66,7 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof pmc;
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
-    const uint64_t priv = static_cast<uint64_t>(pmc.PrivateUsage);
+    const uint64_t priv = memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage);
     char b[512];
     std::string text;
     std::snprintf(b, sizeof b, "MEMORY LIMIT EXCEEDED (reason: memory limit)\n  footprint %.2f GB is over the %.1f GB limit ([memory] limit_gb)\n",
@@ -141,14 +141,17 @@ void log_system_memory() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return;
-    char video[192] = "";
+    char video[288] = "";
     if (auto fn = g_video.load()) {
         MemGuardVideo v;
         fn(&v);
         if (v.heap)
-            std::snprintf(video, sizeof video, "; video memory: %.2f GB in use of a %.2f GB budget (%s, heap %.1f GB), driver allocations %.2f GB",
+            std::snprintf(video, sizeof video,
+                          "; video memory: %.2f GB in use of a %.2f GB budget (%s, heap %.1f GB), driver allocations %.2f GB; allocator on that heap: "
+                          "%.2f GB taken, %.2f GB handed out",
                           static_cast<double>(v.usage) / kBytesPerGb, static_cast<double>(v.budget) / kBytesPerGb, v.exact ? "driver figures" : "estimates",
-                          static_cast<double>(v.heap) / kBytesPerGb, static_cast<double>(v.driver_bytes) / kBytesPerGb);
+                          static_cast<double>(v.heap) / kBytesPerGb, static_cast<double>(v.driver_bytes) / kBytesPerGb,
+                          static_cast<double>(v.alloc_taken) / kBytesPerGb, static_cast<double>(v.alloc_used) / kBytesPerGb);
     }
     NXLOG_I("memory", "system: RAM %.1f GB free of %.1f GB, commit %.1f GB free of %.1f GB%s", static_cast<double>(ms.ullAvailPhys) / kBytesPerGb,
             static_cast<double>(ms.ullTotalPhys) / kBytesPerGb, static_cast<double>(ms.ullAvailPageFile) / kBytesPerGb,
@@ -171,6 +174,7 @@ void guard_loop(Settings s) {
     const double limit_gb = static_cast<double>(s.limit) / kBytesPerGb;
     auto next_log = Clock::now() + std::chrono::seconds(30);
     bool warned = false;
+    log_system_memory();        // what the PC had before the game took its memory: a run can end before the first 30 s line (fefw-recomp #219)
     std::unique_lock<std::mutex> lk(g_mu);
     for (;;) {
         // Returns true as soon as g_stop is set (memguard_stop notifies), so stop is prompt.
@@ -215,7 +219,7 @@ uint64_t memguard_footprint() {
     pmc.cb = sizeof pmc;
     if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
         return 0;
-    return static_cast<uint64_t>(pmc.PrivateUsage);
+    return memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage);
 }
 
 void memguard_set_discount(uint64_t (*gpu_bytes)()) { g_discount.store(gpu_bytes); }

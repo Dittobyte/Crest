@@ -27,6 +27,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "astc2bc7.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texdata.h"
@@ -45,6 +46,15 @@ constexpr uint32_t kTimeSlots = 64;
 // M texel). Measured on an RTX 4070 Super (about 1 ms per M texel): the hub's load frame took 2.6 s transcoding its 2,200 textures and
 // 5.5 s reading the same textures back from the cache (1 byte a texel from disk and through staging, against a quarter of that as ASTC).
 constexpr double kCacheRate = 400e3;
+// Timed passes before the measured rate is trusted. The first passes of a session can time far slower than the GPU is: on a 3090 Ti,
+// the six passes of the first load (DLSS's first evaluation, 600 pipelines and 70 MB of uploads in the same frames) timed at best
+// 10.6 ms per M texel, against 0.6 to 0.8 once loaded. The hand-off itself waits for a full window of 32 (AstcRateWindow).
+constexpr int kHandoffSamples = 16;
+// How long the window of the last passes has to stay slow before the hand-off (AstcRateWindow::slow_for), and what one present may
+// record while fewer than kHandoffSamples passes are timed: the rate is the built-in guess then (6.7 ms per M texel), and a GPU six
+// times slower than the guess is only found out by the first passes. 8 M texels are 0.35 s on the GTX 970 of #126 and 8 ms on a 3090 Ti.
+constexpr uint64_t kHandoffHoldNs = 5ull * 1000000000ull;
+constexpr uint64_t kUnmeasuredTexels = 8ull << 20;
 constexpr double kStandinMs = 1.5;                   // what a quick CPU stand-in costs the render thread (preset 0 on the small levels: 1.4 ms measured)
 
 struct DecodePush { uint32_t in_base, out_base, width, height, bw, bh, bx, bslice, srgb; };
@@ -95,7 +105,38 @@ struct Work {
     gfx::Buffer rb;                   // ... through this buffer, filled pass by pass
     VkDeviceSize rb_off = 0;
     uint32_t queued_present = 0;      // the present it was queued in (its stand-in is first shown at the end of that one)
+    uint64_t async_value = 0;         // [gfx] async_compute: the last async pass that reads `staged` or writes `rb` (async timeline value)
 };
+
+// [gfx] async_compute: a queued pass run on the device's async queue. Its decode and encode run there, with a scratch of its own, and the
+// result goes to `out`; a later present, once the async timeline has reached `value`, copies `out` into the image on the frame's queue
+// (the submission waits for the value too). The frame's own work no longer waits behind the transcodes of a load.
+struct AsyncCtx {
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VkDescriptorSet dec = VK_NULL_HANDLE, enc = VK_NULL_HANDLE;
+    Scratch sc;
+    bool sets_ok = false;             // dec / enc describe sc
+    gfx::Buffer out;                  // the encoded blocks (or RGBA8 texels) of every chunk, back to back
+    gfx::Buffer src;                  // the ASTC blocks when the job had no upload buffer of its own (else the Work's `staged`)
+    std::vector<VkBufferImageCopy> copies;
+    enum St { Free, Launched, Landed } st = Free;
+    uint64_t value = 0;               // async timeline value the pass signals
+    uint64_t free_at = 0;             // Landed: reusable once the frame queue's serial reaches this (its copy out of `out` is done)
+    // what the landing needs
+    Ref<Texture> t;
+    uint32_t gen = 0;
+    const void* image = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    bool last = false;
+    int slot = -1;
+    uint64_t texels = 0;
+    gfx::Buffer store_rb;
+    PreparedTexture meta;
+    gfx::Buffer staged;               // the Work's upload buffer after its last pass: freed after the landing
+};
+constexpr size_t kAsyncCtx = 3;
 
 struct StoreItem {
     gfx::Buffer rb;
@@ -118,8 +159,20 @@ struct State {
     int cache = 2;                    // [gfx] astc_gpu_cache: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
     int read = 2;                     // [gfx] astc_gpu_cache_read: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
     std::atomic<int> speed{0};        // 0 not measured yet, 1 faster than kCacheRate, 2 slower (rate_now after 6 samples; read by any thread)
+    // [gfx] astc_gpu_handoff_ms (auto only): a GPU whose last passes stay slower than this many ms per M texel (AstcRateWindow) hands ASTC
+    // back to the CPU path for the rest of the session (#126: a GTX 970 ran at ~43 ms per M texel, single passes up to 214 ms, and the
+    // Dagsion load held the GPU for 2 s: Windows' GPU timeout, VK_ERROR_DEVICE_LOST). Desktop GPUs of the last years run at 1 to 2.5.
+    // Up to 0.3.1 the best pass of the session decided, and one fast pass kept that GTX 970 on the GPU path.
+    bool is_auto = false;
+    double handoff_ms = 10.0;
+    std::atomic<bool> handoff{false};
+    // [gfx] astc_gpu_cap_ms: estimated GPU time of transcodes in one present at most, the cheap ones included (0: no cap). Before, textures
+    // cheaper than their stand-in ran past the budget without a limit: 188 in one frame on the GTX 970.
+    double cap_ms = 250.0;
     bool upgrade = false;
     double budget_ms = 8.0;
+    double load_ms = 8.0;             // [gfx] astc_gpu_load_ms: the least budget a present gets for a while after a load frame (0: none)
+    double load_s = 3.0;              // [gfx] astc_gpu_load_s: how long that lasts
     // ---- render thread ----
     Scratch sc;
     uint64_t sc_gen = 0;              // bumped when the scratch buffer is made again
@@ -132,13 +185,20 @@ struct State {
     uint32_t pump_at = ~0u;           // present count of the last pump
     uint32_t budget_at = ~0u;         // present count `spent_ms` belongs to
     double spent_ms = 0.0;            // estimated GPU time of the passes recorded for that present
+    uint64_t spent_texels = 0;        // and their texels
+    uint64_t max_present_texels = 0;  // the most one present recorded (statistics)
+    double max_present_ms = 0.0;      // and its estimate
     uint64_t present_ns = 0;          // when that present was first seen
     double frame_ms = 1000.0 / 30.0;  // present interval, smoothed
+    uint64_t play_capped = 0;         // budget_now answers that astc_gpu_play_max_ms lowered (statistics)
+    uint64_t load_until_ns = 0;       // the load floor applies until then (a present interval over kLoadFrameMs started it)
+    uint64_t n_load_windows = 0;
     double rate = 150e3;              // texels per millisecond of GPU time (decode and encode), measured
     uint32_t rate_samples = 0;        // passes that went into it
     double peak = 0.0;                // the fastest pass rate seen: what the GPU can do (the game's own work on the GPU only makes passes look slower,
                                       // and the smoothed rate fell below kCacheRate during a hub load on an RTX 4070 Super), for the cache choices
     double slow = 1.0;                // [nvn] astc_gpu_slow (test aid): the budget, the bands and the cache choice see a GPU this many times slower
+    AstcRateWindow win;               // the last timed passes (raw rates, before `slow`)
     // ---- statistics (render thread; the counters any thread) ----
     uint64_t n_tex = 0, n_texels = 0, n_deferred = 0, n_stale = 0, n_timed = 0, timed_texels = 0, n_failed = 0;
     double gpu_ms = 0.0, max_ms = 0.0, max_wait_ms = 0.0, sum_wait_ms = 0.0;   // waits: how long a queued texture's stand-in was on screen
@@ -147,6 +207,14 @@ struct State {
     uint64_t n_waited = 0, cpu_ns = 0;   // cpu_ns: render-thread time spent in astc_gpu_upload and astc_gpu_pump
     uint64_t logged_tex = 0, last_log_ns = 0;
     std::atomic<uint64_t> stored{0}, store_failed{0}, readback_bytes{0};
+    // ---- [gfx] async_compute (render thread) ----
+    int async = -1;                   // -1 not tried, 0 off, 1 on
+    VkSemaphore async_sem = VK_NULL_HANDLE;
+    uint64_t async_next = 0;          // last value handed out
+    std::deque<AsyncCtx> actx;
+    std::deque<std::pair<uint64_t, gfx::Buffer>> async_garbage;   // buffers an async pass may still use: freed once its value is reached
+    uint64_t n_async = 0, n_async_landed = 0;
+    uint32_t async_used_at = 0;       // present count of the last async launch
     // ---- cache writer ----
     std::mutex wmu;
     std::condition_variable wcv;
@@ -847,7 +915,12 @@ void init_locked() {
     }
     s.upgrade = nxrt::config_get_bool("gfx", "astc_gpu_upgrade", false);
     s.budget_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_ms", 8.0), 0.5, 1000.0);
+    s.load_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_load_ms", 8.0), 0.0, 1000.0);
+    s.load_s = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_load_s", 3.0), 0.0, 60.0);
     s.slow = std::clamp(nxrt::config_get_double("nvn", "astc_gpu_slow", 1.0), 1.0, 1000.0);
+    s.is_auto = m == "auto";
+    s.handoff_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_handoff_ms", 10.0), 0.0, 1000.0);
+    s.cap_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_cap_ms", 250.0), 0.0, 10000.0);
     const auto t0 = std::chrono::steady_clock::now();
     std::string why;
     bool ok = create_objects(why);
@@ -860,13 +933,20 @@ void init_locked() {
         return;
     }
     NXLOG_I(kTag, "ASTC textures are decoded and encoded on the GPU ([gfx] astc_gpu = %s): pipelines built in %.0f ms, self-test passed after %.0f ms; up to %.1f ms of GPU time per present, "
-                  "results %s, CPU re-encode %s",
-            m.c_str(), build_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), s.budget_ms,
+                  "at least %.1f ms for %.1f s after a load frame, results %s, CPU re-encode %s",
+            m.c_str(), build_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), s.budget_ms, s.load_ms, s.load_s,
             s.cache == 1 ? "stored in [nvn] bc7_cache" : s.cache == 2 ? "stored in [nvn] bc7_cache only if this GPU turns out slow" : "not cached",
             s.upgrade ? "on ([gfx] astc_gpu_upgrade)" : "off");
     NXLOG_I(kTag, "BC7/BC1 entries of [nvn] bc7_cache are %s ([gfx] astc_gpu_cache_read = %s)",
             s.read == 1 ? "read" : s.read == 0 ? "not read: the GPU transcodes again" : (s.cache == 1 || s.upgrade) ? "read" : "not read while this GPU is fast",
             s.read == 1 ? "on" : s.read == 0 ? "off" : "auto");
+    if (s.is_auto && s.handoff_ms > 0.0)
+        NXLOG_I(kTag, "slow GPUs: ASTC goes back to the CPU when the fastest quarter of the last %u passes stays slower than %.1f ms per M texel "
+                      "for %.0f s and a window more ([gfx] astc_gpu_handoff_ms); at most %.0f ms of estimated GPU time per present ([gfx] astc_gpu_cap_ms, 0: no cap)",
+                AstcRateWindow::kSize, s.handoff_ms, static_cast<double>(kHandoffHoldNs) * 1e-9, s.cap_ms);
+    else
+        NXLOG_I(kTag, "slow GPUs: kept on the GPU (%s); at most %.0f ms of estimated GPU time per present ([gfx] astc_gpu_cap_ms, 0: no cap)",
+                s.is_auto ? "[gfx] astc_gpu_handoff_ms = 0" : "[gfx] astc_gpu = on", s.cap_ms);
     const std::string probe = nxrt::config_get_str("nvn", "astc_gpu_probe", "");
     if (!probe.empty()) run_probe(probe);
     s.st.store(1);
@@ -940,12 +1020,17 @@ void log_stats(bool force) {
     const double mt = static_cast<double>(s.timed_texels) / 1e6;
     NXLOG_I(kTag, "%llu textures (%.1f M texels) transcoded on the GPU, %.0f ms of render thread time for it (%.3f ms a texture): %.1f ms of GPU time over %llu timed passes (%.1f M texels, "
                   "%.2f ms per M texel, longest pass %.1f ms); %llu textures queued over the budget (their stand-ins on screen for %.0f ms on average, %.0f ms and %u presents at most; %zu "
-                  "waiting, %llu dropped as stale); %llu stored in the cache (%llu not), %llu failed",
+                  "waiting, %llu dropped as stale; %llu load windows; budget capped in play %llu times); %llu stored in the cache (%llu not), %llu failed; most in one present: %.1f M texels "
+                  "(estimated %.0f ms); last %u passes: median %.2f ms per M texel, fastest quarter %.2f",
             static_cast<unsigned long long>(s.n_tex), static_cast<double>(s.n_texels) / 1e6, static_cast<double>(s.cpu_ns) * 1e-6,
             static_cast<double>(s.cpu_ns) * 1e-6 / static_cast<double>(s.n_tex), s.gpu_ms, static_cast<unsigned long long>(s.n_timed), mt, mt > 0 ? s.gpu_ms / mt : 0.0, s.max_ms,
             static_cast<unsigned long long>(s.n_deferred), s.n_waited ? s.sum_wait_ms / static_cast<double>(s.n_waited) : 0.0, s.max_wait_ms, s.max_wait_presents, s.q.size(),
-            static_cast<unsigned long long>(s.n_stale), static_cast<unsigned long long>(s.stored.load()), static_cast<unsigned long long>(s.store_failed.load()),
-            static_cast<unsigned long long>(s.n_failed));
+            static_cast<unsigned long long>(s.n_stale), static_cast<unsigned long long>(s.n_load_windows), static_cast<unsigned long long>(s.play_capped), static_cast<unsigned long long>(s.stored.load()), static_cast<unsigned long long>(s.store_failed.load()),
+            static_cast<unsigned long long>(s.n_failed), static_cast<double>(s.max_present_texels) / 1e6, s.max_present_ms, s.win.n,
+            s.win.median() > 0.0 ? 1e6 / s.win.median() : 0.0, s.win.quarter_ms());
+    if (s.n_async)
+        NXLOG_I(kTag, "of the queued passes, %llu ran on the async queue ([gfx] async_compute), %llu landed", static_cast<unsigned long long>(s.n_async),
+                static_cast<unsigned long long>(s.n_async_landed));
 }
 
 struct CpuTimer {
@@ -955,7 +1040,9 @@ struct CpuTimer {
 
 void update_work() {
     State& s = S();
-    s.work.store(static_cast<uint32_t>(s.q.size()) + (s.sc.buf ? 1u : 0u), std::memory_order_relaxed);
+    uint32_t inflight = 0;
+    for (const AsyncCtx& c : s.actx) inflight += c.st != AsyncCtx::Free ? 1u : 0u;
+    s.work.store(static_cast<uint32_t>(s.q.size()) + (s.sc.buf ? 1u : 0u) + inflight + (s.async_garbage.empty() ? 0u : 1u), std::memory_order_relaxed);
 }
 
 // ---- the budget ---------------------------------------------------------------------------------------------------------------
@@ -963,6 +1050,11 @@ void update_work() {
 // from there, so the transcodes take the same share of every frame (a quarter with the default) whatever the frame rate. A long frame
 // raises it for the frames after it: the frame that loads an area takes seconds, and what the queue still holds then goes through in about
 // one more second of slow frames (the interval decays by a quarter a frame) instead of five seconds at the steady rate.
+// At a high frame rate that boost is gone within a few frames (0.1 s at 120), and the queue then drained at a quarter of a short frame:
+// stand-ins stayed on screen 1.5 s on average after loads at 120 fps. [gfx] astc_gpu_load_ms: for [gfx] astc_gpu_load_s after a present
+// interval over kLoadFrameMs (a load), a present's budget is at least that many ms while textures are queued; the frames after a load are
+// slower for that time, and the textures arrive sooner.
+constexpr double kLoadFrameMs = 100.0;
 void tick_present() {
     State& s = S();
     const uint32_t now = presents_now();
@@ -971,25 +1063,71 @@ void tick_present() {
     if (s.present_ns && now > s.budget_at) {
         const double dt = static_cast<double>(t - s.present_ns) * 1e-6 / static_cast<double>(now - s.budget_at);   // ms per present since the last look
         s.frame_ms = std::clamp(0.7 * s.frame_ms + 0.3 * dt, 1.0, 1000.0);
+        if (dt > kLoadFrameMs && s.load_ms > 0.0 && s.load_s > 0.0) {
+            if (t >= s.load_until_ns) ++s.n_load_windows;
+            s.load_until_ns = t + static_cast<uint64_t>(s.load_s * 1e9);
+        }
     }
     s.present_ns = t;
     s.budget_at = now;
     s.spent_ms = 0.0;
+    s.spent_texels = 0;
     s.ticks.emplace_back(now, t);
     if (s.ticks.size() > 4096) s.ticks.pop_front();
 }
 
+// [gfx] astc_gpu_play_max_ms (auto: 4 with memory limits scaled to the PC, else 0 = no cap): in play (paced, and not in the first seconds
+// after a load) the budget is at most this, and at most half of it while video memory is at 92% or more. The budget grows with the present
+// interval, so one slow frame let the next ones transcode more, which made them slow too; and under memory pressure every transcode is a
+// new image. Loads keep astc_gpu_load_ms. Technique from fefw-recomp #117 / #119 (metrist38).
+double play_max_ms() {
+    static const double v = [] {
+        const std::string c = nxrt::config_get_str("gfx", "astc_gpu_play_max_ms", "auto");
+        const double ms = (c == "auto" || c.empty()) ? (nxrt::mem::limits_scaled() ? 4.0 : 0.0)
+                                                     : std::clamp(nxrt::config_get_double("gfx", "astc_gpu_play_max_ms", 0.0), 0.0, 1000.0);
+        NXLOG_I(kTag, "in play the transcode budget is at most %.1f ms a present%s ([gfx] astc_gpu_play_max_ms%s)", ms, ms > 0.0 ? "" : ": no cap",
+                (c == "auto" || c.empty()) ? ", auto" : "");
+        return ms;
+    }();
+    return v;
+}
+constexpr uint64_t kPlayGracePresents = 180;   // the scene's load-in: the first 180 presents after a load are not capped
+
 double budget_now() {
     State& s = S();
-    return s.budget_ms * s.frame_ms / (1000.0 / 30.0);
+    double b = s.budget_ms * s.frame_ms / (1000.0 / 30.0);
+    if (s.load_until_ns && !s.q.empty() && s.present_ns < s.load_until_ns) return std::max(b, s.load_ms);   // [gfx] astc_gpu_load_ms
+    if (const double mx = play_max_ms(); mx > 0.0 && paced_play(kPlayGracePresents)) {
+        const double cap = resid_pressure_percent() >= 92 ? mx / 2.0 : mx;
+        if (b > cap) {
+            b = cap;
+            ++s.play_capped;
+        }
+    }
+    return b;
 }
 
-double rate_now() { return S().rate / S().slow; }
+// The rate the estimates use: the smoothed one, or the median of the last passes when that is slower (AstcRateWindow).
+double rate_now() {
+    const State& s = S();
+    double r = s.rate;
+    if (s.win.n >= 8) r = std::min(r, s.win.median());
+    return r / s.slow;
+}
 double cost_ms(uint64_t texels) { return static_cast<double>(texels) / rate_now(); }
+
+// [gfx] astc_gpu_cap_ms: true when this many more texels would take the present past the cap, or past kUnmeasuredTexels while the
+// rate is still the built-in guess
+bool over_cap(uint64_t texels) {
+    const State& s = S();
+    if (s.cap_ms <= 0.0) return false;
+    if (s.spent_ms + cost_ms(texels) > s.cap_ms) return true;
+    return s.rate_samples < static_cast<uint32_t>(kHandoffSamples) && s.spent_texels > 0 && s.spent_texels + texels > kUnmeasuredTexels;
+}
 
 bool affordable(uint64_t texels) {
     State& s = S();
-    return s.spent_ms + cost_ms(texels) <= budget_now();
+    return s.spent_ms + cost_ms(texels) <= budget_now() && !over_cap(texels);
 }
 
 // ---- one texture --------------------------------------------------------------------------------------------------------------
@@ -1059,17 +1197,32 @@ bool build_work(Texture* t, PreparedTexture& prep, gfx::Buffer& staged, Work& w)
     return true;
 }
 
+uint64_t async_done_value() {
+    State& s = S();
+    uint64_t v = 0;
+    if (s.async_sem) vkGetSemaphoreCounterValue(vkdev(), s.async_sem, &v);
+    return v;
+}
+
+// A buffer commands may still use: freed after the frame queue's submissions so far, and after async pass `async_value` (0: none).
+void retire_buffer(gfx::Buffer b, uint64_t async_value) {
+    State& s = S();
+    if (async_value && async_value > async_done_value()) {
+        s.async_garbage.emplace_back(async_value, b);
+        return;
+    }
+    defer_destroy_vk([b]() mutable { device().destroy_buffer(b); });
+}
+
 void drop_work(Work& w) {
     State& s = S();
     if (w.staged) {
-        gfx::Buffer b = w.staged;
-        defer_destroy([b]() mutable { device().destroy_buffer(b); });   // commands recorded earlier may still read it
+        retire_buffer(w.staged, w.async_value);   // commands recorded earlier may still read it
         w.staged = gfx::Buffer{};
     }
     if (w.rb) {
-        gfx::Buffer b = w.rb;
-        s.readback_bytes.fetch_sub(b.size);
-        defer_destroy([b]() mutable { device().destroy_buffer(b); });
+        s.readback_bytes.fetch_sub(w.rb.size);
+        retire_buffer(w.rb, w.async_value);
         w.rb = gfx::Buffer{};
     }
 }
@@ -1089,12 +1242,12 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     j.srgb = w.j.srgb;
     uint64_t texels = 0, src_bytes = 0;
     size_t end = w.next;
-    const double room = budget_now() - s.spent_ms;
+    const double room = (s.cap_ms > 0.0 ? std::min(budget_now(), s.cap_ms) : budget_now()) - s.spent_ms;
     for (; end < w.j.rg.size(); ++end) {
         const Region& r = w.j.rg[end];
         const uint64_t n = static_cast<uint64_t>(r.w) * r.h * r.slices;
         // within the budget; the first region of a present goes whatever its size (a band is about 2 ms)
-        if (budgeted && cost_ms(texels + n) > room && (end > w.next || s.spent_ms > 0.0)) break;
+        if (budgeted && (cost_ms(texels + n) > room || over_cap(texels + n)) && (end > w.next || s.spent_ms > 0.0)) break;
         texels += n;
         src_bytes += region_in(r, j.bw, j.bh);
         j.rg.push_back(r);
@@ -1103,7 +1256,7 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     const bool last = end == w.j.rg.size();
     const std::vector<Chunk> chunks = plan_chunks(j);
     const gfx::Buffer before = s.sc.buf;
-    if (!scratch_fit(s.sc, chunks, [](gfx::Buffer old) { defer_destroy([old]() mutable { device().destroy_buffer(old); }); })) {
+    if (!scratch_fit(s.sc, chunks, [](gfx::Buffer old) { defer_destroy_vk([old]() mutable { device().destroy_buffer(old); }); })) {
         update_work();
         return Pass::Failed;
     }
@@ -1174,6 +1327,11 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     if (rb && last) barrier(f.cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     w.next = end;
     s.spent_ms += cost_ms(texels);
+    s.spent_texels += texels;
+    if (s.spent_texels > s.max_present_texels) {
+        s.max_present_texels = s.spent_texels;
+        s.max_present_ms = s.spent_ms;
+    }
     s.sc_used_at = presents_now();
     s.n_texels += texels;
     if (!copied) {                        // the image went away under it
@@ -1228,6 +1386,17 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
                             ++s2.rate_samples;
                             s2.peak = std::max(s2.peak, static_cast<double>(texels) / ms);
                             if (s2.rate_samples >= 6) s2.speed.store(s2.peak / s2.slow < kCacheRate ? 2 : 1, std::memory_order_relaxed);
+                            s2.win.add(static_cast<double>(texels) / ms);
+                            // the limit against the raw rates: [nvn] astc_gpu_slow makes every pass that many times slower
+                            if (s2.is_auto && s2.handoff_ms > 0.0 && !s2.handoff.load() &&
+                                s2.win.slow_for(s2.handoff_ms / s2.slow, ft::now_ns(), kHandoffHoldNs)) {
+                                s2.handoff.store(true, std::memory_order_release);
+                                NXLOG_W(kTag, "this GPU transcodes ASTC slowly: the fastest quarter of its last %u passes took %.1f ms per M texel and more, the "
+                                              "median %.1f (the limit is %.1f, [gfx] astc_gpu_handoff_ms), for %.0f s. ASTC textures are transcoded on the "
+                                              "CPU from now on, as with [gfx] astc_gpu = off (on keeps the GPU)",
+                                        AstcRateWindow::kSize, s2.win.quarter_ms() * s2.slow, 1e6 / s2.win.median() * s2.slow, s2.handoff_ms,
+                                        static_cast<double>(kHandoffHoldNs) * 1e-9);
+                            }
                         }
                     }
                 }
@@ -1240,10 +1409,363 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     return last ? Pass::Finished : Pass::More;
 }
 
+
+// ---- [gfx] async_compute -------------------------------------------------------------------------------------------------------
+bool async_on() {
+    State& s = S();
+    if (s.async >= 0) return s.async == 1;
+    s.async = 0;
+    gfx::Device& d = device();
+    if (!d.async_queue()) return false;
+    VkSemaphoreTypeCreateInfo ti = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo ci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &ti};
+    if (vkCreateSemaphore(vkdev(), &ci, nullptr, &s.async_sem) != VK_SUCCESS) {
+        NXLOG_W(kTag, "async compute: no timeline semaphore: queued transcodes run on the frame's queue");
+        return false;
+    }
+    s.async_next = 0;
+    s.async = 1;
+    NXLOG_I(kTag, "queued ASTC transcodes run on the async queue ([gfx] async_compute)");
+    return true;
+}
+
+bool ctx_make(AsyncCtx& c) {
+    State& s = S();
+    const VkDevice d = vkdev();
+    VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pci.queueFamilyIndex = device().queue_family();
+    if (vkCreateCommandPool(d, &pci, nullptr, &c.pool) != VK_SUCCESS) return false;
+    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = c.pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(d, &ai, &c.cb) != VK_SUCCESS) return false;
+    const VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+    VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 2;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(d, &dpi, nullptr, &c.dpool) != VK_SUCCESS) return false;
+    for (VkDescriptorSet* set : {&c.dec, &c.enc}) {
+        VkDescriptorSetAllocateInfo si = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        si.descriptorPool = c.dpool;
+        si.descriptorSetCount = 1;
+        si.pSetLayouts = &s.dsl;
+        if (vkAllocateDescriptorSets(d, &si, set) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+void ctx_destroy(AsyncCtx& c) {
+    const VkDevice d = vkdev();
+    if (c.sc.buf) device().destroy_buffer(c.sc.buf);
+    if (c.out) device().destroy_buffer(c.out);
+    if (c.src) device().destroy_buffer(c.src);
+    if (c.staged) device().destroy_buffer(c.staged);
+    if (c.store_rb) {
+        S().readback_bytes.fetch_sub(c.store_rb.size);
+        device().destroy_buffer(c.store_rb);
+    }
+    if (c.dpool) vkDestroyDescriptorPool(d, c.dpool, nullptr);
+    if (c.pool) vkDestroyCommandPool(d, c.pool, nullptr);
+    c = AsyncCtx();
+}
+
+// A context whose last pass has landed and whose copy out of `out` the frame queue has run; made when there are fewer than kAsyncCtx.
+AsyncCtx* ctx_free() {
+    State& s = S();
+    const uint64_t done = poll_completed();
+    for (AsyncCtx& c : s.actx) {
+        if (c.st == AsyncCtx::Landed && c.free_at <= done) c.st = AsyncCtx::Free;
+        if (c.st == AsyncCtx::Free) return &c;
+    }
+    if (s.actx.size() >= kAsyncCtx) return nullptr;
+    s.actx.emplace_back();
+    if (!ctx_make(s.actx.back())) {
+        ctx_destroy(s.actx.back());
+        s.actx.pop_back();
+        return nullptr;
+    }
+    return &s.actx.back();
+}
+
+// run_work on the async queue: the same regions and budget, recorded into a context's command buffer and submitted there at once. The
+// copies into the image wait for async_land in a later present.
+Pass run_work_async(Work& w, Frame& f) {
+    State& s = S();
+    Texture* t = w.t.get();
+    AsyncCtx* cp = ctx_free();
+    if (!cp) return Pass::More;           // all contexts in flight: the next present
+    AsyncCtx& c = *cp;
+    Job j;
+    j.kind = w.j.kind;
+    j.bw = w.j.bw;
+    j.bh = w.j.bh;
+    j.srgb = w.j.srgb;
+    uint64_t texels = 0, src_bytes = 0, out_bytes = 0;
+    size_t end = w.next;
+    const double room = (s.cap_ms > 0.0 ? std::min(budget_now(), s.cap_ms) : budget_now()) - s.spent_ms;
+    for (; end < w.j.rg.size(); ++end) {
+        const Region& r = w.j.rg[end];
+        const uint64_t n = static_cast<uint64_t>(r.w) * r.h * r.slices;
+        if ((cost_ms(texels + n) > room || over_cap(texels + n)) && (end > w.next || s.spent_ms > 0.0)) break;
+        texels += n;
+        src_bytes += region_in(r, j.bw, j.bh);
+        out_bytes += j.kind == Kind::Rgba ? region_out(r) : region_bc(r, j.kind);
+        j.rg.push_back(r);
+    }
+    if (end == w.next) return Pass::More;
+    const bool last = end == w.j.rg.size();
+    const std::vector<Chunk> chunks = plan_chunks(j);
+    const gfx::Buffer before = c.sc.buf;
+    if (!scratch_fit(c.sc, chunks, [](gfx::Buffer old) { device().destroy_buffer(old); })) return Pass::Failed;   // (a free context's scratch is idle)
+    if (c.sc.buf.buffer != before.buffer || !c.sets_ok) {
+        write_sets(c.sc, c.dec, c.enc);
+        c.sets_ok = true;
+    }
+    const VkDeviceSize al = s.align;
+    out_bytes += al * chunks.size();      // each chunk's part starts aligned
+    if (!c.out || c.out.size < out_bytes) {
+        if (c.out) device().destroy_buffer(c.out);
+        c.out = gfx::Buffer{};
+        if (device().create_buffer(std::max<VkDeviceSize>(out_bytes, 4ull << 20), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   gfx::MemoryUse::GpuOnly, &c.out, "nvn astc async out") != VK_SUCCESS)
+            return Pass::Failed;
+    }
+    if (w.store && !w.rb && w.next == 0) {
+        uint64_t bytes = 0;
+        for (const Region& r : w.j.rg) bytes += region_bc(r, w.j.kind);
+        if (s.readback_bytes.load() + bytes > kReadbackMax ||
+            device().create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &w.rb, "nvn astc readback") != VK_SUCCESS || !w.rb.mapped) {
+            if (w.rb) device().destroy_buffer(w.rb);
+            w.rb = gfx::Buffer{};
+            w.store = false;
+        } else {
+            s.readback_bytes.fetch_add(w.rb.size);
+        }
+    }
+    // the blocks: the job's upload buffer, or a buffer of the context's own (the frame's staging is freed with the frame, not the pass)
+    if (w.staged) {
+        j.src = w.staged.buffer;
+        j.src_base = 0;
+    } else {
+        if (!c.src || c.src.size < src_bytes) {
+            if (c.src) device().destroy_buffer(c.src);
+            c.src = gfx::Buffer{};
+            if (device().create_buffer(std::max<VkDeviceSize>(src_bytes, 1ull << 20), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &c.src,
+                                       "nvn astc async blocks") != VK_SUCCESS || !c.src.mapped)
+                return Pass::Failed;
+        }
+        uint64_t off = 0;
+        for (Region& r : j.rg) {
+            const uint64_t n = region_in(r, j.bw, j.bh);
+            std::memcpy(static_cast<uint8_t*>(c.src.mapped) + off, w.prep.data.data() + r.src, static_cast<size_t>(n));
+            r.src = off;
+            off += n;
+        }
+        j.src = c.src.buffer;
+        j.src_base = 0;
+    }
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkResetCommandPool(vkdev(), c.pool, 0);
+    vkBeginCommandBuffer(c.cb, &bi);
+    int slot = -1;
+    for (uint32_t i = 0; i < kTimeSlots; ++i)
+        if (!s.slot_busy[i]) { slot = static_cast<int>(i); break; }
+    if (slot >= 0) {
+        s.slot_busy[slot] = true;
+        vkCmdResetQueryPool(c.cb, s.qpool, static_cast<uint32_t>(slot) * 2, 2);
+        vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.qpool, static_cast<uint32_t>(slot) * 2);
+    }
+    c.copies.clear();
+    VkDeviceSize out_at = 0;
+    const VkBuffer rb = w.rb.buffer;
+    VkDeviceSize rb_off = w.rb_off;
+    record(c.cb, c.sc, c.dec, c.enc, j, chunks, [&](const ChunkOut& co) {
+        // the chunk's part of the scratch into `out`: the next chunk reuses the scratch
+        const VkDeviceSize from = j.kind == Kind::Rgba ? co.texels : co.blocks;
+        const VkDeviceSize n = j.kind == Kind::Rgba ? co.texel_bytes : co.block_bytes;
+        const VkBufferCopy bc = {from, out_at, n};
+        vkCmdCopyBuffer(c.cb, co.buf, c.out.buffer, 1, &bc);
+        for (VkBufferImageCopy cp : co.copies) {
+            cp.bufferOffset = cp.bufferOffset - from + out_at;
+            c.copies.push_back(cp);
+        }
+        if (rb) {
+            const VkBufferCopy r = {co.blocks, rb_off, co.block_bytes};
+            vkCmdCopyBuffer(c.cb, co.buf, rb, 1, &r);
+            rb_off += co.block_bytes;
+        }
+        out_at = round_up(out_at + n, al);
+        // the copies read the scratch before the next chunk writes it (record's barrier at the chunk start covers transfers)
+    });
+    w.rb_off = rb_off;
+    if (slot >= 0) vkCmdWriteTimestamp2(c.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.qpool, static_cast<uint32_t>(slot) * 2 + 1);
+    if (rb && last) barrier(c.cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    if (vkEndCommandBuffer(c.cb) != VK_SUCCESS) {
+        if (slot >= 0) s.slot_busy[slot] = false;
+        return Pass::Failed;
+    }
+    const uint64_t value = s.async_next + 1;
+    VkCommandBufferSubmitInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cbi.commandBuffer = c.cb;
+    VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    sig.semaphore = s.async_sem;
+    sig.value = value;
+    sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbi;
+    si.signalSemaphoreInfoCount = 1;
+    si.pSignalSemaphoreInfos = &sig;
+    VkResult r;
+    {
+        std::lock_guard<std::mutex> lk(device().async_queue_mutex());
+        r = vkQueueSubmit2(device().async_queue(), 1, &si, VK_NULL_HANDLE);
+    }
+    if (r != VK_SUCCESS) {
+        NXLOG_E(kTag, "async compute: vkQueueSubmit2 failed (%d): transcodes go back to the frame's queue", static_cast<int>(r));
+        if (slot >= 0) s.slot_busy[slot] = false;
+        s.async = 0;
+        return Pass::Failed;
+    }
+    s.async_next = value;
+    w.async_value = value;
+    c.st = AsyncCtx::Launched;
+    c.value = value;
+    c.t = w.t;
+    c.gen = w.gen;
+    c.image = w.image;
+    c.format = w.prep.format;
+    c.last = last;
+    c.slot = slot;
+    c.texels = texels;
+    if (last) {
+        if (w.rb) {
+            c.store_rb = w.rb;
+            w.rb = gfx::Buffer{};
+            c.meta.format = w.prep.format;
+            c.meta.levels = w.prep.levels;
+            c.meta.layers = w.prep.layers;
+            c.meta.block_w = w.prep.block_w;
+            c.meta.block_h = w.prep.block_h;
+            c.meta.block_bytes = w.prep.block_bytes;
+            c.meta.gpu_astc = true;
+            c.meta.gpu_cache_key = w.prep.gpu_cache_key;
+            c.meta.gpu_cache_file = w.prep.gpu_cache_file;
+            c.meta.level = w.prep.level;
+        }
+        if (w.staged) {
+            c.staged = w.staged;
+            w.staged = gfx::Buffer{};
+        }
+    }
+    w.next = end;
+    s.spent_ms += cost_ms(texels);
+    s.spent_texels += texels;
+    if (s.spent_texels > s.max_present_texels) {
+        s.max_present_texels = s.spent_texels;
+        s.max_present_ms = s.spent_ms;
+    }
+    s.n_texels += texels;
+    ++s.n_async;
+    s.async_used_at = presents_now();
+    (void)f;
+    return last ? Pass::Finished : Pass::More;
+}
+
+// Passes whose async work is done: their copies into the images go into f (whose submission waits for the async value as well), in the
+// order they were launched.
+void async_land(Frame& f) {
+    State& s = S();
+    if (s.actx.empty()) return;
+    const uint64_t done = async_done_value();
+    std::vector<AsyncCtx*> ready;
+    for (AsyncCtx& c : s.actx)
+        if (c.st == AsyncCtx::Launched && c.value <= done) ready.push_back(&c);
+    std::sort(ready.begin(), ready.end(), [](const AsyncCtx* a, const AsyncCtx* b) { return a->value < b->value; });
+    for (AsyncCtx* cp : ready) {
+        AsyncCtx& c = *cp;
+        Texture* t = c.t.get();
+        const bool live = t && !t->destroyed.load() && t->prep_gen.load(std::memory_order_acquire) == c.gen && tex_gpu_identity(t) == c.image &&
+                          tex_vk_format(t) == c.format;
+        bool copied = false;
+        if (live) {
+            copied = tex_copy_buffer_regions(t, f, c.out.buffer, c.copies);
+            frame_wait_async(f, s.async_sem, c.value);
+            if (!copied) {                // the CPU path takes it from here, as after a failed pass
+                ++s.n_failed;
+                t->cpu_dirty.store(true);
+                pool_note_cpu_write(t);
+            }
+        } else {
+            ++s.n_stale;
+        }
+        if (copied && c.last) {
+            ++s.n_tex;
+            g_transcodes.fetch_add(1, std::memory_order_relaxed);
+        }
+        ++s.n_async_landed;
+        const int slot = c.slot;
+        const uint64_t texels = c.texels;
+        const uint32_t tid = t ? t->id : 0;
+        gfx::Buffer store_rb = copied ? c.store_rb : gfx::Buffer{};
+        if (!copied && c.store_rb) {
+            s.readback_bytes.fetch_sub(c.store_rb.size);
+            gfx::Buffer b = c.store_rb;
+            defer_destroy_vk([b]() mutable { device().destroy_buffer(b); });
+        }
+        c.store_rb = gfx::Buffer{};
+        if (c.staged) {
+            f.adopt_staging(c.staged);    // freed when this submission has completed (the async work reading it is done)
+            c.staged = gfx::Buffer{};
+        }
+        PreparedTexture meta = std::move(c.meta);
+        c.meta = PreparedTexture();
+        c.t = nullptr;
+        c.st = AsyncCtx::Landed;
+        c.free_at = f.serial;
+        if (slot >= 0 || store_rb) {
+            f.defer([slot, store_rb, texels, tid, meta = std::move(meta)]() mutable {
+                State& s2 = S();
+                if (slot >= 0) {
+                    uint64_t r[4] = {};
+                    if (s2.qpool && vkGetQueryPoolResults(vkdev(), s2.qpool, static_cast<uint32_t>(slot) * 2, 2, sizeof r, r, 2 * sizeof(uint64_t),
+                                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS && r[1] && r[3] && r[2] >= r[0]) {
+                        const double ms = static_cast<double>(r[2] - r[0]) * s2.ts_period_ns * 1e-6;
+                        if (ms < 60000.0) {
+                            ++s2.n_timed;
+                            s2.timed_texels += texels;
+                            s2.gpu_ms += ms;
+                            if (ms > s2.max_ms) {
+                                s2.max_ms = ms;
+                                if (ms > 4.0) NXLOG_I(kTag, "texture %u: an async pass of %.2f M texels took %.2f ms of GPU time (the longest so far)", tid,
+                                                      static_cast<double>(texels) / 1e6, ms);
+                            }
+                            // the rate and the hand-off are left to the frame-queue passes: an async pass shares the GPU with the frame by design
+                        }
+                    }
+                    s2.slot_busy[slot] = false;
+                }
+                if (store_rb) store_async(store_rb, std::move(meta));
+            });
+        }
+    }
+    // buffers async passes may have used: free once their value is reached
+    while (!s.async_garbage.empty() && s.async_garbage.front().first <= done) {
+        gfx::Buffer b = s.async_garbage.front().second;
+        defer_destroy_vk([b]() mutable { device().destroy_buffer(b); });
+        s.async_garbage.pop_front();
+    }
+}
 }  // namespace
 
 bool astc_gpu_enabled(bool wait) {
     State& s = S();
+    if (s.handoff.load(std::memory_order_acquire)) return false;   // a slow GPU handed ASTC back to the CPU path
     int v = s.st.load(std::memory_order_acquire);
     if (v == 0 && counters_ready()) {
         if (wait) {
@@ -1274,7 +1796,7 @@ bool astc_gpu_upgrade() { return S().upgrade; }
 
 bool astc_gpu_skip_entries() {
     State& s = S();
-    if (s.st.load(std::memory_order_acquire) != 1) return false;
+    if (s.st.load(std::memory_order_acquire) != 1 || s.handoff.load(std::memory_order_acquire)) return false;
     if (s.read != 2) return s.read == 0;
     // auto: a fast GPU transcodes again (also before its rate is measured: the first area's load is where reading entries costs most); a slow
     // one, one that stores its results, or one with the CPU re-encode on reads them
@@ -1285,7 +1807,7 @@ bool astc_gpu_work() { return S().work.load(std::memory_order_relaxed) != 0; }
 
 AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer& staged) {
     State& s = S();
-    if (!t || !prep.gpu_astc || s.st.load(std::memory_order_acquire) != 1) return AstcGpu::Failed;
+    if (!t || !prep.gpu_astc || s.st.load(std::memory_order_acquire) != 1 || s.handoff.load(std::memory_order_acquire)) return AstcGpu::Failed;
     const CpuTimer timer;
     Work w;
     if (!build_work(t, prep, staged, w)) return AstcGpu::Failed;   // prep and staged are still the caller's
@@ -1293,7 +1815,7 @@ AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer
     // Over this present's budget, or textures are waiting already (they keep their order): queued. Not an RGBA8 image (no stand-in exists for
     // it, and a decode alone is short), and not a texture the GPU is done with sooner than the render thread would be with its stand-in: queueing
     // that one costs the frame more than transcoding it (an area's textures all arrive in one frame: 2,200 stand-ins were 3.3 s of it).
-    const bool cheap = cost_ms(w.texels) <= kStandinMs;
+    const bool cheap = cost_ms(w.texels) <= kStandinMs && !over_cap(w.texels);
     if (w.j.kind != Kind::Rgba && !cheap && (!s.q.empty() || !affordable(w.texels))) {
         w.queued_present = presents_now();
         s.q.push_back(std::move(w));
@@ -1318,6 +1840,8 @@ void astc_gpu_pump(Frame& f) {
     s.pump_at = now;
     const CpuTimer timer;
     tick_present();
+    const bool async = async_on();
+    if (s.async_sem) async_land(f);   // also after a failed submission turned it off: what is in flight still lands
     while (!s.q.empty()) {
         Work& w = s.q.front();
         Texture* t = w.t.get();
@@ -1328,7 +1852,8 @@ void astc_gpu_pump(Frame& f) {
             ++s.n_stale;
             continue;
         }
-        const Pass p = run_work(w, f, true);
+        // handed back to the CPU: what is still queued goes the CPU way too (as a failed pass)
+        const Pass p = s.handoff.load(std::memory_order_acquire) ? Pass::Failed : (async && s.async == 1) ? run_work_async(w, f) : run_work(w, f, true);
         if (p == Pass::More) break;        // the budget is used up
         if (p == Pass::Finished) {
             // how long its stand-in was on screen: from the first present that began after it was queued (the frame it was queued in showed it first)
@@ -1350,9 +1875,18 @@ void astc_gpu_pump(Frame& f) {
         drop_work(w);
         s.q.pop_front();
     }
+    if (s.q.empty() && !s.actx.empty() && now - s.async_used_at > kScratchIdlePresents) {   // the async contexts' buffers go back when idle
+        const uint64_t done = poll_completed();
+        bool idle = true;
+        for (const AsyncCtx& c : s.actx) idle = idle && (c.st == AsyncCtx::Free || (c.st == AsyncCtx::Landed && c.free_at <= done));
+        if (idle) {
+            for (AsyncCtx& c : s.actx) ctx_destroy(c);
+            s.actx.clear();
+        }
+    }
     if (s.q.empty() && s.sc.buf && now - s.sc_used_at > kScratchIdlePresents) {
         gfx::Buffer old = s.sc.buf;
-        defer_destroy([old]() mutable { device().destroy_buffer(old); });
+        defer_destroy_vk([old]() mutable { device().destroy_buffer(old); });
         s.sc = Scratch();
         ++s.sc_gen;
         log_stats(true);
@@ -1383,6 +1917,13 @@ void astc_gpu_shutdown() {
         }
     }
     s.q.clear();
+    for (AsyncCtx& c : s.actx) ctx_destroy(c);   // (the device is idle, the async queue with it)
+    s.actx.clear();
+    for (auto& gb : s.async_garbage) device().destroy_buffer(gb.second);
+    s.async_garbage.clear();
+    if (s.async_sem) vkDestroySemaphore(vkdev(), s.async_sem, nullptr);
+    s.async_sem = VK_NULL_HANDLE;
+    s.async = -1;
     if (s.sc.buf) device().destroy_buffer(s.sc.buf);
     s.sc = Scratch();
     ++s.sc_gen;

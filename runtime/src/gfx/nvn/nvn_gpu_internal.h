@@ -31,6 +31,11 @@ class FrameLimiter;
 namespace nxrt::nvn::be::gpu {
 
 bool on_render_thread();
+// Play, not a load: the frame limiter paces, and at least `grace` presents have gone by since the last load ended (nvn_replay.cpp).
+bool paced_play(uint64_t grace);
+// [gfx] residency's figure for video memory in use, in percent of the budget ([gfx] residency_test_budget_mb and residency_os_pressure
+// included); -1 when not known. Sampled at most every 250 ms (nvn_gpu_texture.cpp).
+int resid_pressure_percent();
 void flush_caches();              // writes the pipeline cache to disk now (the key file is appended as pipelines are created)
 gfx::Device& device();
 VkDevice vkdev();
@@ -40,6 +45,7 @@ struct Counters {
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0};
+    std::atomic<uint64_t> game_barriers{0}, game_barriers_left_out{0}, dispatch_barriers_left_out{0};   // nvnCommandBufferBarrier replayed (left out: [nvn] game_barriers = tracked); [nvn] dispatch_barriers = tracked
 };
 Counters& counters();
 bool counters_ready();   // false until the GPU back end is set up (counters() would read through a null pointer)
@@ -78,6 +84,7 @@ struct Frame {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t serial = 0;          // the timeline value this submission signals when the GPU has run it
     void* slot = nullptr;         // nvn_gpu.cpp: the submission slot (command pool, descriptor pools, upload memory)
+    bool split_ok = false;        // split_submission may hand the commands recorded so far to the GPU (a normal, signalled submission)
     // Host-visible memory valid until the submission has completed: small per-draw data (support buffer, driver constants,
     // inline uniform data). align is a power of two.
     UploadAlloc upload(VkDeviceSize size, VkDeviceSize align);
@@ -92,8 +99,26 @@ struct Frame {
     VkDescriptorSet alloc_set(VkDescriptorSetLayout layout);
 };
 
+// [nvn] split_submit_ms: ends the command buffer being recorded, hands it to the GPU at once (no signal: the submission's final command
+// buffer signals its serial, and a queue submission's signal covers everything submitted before it) and continues the recording in a fresh
+// command buffer of the same slot, so the GPU starts on a long submission while the render thread still records the rest. f.cb changes:
+// the caller must treat all command buffer state (bound pipeline, sets, vertex buffers, dynamic state) as lost. Outside a render pass only.
+// False (nothing done) when the submission cannot be split (batched submits, a pending pool copy, a frame that is not a slot's).
+bool split_submission(Frame& f);
+uint64_t split_count();   // command buffers handed over early so far
+
+// [gfx] async_compute: the submission f belongs to reads what the async queue wrote up to timeline value `value` of `sem` (one semaphore);
+// its vkQueueSubmit2 waits for it. The highest value asked for wins.
+void frame_wait_async(Frame& f, VkSemaphore sem, uint64_t value);
+
 // Destruction: fn runs once every submission made so far (and the one being recorded) has completed.
 void defer_destroy(std::function<void()> fn);
+// The same for a closure that only calls Vulkan / VMA destroy functions (and atomic gauges) on objects nothing else refers to any more: with
+// [nvn] reaper on, it runs on a low-priority thread instead of the render thread. Anything that touches the back end's own tables (texture
+// and pool records, view caches, maps) must use defer_destroy.
+void defer_destroy_vk(std::function<void()> fn);
+// fn (Vulkan / VMA destroy calls only, on objects the GPU is already done with) runs on the reaper with [nvn] reaper on, else here.
+void reap_vk(std::function<void()> fn);
 uint64_t completed_serial();      // cached timeline value; call poll_completed() for a fresh read
 uint64_t poll_completed();
 uint64_t current_serial();        // the serial of the submission being recorded (or the last one)
@@ -107,8 +132,27 @@ void gpass_stamp(Frame& f, const char* label, uint32_t arg = 0);
 // ---- barriers ---------------------------------------------------------------------------------------------------------------
 void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect,
                    uint32_t base_level, uint32_t level_count, uint32_t base_layer, uint32_t layer_count);
-// All commands before, all commands after, all memory (used after passes, dispatches, copies and fills).
-void memory_barrier(VkCommandBuffer cb);
+// All commands before, all commands after, all memory (used after passes, dispatches, copies and fills). The caller's function and line
+// (filled in by the compiler) count the barrier for gpustats' "full barriers by caller" line ([prof] gpu_stats).
+void memory_barrier(VkCommandBuffer cb, const char* site_fn = __builtin_FUNCTION(), int site_line = __builtin_LINE());
+// A memory barrier with the scopes given (the barrier diet's narrowed callers, [nvn] narrow_pass_conflicts / narrow_copy_barriers). It is
+// not a full barrier: memory_barrier_count does not change, so the trackers that wait for one (open dispatches, batched updates) still
+// record their own. Counted for gpustats under kSiteNarrow.
+void scoped_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                    VkAccessFlags2 dst_access, const char* site_fn = __builtin_FUNCTION(), int site_line = __builtin_LINE());
+// Call-site counts for gpustats ([prof] gpu_stats): full memory barriers (kSiteBarrier) and render passes ended (kSitePassEnd, counted by
+// nvn_replay.cpp's end_pass with its own caller's site). A fixed table per kind; a site past its room is counted as "other".
+// kSiteReopen: a pass begun on the same targets as the pass just ended, counted under the site that ended it.
+// kSiteNarrow: memory barriers recorded with narrowed scopes instead of a full one (scoped_barrier).
+enum SiteKind { kSiteBarrier = 0, kSitePassEnd = 1, kSiteReopen = 2, kSiteNarrow = 3, kSiteKinds = 4 };
+void site_count(int kind, const char* fn, int line);
+// The counts since the previous call, per frame over `frames`, the largest first: "fn:line 12.3, fn:line 4.0, ..." (at most `top`).
+std::string site_report(int kind, double frames, int top);
+// [nvn] prep_ahead: textures moved to their sampled layout ahead of a pass, and textures learned from a pass split (totals; nvn_replay.cpp).
+uint64_t prep_ahead_done();
+uint64_t prep_ahead_learned();
+// Full memory barriers this thread recorded into `cb` so far: a change since a point in its recording means one lies between.
+uint64_t memory_barrier_count(VkCommandBuffer cb);
 // [nvn] pass_barriers = tracked (S38): image_barrier derives its stage and access masks from the two layouts instead of all commands and
 // all memory. Set by the replay for each submission; any thread may record image barriers, so it is an atomic.
 void set_narrow_barriers(bool on);
@@ -123,6 +167,8 @@ struct BufRef {
 // The buffer and offset of `size` bytes at a GPU address. When the address is in no pool (or size runs past the pool), ok is
 // false and the buffer is the dummy buffer (a zeroed 64 KiB buffer) so the draw can go on; this is logged once per address.
 BufRef resolve_buffer(uint64_t gpu_address, uint64_t size);
+// The same only when the range is in a pool part that is already imported (ok false otherwise): never imports, never waits.
+BufRef resolve_buffer_imported(uint64_t gpu_address, uint64_t size);
 VkBuffer dummy_buffer();
 // The last 32 bytes of the dummy buffer hold the default of an unset vertex attribute: float (0,0,0,1) and integer (0,0,0,1).
 constexpr VkDeviceSize kDummyAttrFloatOffset = 65504, kDummyAttrIntOffset = 65520;
@@ -151,7 +197,14 @@ void mirror_span_written(uint64_t gpu_address, uint64_t size);
 // copy does not hold, and tracks them like the copies of mirror_begin_submit. The caller orders earlier writes to the pool before cb's copies
 // and the copies before their readers. True when every page of the range is valid in the copy afterwards; false (nothing or only part of it
 // copied) when a page is hot, banned or cannot be tracked, or the range has no copy. *bytes (optional) receives the bytes copied.
-bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes);
+// Why mirror_fill could not make a range current in the pool copy (`why`, when given): the compute shadow summary counts them.
+enum FillFail { kFillNone = 0, kFillOff, kFillNoMirror, kFillRange, kFillNoChunk, kFillNoSource, kFillHot, kFillBanned, kFillArm, kFillNotValid, kFillKinds };
+// barrier_done (optional, [nvn] shadow_lean): when it is false and a copy is recorded, a memory barrier is recorded before the copies and it
+// becomes true; null: the caller recorded the barrier already.
+bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes, int* why = nullptr, bool* barrier_done = nullptr);
+// True when a page of [gpu_address, gpu_address + size) that is not current in the pool copy is hot (per-frame CPU data): mirror_fill would
+// refuse it with kFillHot. Records nothing.
+bool mirror_range_hot(uint64_t gpu_address, uint64_t size);
 bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use);
 void mirror_begin_submit(Frame& f, bool on);
 void mirror_destroy(PoolGpu* p);
@@ -233,9 +286,18 @@ float tex_scale_wanted(Texture* t);
 // Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales). Going to 1 is
 // for good. No render pass open.
 bool tex_rescale(Texture* t, Frame& f, float to, const char* why);
+// [nvn] dynres (nvn_gpu_texture.cpp): a frame-rate controller for a render scale the game module applies.
+void dynres_enable(void (*apply)(float scale));                           // turns it on; apply runs on the render thread
+void dynres_on(bool on);                                                 // from a menu, after dynres_enable: off puts the scale back to 1
+void dynres_set(double target_fps, double min_scale, double min_gain_pct);   // from a menu; a negative (or zero scale) value keeps the ini's
+int dynres_scale_percent();                                               // the scale in force (0: dynamic resolution is off)
+void untile_scratch_tick(uint64_t presents);                              // render thread, start of a submission: idle untile scratch released
+void dynres_tick(uint64_t presents);                                      // render thread, start of a submission
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);
+// The same for a copy or clear of the image: never a stand-in ([nvn] tex_async), the real content now.
+void tex_ensure_exact(Texture* t, Frame& f);
 void tex_poll_cpu_writes();   // start of a submission: textures of coherent pools whose pages the CPU wrote become dirty (nvn_gpu_texture.cpp)
 // Moves the whole image to `layout` (no-op if already there). Call with no render pass open.
 void tex_transition(Texture* t, Frame& f, VkImageLayout layout);
@@ -254,6 +316,9 @@ void pool_registered_textures(std::unordered_set<const Texture*>& out);
 VkImageLayout tex_layout(Texture* t);
 // The texture has been (or is about to be) written by the GPU: no more uploads from memory until the CPU writes it.
 void tex_mark_gpu_written(Texture* t);
+void tex_note_write(Texture* t);                  // [nvn] compute_memo: the image may have changed (storage image bound)
+uint64_t tex_write_gen(Texture* t);               // its write generation (~0: no image)
+extern bool g_tex_write_quiet;                    // set while a memoised dispatch is recorded
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);
@@ -265,6 +330,21 @@ uint32_t tex_layers(Texture* t);
 bool tex_is_depth(Texture* t);
 // Readiness aligned with supported uploads; retains layout dependencies.
 bool tex_pool_preparation_pending(Texture* t);
+// A texture whose first upload may wait for a later frame when it is only needed through a texture pool ([nvn] pool_upload_ms): an asset texture
+// (ASTC or BCn from the game's memory) whose image never held content, is not rendered to, and is not a depth image. Its pool element is the dummy
+// until then. Render thread.
+bool tex_first_upload_deferrable(Texture* t);
+// A first upload that may go in ahead of everything recorded so far ([nvn] load_uploads_ms): an ASTC or BC asset from the game's
+// memory (written by the CPU, never by the GPU) whose image no command has used yet: no image, or one still in the undefined layout
+// (every use transitions it first). Not a sparse texture of a virtual pool.
+bool tex_early_upload_ok(Texture* t);
+bool tex_promote_for_test(Texture* t, Frame& f);   // the residency restore's new image (tex_promote), without a demotion before it
+// The image holds a stand-in of the texture's current content and the texture is waiting for its upload (its job's result is there, or the
+// render thread will keep the stand-in): the swap may wait a frame (the pool upload budget). Render thread.
+bool tex_standin_swap_pending(Texture* t);
+// The same as tex_first_upload_deferrable for an uncompressed texture from the game's memory ([nvn] burst_defer_uncompressed): its image
+// exists, never held content, is not rendered to. Render thread.
+bool tex_first_upload_uncompressed_deferrable(Texture* t);
 // Sampled image view for a binding (cached). Null when impossible (the caller binds the dummy view).
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
 // A float-declared sampler over this texture (the view format `requested`, UNDEFINED: the image's own): 0 when a float view gives the
@@ -304,6 +384,7 @@ VkImageView tex_present_view(Texture* t);
 VkImageView dummy_view(VkImageViewType type, bool depth_compare);
 VkImageView dummy_view(VkImageViewType type, bool depth_compare, int component);
 VkSampler dummy_sampler();
+VkSampler reserved_sampler();   // linear: sampler id 0 of a texel-fetch handle, sampled with filtering (nvn_replay.cpp)
 // Sampler for the NVN sampler state (cached forever). Never null.
 VkSampler sampler_for(const SamplerInfo& s);
 // Buffer <-> image copies with the NVN conventions (used by the replay for CopyBufferToTexture etc.).
@@ -317,11 +398,16 @@ bool snapshot_write(int index, const std::string& png_path, std::string* stats);
 // [nvn] trace_dump_tex = <dir>: writes the data prepare_texture builds for t (raw blocks of every level and layer) as t<id>.bin with a t<id>.txt describing it, once per texture.
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_write writes the bytes
+// Render thread: the finalized texture t gives up its image; when no texture that is still live holds it, neither do the finalized ones
+// drawn through it (fefw-recomp #178, their issue #174).
+void tex_release(Texture* t);
 void tex_destroy(TexGpu* g);      // render thread
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Per-load census lines ([diag] load_census, render thread): live texture images by kind, the Vulkan side of the game pools.
 void log_texture_census(const char* why);
 void log_import_census(const char* why);
+uint64_t staging_ring_size();        // host memory of the staging ring (nvn_gpu.cpp)
+uint64_t staging_fallback_bytes();   // uploads that did not fit the ring and got a staging buffer of their own, in all
 // Image formats chosen: bool descriptor for tests and logs
 struct TexStats { uint64_t images = 0, uploads = 0, upload_bytes = 0, transcodes = 0, failed = 0; };
 TexStats tex_stats();
@@ -334,6 +420,7 @@ void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists);
 void replay_end_submit(Frame& f);
 void replay_abort_submit();     // after a recording threw (its command buffer is discarded)
 void replay_request_trace();      // trace the next whole presented frame (any thread)
+void replay_set_shading_rate(const char* spec);   // [nvn] shading_rate rules from a menu (any thread); "off" or empty: none
 void replay_shutdown();           // destroys pipelines and layouts (render thread, device idle)
 
 // ---- shared facts (nvn_gpu.cpp) ----------------------------------------------------------------------------------------

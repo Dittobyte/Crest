@@ -7,8 +7,11 @@
 // the Vulkan loader functions come from its vkGetInstanceProcAddr (streamline_preinit, called by vk_device.cpp before volk is initialised).
 // Choosing DLSS later in the F1 page takes effect at the next start.
 #include <windows.h>
+#include <tlhelp32.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -16,6 +19,7 @@
 
 #include "extras/framegen.h"
 #include "extras/temporal.h"
+#include "nxrt/boot_timeline.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/gfx.h"
@@ -98,15 +102,56 @@ struct Sl {
     PFun_slGetFeatureFunction* feature_fn = nullptr;
     PFun_slDLSSSetOptions* set_options = nullptr;
     PFun_slDLSSGetOptimalSettings* optimal = nullptr;
+    PFun_slFreeResources* free_resources = nullptr;   // optional: DLSS's memory goes back while it waits for a retry
 };
 Sl& sl_state() {
     static Sl s;
     return s;
 }
 
+// The Streamline plugins (sl.*.dll, nvngx_*.dll) that are loaded in this process: logged once after slInit and once at the first DLSS mode,
+// so a log shows which of the DLLs beside sl.interposer.dll Streamline really loads.
+void log_streamline_modules(const char* when) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    std::string list;
+    MODULEENTRY32W me = {};
+    me.dwSize = sizeof me;
+    for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
+        const std::string name = narrow(me.szModule), path = narrow(me.szExePath);
+        std::string lower = name, lower_path = path;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (char& c : lower_path) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        // Streamline's own files, NGX's, and what Streamline loads from NVIDIA's override folders (their files have other names)
+        if (lower.rfind("sl.", 0) == 0 || lower.rfind("nvngx", 0) == 0 || lower.rfind("nvlowlatency", 0) == 0 || lower_path.find("\\ngx\\") != std::string::npos ||
+            lower_path.find("streamline") != std::string::npos)
+            list += (list.empty() ? "" : " | ") + path;
+    }
+    CloseHandle(snap);
+    NXLOG_I(kTag, "Streamline modules loaded %s: %s", when, list.empty() ? "(none)" : list.c_str());
+}
+
 void on_log(sl::LogType type, const char* msg) {
     std::string m = msg ? msg : "";
     while (!m.empty() && (m.back() == '\n' || m.back() == '\r')) m.pop_back();
+    // The plugin scan lists every sl.*.dll of the DLSS folder and ignores the ones the host did not ask for; players put the whole Streamline set
+    // there, so this warning is a line per unused plugin on every start. Only with [dlss] verbose.
+    if (type == sl::LogType::eWarn && m.find("was not requested by the host") != std::string::npos && !config_get_bool("dlss", "verbose", false)) return;
+    // "Ignoring plugin 'sl.dlss' v2.14.16 ('<folder copy>') - duplicate of already-loaded v2.14.16 ('<loaded copy>')": the NVIDIA app's DLSS override
+    // (C:\ProgramData\NVIDIA\NGX\models\sl_*_override_*) was loaded first. That is how the override works, not a problem: an info line.
+    if (type == sl::LogType::eWarn && m.find("duplicate of already-loaded") != std::string::npos) {
+        const size_t a = m.find("Ignoring plugin '"), b = a == std::string::npos ? a : m.find('\'', a + 17);
+        const size_t c = m.rfind("('"), d = m.rfind("')");
+        if (b != std::string::npos && c != std::string::npos && d != std::string::npos && d > c) {
+            const std::string plugin = m.substr(a + 17, b - (a + 17)), loaded = m.substr(c + 2, d - (c + 2));
+            std::string lower = loaded;
+            for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            const bool nvidia = lower.find("ngx") != std::string::npos && lower.find("override") != std::string::npos;
+            NXLOG_I(kTag, "streamline: %s is taken from %s (%s); the copy in the DLSS folder is not used", plugin.c_str(),
+                    nvidia ? "the NVIDIA app's DLSS override" : "an already loaded copy", loaded.c_str());
+            return;
+        }
+    }
     if (type == sl::LogType::eError) NXLOG_E(kTag, "streamline: %s", m.c_str());
     else if (type == sl::LogType::eWarn) NXLOG_W(kTag, "streamline: %s", m.c_str());
     else if (config_get_bool("dlss", "verbose", false)) NXLOG_I(kTag, "streamline: %s", m.c_str());
@@ -131,27 +176,61 @@ sl::float4x4 mat(const float* cm) {   // column-major column-vector matrix -> St
     return m;
 }
 
+// [upscale] dlss_preset_auto (default true): with no model preset chosen ([upscale] dlss_preset / [dlss] preset left at default), RTX 20 and 30
+// cards (Turing, Ampere) get the convolutional preset E instead of the library's default. DLSS 310 picks its transformer models by default,
+// which Turing and Ampere run slowly: Savage Wind measured an RTX 3060 at 5.1 ms a frame in Quality (11 ms in Performance at 4K) against
+// 2.0 ms with preset E. RTX 40 and later keep the library's default. A preset the player chose always wins. false: the library's default.
+std::atomic<int> g_gen_preset{0};   // 0: none (the library's default)
+void note_gpu_generation(const char* device_name) {
+    if (!config_get_bool("upscale", "dlss_preset_auto", true) || !device_name) return;
+    const std::string n = device_name;
+    const bool rtx = n.find("RTX") != std::string::npos;
+    // GeForce RTX 40 / 50, RTX PRO and the "Ada Generation" workstation cards are newer; Quadro RTX 4000 / 5000 are Turing, hence "GeForce"
+    const bool newer = n.find("GeForce RTX 4") != std::string::npos || n.find("GeForce RTX 5") != std::string::npos ||
+                       n.find("RTX PRO") != std::string::npos || n.find("Ada") != std::string::npos || n.find("Blackwell") != std::string::npos;
+    if (!rtx || newer) return;   // RTX 20 / 30, TITAN RTX, Quadro RTX, RTX A-series: Turing and Ampere
+    const int e = dlss_preset_from_word("e");
+    if (g_gen_preset.exchange(e) != e)
+        NXLOG_I(kTag, "DLSS: %s is Turing or Ampere: model preset E (convolutional) unless one is chosen ([upscale] dlss_preset_auto)", device_name);
+}
+int effective_preset() {
+    const int p = dlss_preset();
+    return p != 0 ? p : g_gen_preset.load(std::memory_order_relaxed);
+}
+
 class Dlss final : public TemporalBackend {
 public:
-    explicit Dlss(gfx::Device& dev) : dev_(&dev) {}
+    explicit Dlss(gfx::Device& dev) : dev_(&dev) { note_gpu_generation(dev.properties().deviceName); }
     const char* name() const override { return dlaa_ ? "DLAA" : "DLSS"; }
     void set_dlaa(bool on) { dlaa_ = on; }
 
     bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
         Sl& s = sl_state();
         if (failed_) return false;
+        // After a failure of one frame's work (slEvaluateFeature 39 beside Streamline's "Exceeded VRAM budget", upstream issue 21) the caller
+        // runs the built-in upscaler until the retry time; the retry starts from no history (the caller resets it when the backend changes).
         // DLSS-G consumes viewport 0 at present; keep SR tags/constants separate.
         const sl::ViewportHandle vp(framegen_dlss() ? 1u : 0u);
+        if (retry_pending_) {
+            const auto now = std::chrono::steady_clock::now();
+            // DLSS's memory goes back half a second after the failure, when no frame in flight can still use it (frames_in_flight is 2)
+            if (free_pending_ && now >= free_at_) {
+                free_pending_ = false;
+                if (s.free_resources && s.free_resources(sl::kFeatureDLSS, vp) == sl::Result::eOk) NXLOG_I(kTag, "DLSS's memory released until the retry");
+            }
+            if (now < retry_at_) return false;
+        }
+        if (test_failure()) return fail_frame(s, vp, "slEvaluateFeature (test: [dlss] test_fail_after_s)", 39);
         sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token());
         if (!frame) return fail("slGetNewFrameToken");
         // The mode: kept while the input size stays in its dynamic range (the game may change its render size per frame), else the one
         // whose scale is nearest the actual ratio and whose range holds the input (DLAA at the same size).
         const bool same_out = f.out.width == last_out_.width && f.out.height == last_out_.height;
-        if (!same_out || !in_range(range_, f.render)) {
+        if (!same_out || !in_range(range_, f.render) || effective_preset() != last_preset_) {   // also when the model preset changed (F1)
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
             Range rg{f.out.width, f.out.height, f.out.width, f.out.height};
             const double r = static_cast<double>(f.out.width) / static_cast<double>(f.render.width);
-            if (!dlaa_ && r >= 1.01) {
+            if (!dlaa_ && r > 1.0005) {   // any smaller input is a scaling mode's: DLAA's range is the output size alone ([nvn] dynres renders 1/120 under it)
                 static constexpr struct { sl::DLSSMode m; double scale; } kModes[] = {
                     {sl::DLSSMode::eUltraQuality, 1.3}, {sl::DLSSMode::eMaxQuality, 1.5}, {sl::DLSSMode::eBalanced, 1.0 / 0.58},
                     {sl::DLSSMode::eMaxPerformance, 2.0}, {sl::DLSSMode::eUltraPerformance, 3.0}};
@@ -170,10 +249,20 @@ public:
                     }
                 }
             }
-            if ((m != last_mode_ || !same_out) && s.set_options(vp, options(m, f.out)) != sl::Result::eOk) return fail("slDLSSSetOptions");
-            if (m != last_mode_ || !same_out)
-                NXLOG_I(kTag, "%s: mode %s, %ux%u -> %ux%u (input range %ux%u .. %ux%u)", name(), mode_name(m), f.render.width, f.render.height, f.out.width,
-                        f.out.height, rg.min_w, rg.min_h, rg.max_w, rg.max_h);
+            const int preset = effective_preset();
+            const bool new_opts = m != last_mode_ || !same_out || preset != last_preset_;
+            if (new_opts && s.set_options(vp, options(m, f.out)) != sl::Result::eOk) return fail("slDLSSSetOptions");
+            {
+                static bool modules_logged = false;
+                if (!modules_logged) {
+                    modules_logged = true;
+                    log_streamline_modules("at the first DLSS mode");
+                }
+            }
+            if (new_opts)
+                NXLOG_I(kTag, "%s: mode %s, model preset %s, %ux%u -> %ux%u (input range %ux%u .. %ux%u)", name(), mode_name(m), extras::dlss_preset_word(preset),
+                        f.render.width, f.render.height, f.out.width, f.out.height, rg.min_w, rg.min_h, rg.max_w, rg.max_h);
+            last_preset_ = preset;
             if (!in_range(rg, f.render) && !same_out)
                 NXLOG_W(kTag, "%s: input %ux%u is outside every mode's range for %ux%u", name(), f.render.width, f.render.height, f.out.width, f.out.height);
             last_mode_ = m;
@@ -202,7 +291,7 @@ public:
         c.motionVectors3D = sl::Boolean::eFalse;
         c.reset = f.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         c.motionVectorsJittered = sl::Boolean::eFalse;
-        if (s.constants(c, *frame, vp) != sl::Result::eOk) return fail("slSetConstants");
+        if (s.constants(c, *frame, vp) != sl::Result::eOk) return fail_frame(s, vp, "slSetConstants");
         sl::Resource col = resource(f.color), dep = resource(f.depth), mv = resource(f.motion), out = resource(f.output);
         const sl::Extent in_ext{0, 0, f.render.width, f.render.height}, out_ext{0, 0, f.out.width, f.out.height};
         sl::ResourceTag tags[4] = {sl::ResourceTag(&col, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eValidUntilPresent, &in_ext),
@@ -210,10 +299,16 @@ public:
                                    sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &in_ext),
                                    sl::ResourceTag(&out, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eValidUntilPresent, &out_ext)};
         auto* slcb = reinterpret_cast<sl::CommandBuffer*>(cb);
-        if (s.tag(*frame, vp, tags, 4, slcb) != sl::Result::eOk) return fail("slSetTagForFrame");
+        if (s.tag(*frame, vp, tags, 4, slcb) != sl::Result::eOk) return fail_frame(s, vp, "slSetTagForFrame");
         const sl::BaseStructure* inputs[] = {&vp};
         const sl::Result er = s.evaluate(sl::kFeatureDLSS, *frame, inputs, 1, slcb);
-        if (er != sl::Result::eOk) return fail("slEvaluateFeature", static_cast<int>(er));
+        if (er != sl::Result::eOk) return fail_frame(s, vp, "slEvaluateFeature", static_cast<int>(er));
+        if (retry_pending_) {
+            NXLOG_I(kTag, "%s is back after %u failed attempt(s)", name(), fail_streak_);
+            retry_pending_ = false;
+            fail_streak_ = 0;
+            failure_[0] = '\0';
+        }
         return true;
     }
 
@@ -231,6 +326,9 @@ private:
         o.outputHeight = out.height;
         o.colorBuffersHDR = sl::Boolean::eTrue;
         o.useAutoExposure = sl::Boolean::eTrue;
+        // [upscale] dlss_preset (F1: DLSS model): the same model for every mode; 0 leaves the library's default (K for DLAA and Quality)
+        const sl::DLSSPreset pr = static_cast<sl::DLSSPreset>(effective_preset());
+        o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = pr;
         return o;
     }
     static bool range_for(Sl& s, sl::DLSSMode m, VkExtent2D out, Range* r) {
@@ -262,11 +360,50 @@ private:
         failed_ = true;
         return false;
     }
+    // A failure of one frame's work (constants, tags, the evaluation): Streamline and the DLSS feature are still there, and the usual cause
+    // passes (video memory over the OS budget during a level load). DLSS's own memory is released half a second later (slFreeResources,
+    // once no frame in flight can use it), the built-in upscaler stands in, and DLSS is tried again after 2 s, doubling up to 30 s
+    // while it keeps failing. So a passing failure gives DLSS back instead of TAAU for the rest of the session (upstream f3b3e3d), and the
+    // memory it held is not kept from the game meanwhile (Fortune's Eden v1.6.7.3: an 8 GB card stayed at 15-30 fps without that).
+    // Setup failures (no token, options refused) still turn DLSS off (fail).
+    bool fail_frame(Sl& s, const sl::ViewportHandle& vp, const char* what, int code = -1) {
+        ++fail_streak_;
+        const unsigned shift = fail_streak_ > 5 ? 4u : fail_streak_ - 1u;
+        const int delay_s = std::min(2 << shift, 30);
+        retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(delay_s);
+        retry_pending_ = true;
+        (void)s;
+        (void)vp;
+        free_pending_ = true;    // released from the next evaluation half a second on (above)
+        free_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        last_out_ = {};          // the mode and its options are set again at the retry (the feature is freed meanwhile)
+        last_preset_ = -1;
+        if (fail_streak_ == 1)
+            NXLOG_E(kTag, "%s failed (%d): the built-in upscaler until DLSS is tried again in %d s", what, code, delay_s);
+        else NXLOG_W(kTag, "%s failed (%d) again (%u in a row): next try in %d s", what, code, fail_streak_, delay_s);
+        if (code >= 0) std::snprintf(failure_, sizeof(failure_), "%s failed (%d): retrying in %d s", what, code, delay_s);
+        else std::snprintf(failure_, sizeof(failure_), "%s failed: retrying in %d s", what, delay_s);
+        return false;
+    }
+    // [dlss] test_fail_after_s = N (a test aid): one evaluation N seconds after the first is treated as failed, to see the retry on a GPU
+    // with video memory to spare.
+    bool test_failure() {
+        static const double after = config_get_double("dlss", "test_fail_after_s", 0.0);
+        if (after <= 0 || test_done_) return false;
+        const auto now = std::chrono::steady_clock::now();
+        if (first_eval_ == std::chrono::steady_clock::time_point{}) first_eval_ = now;
+        if (std::chrono::duration<double>(now - first_eval_).count() < after) return false;
+        test_done_ = true;
+        return true;
+    }
     const char* last_failure() const override { return failure_; }
-    gfx::Device* dev_;
-    bool dlaa_ = false, failed_ = false;
+    [[maybe_unused]] gfx::Device* dev_;
+    bool dlaa_ = false, failed_ = false, retry_pending_ = false, free_pending_ = false, test_done_ = false;
+    unsigned fail_streak_ = 0;
+    std::chrono::steady_clock::time_point retry_at_{}, free_at_{}, first_eval_{};
     char failure_[96] = {};
     sl::DLSSMode last_mode_ = sl::DLSSMode::eCount;
+    int last_preset_ = -1;
     VkExtent2D last_out_ = {};
     Range range_;
 };
@@ -302,7 +439,7 @@ void* streamline_proc(const char* name) {
 }
 
 PFN_vkGetInstanceProcAddr streamline_preinit() {
-    const UpscaleMode m = settings().upscale.mode;
+    const UpscaleMode m = upscale_mode();   // the mode that runs (a game with its own upscaler takes none)
     if (m != UpscaleMode::Dlss && m != UpscaleMode::Dlaa && !nvn_dlss_wants_streamline()) return nullptr;
     Sl& s = sl_state();
     const std::wstring dir = sl_dir();
@@ -339,6 +476,7 @@ PFN_vkGetInstanceProcAddr streamline_preinit() {
     s.tag = reinterpret_cast<PFun_slSetTagForFrame*>(get("slSetTagForFrame"));
     s.evaluate = reinterpret_cast<PFun_slEvaluateFeature*>(get("slEvaluateFeature"));
     s.feature_fn = reinterpret_cast<PFun_slGetFeatureFunction*>(get("slGetFeatureFunction"));
+    s.free_resources = reinterpret_cast<PFun_slFreeResources*>(get("slFreeResources"));
     auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(get("vkGetInstanceProcAddr"));
     if (!s.init || !s.supported || !s.token || !s.constants || !s.tag || !s.evaluate || !s.feature_fn || !gipa) {
         NXLOG_E(kTag, "sl.interposer.dll lacks the Streamline API");
@@ -382,8 +520,10 @@ PFN_vkGetInstanceProcAddr streamline_preinit() {
     }
     s.started = true;
     s.framegen = fg;
+    boot_mark("streamline");
     NXLOG_I(kTag, "Streamline %d.%d.%d started from %s: the Vulkan instance and device are created through it", SL_VERSION_MAJOR, SL_VERSION_MINOR,
             SL_VERSION_PATCH, narrow(dir).c_str());
+    log_streamline_modules("after slInit");
     return gipa;
 }
 

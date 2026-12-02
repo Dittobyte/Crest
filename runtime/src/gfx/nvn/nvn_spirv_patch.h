@@ -89,6 +89,13 @@ bool spirv_gs_passthrough(const std::vector<uint32_t>& in, const std::vector<Spv
 // Moves the fragment output at Location 1 to Location 0, Index 1. False (out untouched) when the module has no such output.
 bool spirv_dual_source_output(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// The console's fixed-function alpha test for a fragment shader: before every return of the entry point the alpha of the colour output at
+// Location 0 (a vec4 of 32-bit floats) is compared with the reference value and the invocation is killed when the test fails. The reference is a float push constant of the
+// fragment stage at offset 0 (ProgLayout::alpha_push, 4 bytes: the replay pushes SetAlphaRef's value). `func` is the
+// NVNalphaFunc (1 NEVER, 2 LESS, 3 EQUAL, 4 LEQUAL, 5 GREATER, 6 NOTEQUAL, 7 GEQUAL; ALWAYS needs no variant).
+// False (out untouched) when the module has no such output or an unexpected shape; the caller then uses the unpatched module.
+bool spirv_alpha_test(const std::vector<uint32_t>& in, uint32_t func, std::vector<uint32_t>& out);
+
 // A fragment shader of a pass without colour attachments: every Location output becomes a private variable (the decorations go, and
 // the entry point's interface loses them before SPIR-V 1.4). False (out untouched) when no Location output exists or a built-in output
 // (FragDepth, SampleMask) does.
@@ -107,5 +114,29 @@ struct SpvXfbOutput {
 // Adds XfbBuffer / XfbStride / Offset decorations, the TransformFeedback capability and the Xfb execution mode. layout receives the
 // captured outputs, stride the bytes of one captured vertex. False (out untouched): no Location outputs or an unexpected module.
 bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, std::vector<SpvXfbOutput>* layout, uint32_t* stride);
+
+// The translator writes a float add to a storage buffer (RED.E.ADD.F32 / ATOM.E.ADD.F32) as a compare-and-swap loop on the uint words:
+//   L = bits(load p); do { old = L; L = CAS(p, bits(f(L) + v), old) } while (L != old)
+// With shaderBufferFloat32AtomicAdd (VK_EXT_shader_atomic_float) one OpAtomicFAddEXT does it: the loop's CAS becomes the add (through a
+// float alias of the same buffer: a new variable at the same set and binding) and its result becomes the comparator, so the loop ends after
+// one pass. Returns the number of loops rewritten (0: out untouched).
+int spirv_native_float_add(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
+// The translator's back end marks nearly every float result NoContraction ("exact as written"), which keeps a driver's compiler from
+// fusing, reordering or simplifying the maths. This drops every OpDecorate NoContraction of a module ([nvn] relax_exact, a measurement
+// switch: results may differ in the last bits). Returns the number of decorations dropped (0: out untouched).
+int spirv_relax_exact(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
+// Every OpLoopMerge of the module gets the loop control DontUnroll (and loses Unroll), a hint to the driver's compiler ([nvn] no_unroll,
+// a measurement switch). Returns the number of loops changed (0: out untouched).
+int spirv_no_unroll(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
+// A GPU without shaderFloat64 (Intel Arc and Iris Xe) loses the device on a module that uses 64-bit floats. In Fortune's Weave four
+// translated compute shaders (auto exposure) keep scalar doubles in function variables, built from constants with PackDouble2x32 and
+// converted to and from 32-bit. This makes them 32-bit: the double type becomes float, FConvert between the two becomes a copy, and
+// PackDouble2x32 of two constant words becomes the float constant of that double. Any other use of a double (in memory other than a
+// function variable, in a vector, struct, array, function signature or constant, a bitcast, UnpackDouble2x32, a non-GLSL extended
+// instruction) leaves out untouched and returns false. (Technique from EmblemWeave 3b068f1, XiØN; written here.)
+bool spirv_lower_float64(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
 }  // namespace nxrt::nvn::be::gpu

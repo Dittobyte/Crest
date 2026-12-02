@@ -5,6 +5,7 @@
 // the same pages. Measured on the RTX 3080 and the UHD 770 with MapViewOfFile views: imports work with 4096-byte alignment,
 // and GPU writes are visible through every view of the section.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -89,6 +90,7 @@ constexpr uint64_t kMirrorChunkBytes = 64ull << 20;   // the mirror's chunk (kCh
 VkBuffer g_dummy = VK_NULL_HANDLE;
 gfx::Buffer g_dummy_buf;
 std::once_flag g_dummy_once;
+std::atomic<VkBuffer> g_dummy_ready{VK_NULL_HANDLE};   // g_dummy once made (dummy_buffer's fast path)
 std::mutex g_log_mu;
 std::unordered_set<uint64_t> g_logged;
 std::mutex g_live_mu;
@@ -116,7 +118,22 @@ nxrt::GaugeCounter g_copy_fallbacks("nvn.pool_copy_fallbacks");
 std::mutex g_slabs_mu;
 std::unordered_map<uint64_t, std::weak_ptr<PoolChunk>> g_slabs;
 std::unordered_set<uint64_t> g_rejected_slabs;
-constexpr uint64_t kSlab = 16ull << 20;
+// [nvn] pool_slab_mb: the size of the shared slab imports (a power of two, 1 to 16 MiB; 0 = auto: 16, or 4 with memory limits scaled to the PC).
+// A slab pins all of its pages for as long as any pool in it lives: #155's log had 176 slabs (2816 MiB of RAM pinned) holding 678 MiB of
+// pool data. A smaller slab pins less around each small pool, but fewer pools fit inside one (a pool across a slab edge is imported on its
+// own) and there are more imports. Read once, at the first import.
+uint64_t slab_bytes() {
+    static const uint64_t b = [] {
+        const int64_t v = config_get_int("nvn", "pool_slab_mb", 0);
+        int64_t mb = v > 0 ? v : (mem::limits_scaled() ? 4 : 16);
+        mb = std::clamp<int64_t>(mb, 1, 16);
+        while (mb & (mb - 1)) mb &= mb - 1;   // round down to a power of two
+        NXLOG_I(kTag, "pool imports: slab size %lld MiB ([nvn] pool_slab_mb = %lld%s)", static_cast<long long>(mb), static_cast<long long>(v),
+                v > 0 ? "" : (mem::limits_scaled() ? ", auto: limits scaled" : ", auto"));
+        return static_cast<uint64_t>(mb) << 20;
+    }();
+    return b;
+}
 std::mutex g_copies_mu;
 std::unordered_set<PoolChunk*> g_copies;
 std::atomic<bool> g_have_copies{false};
@@ -127,6 +144,7 @@ constexpr uint32_t kImportRetryPresents = 600;
 constexpr uint32_t kImportRetryMax = kImportRetryPresents * 16;
 uint32_t presents_now();
 bool out_uses_buffer(VkBuffer b);
+bool out_uses_mirror_chunk(VkBuffer b);   // a held compute result lives in this chunk of a pool copy
 
 // Failures that can repeat once per resource under memory pressure: the first `first` of a kind are logged, then one in 256.
 bool log_rate(std::atomic<uint32_t>& n, uint32_t first = 16) {
@@ -138,7 +156,12 @@ std::atomic<uint32_t> g_log_import_fail{0}, g_log_headroom{0}, g_log_fallback{0}
 
 // Only batch committed pages. Pinning SEC_RESERVE gaps is invalid on AMD.
 bool committed_slab(uint64_t start) {
-    const uint64_t end = start + kSlab;
+    // The heap's page table answers "every page committed" without VirtualQuery, which on the section view walks the whole run of identical
+    // pages after the address (up to 85 ms) under g_slabs_mu, which a render-thread import of a small pool waits for. A slab is imported through
+    // a private view, so the primary view's protection does not matter here, only the commit. [memory] freeze_table = false: always the walk.
+    static const bool use_table = config_get_bool("memory", "freeze_table", true);
+    if (use_table && mem::heap_rw_pages(start, slab_bytes()) == 1 && !mem::ww::any_guarded(start, start + slab_bytes())) return true;
+    const uint64_t end = start + slab_bytes();
     while (start < end) {
         MEMORY_BASIC_INFORMATION m{};
         if (!VirtualQuery(reinterpret_cast<void*>(start), &m, sizeof(m)) || m.State != MEM_COMMIT ||
@@ -146,6 +169,21 @@ bool committed_slab(uint64_t start) {
         start = reinterpret_cast<uint64_t>(m.BaseAddress) + m.RegionSize;
     }
     return true;
+}
+
+// [nvn] pool_slabs: small pools share a 16 MiB slab import (on), or each is imported on its own as in 0.1.7 (off). auto: off on Intel GPUs,
+// where 0.2.x lost the device in the first vkQueueSubmit2 after the title screen's textures arrived (Arc B580, driver 101.9175, ObeliskChamber issue #81)
+// while 0.1.7, which had no slabs, ran on the same driver; on elsewhere. Read once, at the first import.
+bool slabs_on() {
+    static const bool on = [] {
+        const std::string v = config_get_str("nvn", "pool_slabs", "auto");
+        const bool intel = gfx::gpu_quirks().intel;
+        const bool r = v == "auto" ? !intel : config_get_bool("nvn", "pool_slabs", true);
+        NXLOG_I(kTag, "pool imports: shared slabs %s ([nvn] pool_slabs = %s%s)", r ? "on" : "off", v.c_str(),
+                v == "auto" ? (intel ? ", Intel GPU" : ", not Intel") : "");
+        return r;
+    }();
+    return on;
 }
 
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
@@ -157,12 +195,14 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     nxrt::HitchTimer ht(nxrt::kHpPoolImport);      // the hitch line: an import running beside a slow vkQueueSubmit2 shows here
     gfx::Device& dev = device();
     const uint64_t start = reinterpret_cast<uint64_t>(g->base) + off;
+    mem::heap_touch(start, size);   // [memory] heap_lazy_commit: the driver imports committed pages only
     if (!dev.features().external_memory_host) { c.failed = true; return false; }
 
     // Small pools share one import rather than consuming an allocation each. The weak
     // cache releases the slab after its last pool's deferred GPU retirement.
-    const uint64_t slab = start & ~(kSlab - 1);
-    if (batch && g->viewed && start + size <= slab + kSlab &&
+    const uint64_t kSlab = slabs_on() ? slab_bytes() : 0;
+    const uint64_t slab = kSlab ? start & ~(kSlab - 1) : 0;
+    if (batch && g->viewed && kSlab && start + size <= slab + kSlab &&
         slab >= mem::kHeapBase && slab + kSlab <= mem::kHeapBase + mem::heap_reserved()) {
         std::lock_guard<std::mutex> lock(g_slabs_mu);
         auto& entry = g_slabs[slab];
@@ -513,7 +553,11 @@ void prefetch_pool(MemoryPool* p) {
 }
 
 VkBuffer dummy_buffer() {
+    // Every draw without vertex buffers asks for it. MSVC's call_once is a call into ntdll (InitOnceBeginInitialize) each time: 0.2% of
+    // the render thread in the 2026-11-19 profile. The atomic is the fast path; call_once still makes the buffer exactly once.
+    if (const VkBuffer b = g_dummy_ready.load(std::memory_order_acquire)) return b;
     std::call_once(g_dummy_once, make_dummy);
+    g_dummy_ready.store(g_dummy, std::memory_order_release);
     return g_dummy;
 }
 
@@ -522,6 +566,31 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
 }
 
 BufRef resolve_buffer(uint64_t gpu_address, uint64_t size) { return resolve_in_pool(gpu_address, size, nullptr, nullptr); }
+
+BufRef resolve_buffer_imported(uint64_t gpu_address, uint64_t size) {
+    BufRef out;
+    const PoolHit hit = pool_lookup(gpu_address);
+    PoolGpu* pg = hit.pool ? hit.pool->gpu : nullptr;
+    if (!pg || pg->failed) return out;
+    const uint64_t off = gpu_address - reinterpret_cast<uint64_t>(pg->base);
+    if (off >= pg->size) return out;
+    const uint64_t k = off / pg->stride;
+    if (k >= pg->chunks.size()) return out;
+    const PoolChunk& c0 = pg->chunks[static_cast<size_t>(k)];
+    if (!c0.tried || c0.failed || !c0.buffer || c0.copy.buffer) return out;   // not imported (or a copy buffer): the caller does without
+    const PoolChunk* c = &c0;
+    if (size && off + size > c->off + c->size) {
+        c = nullptr;
+        for (const PoolChunk& s : pg->spans)
+            if (off >= s.off && off + size <= s.off + s.size && !s.failed && s.buffer && !s.copy.buffer) { c = &s; break; }
+        if (!c) return out;
+    }
+    out.buffer = c->buffer;
+    out.offset = off - c->off + c->buffer_offset;
+    out.avail = c->off + c->size - off;
+    out.ok = size <= out.avail;
+    return out;
+}
 
 namespace {
 // out.buffer / out.offset name the chunk (or span) import holding the range; *pool_off_out receives the offset from the pool's aligned base
@@ -658,6 +727,8 @@ void pool_copy_end() {
     }
 }
 
+void spare_shutdown();   // below: the mirror chunk made ahead
+
 void pool_shutdown() {
     {   // stop the importer first: a pool it is working on finishes, queued ones are dropped
         std::unique_lock<std::mutex> lk(g_pf_mu);
@@ -676,10 +747,12 @@ void pool_shutdown() {
         left.assign(g_live.begin(), g_live.end());
     }
     for (PoolGpu* p : left) pool_gpu_destroy(p);
+    spare_shutdown();
     { std::lock_guard<std::mutex> lock(g_slabs_mu); g_slabs.clear(); g_rejected_slabs.clear(); }
     if (g_dummy_buf.buffer) buffer_views_forget(g_dummy_buf.buffer);
     if (g_dummy_buf.buffer) device().destroy_buffer(g_dummy_buf);
     g_dummy = VK_NULL_HANDLE;
+    g_dummy_ready.store(VK_NULL_HANDLE, std::memory_order_release);
     g_dummy_buf = gfx::Buffer();
     new (&g_dummy_once) std::once_flag();
 }
@@ -718,6 +791,7 @@ void pool_gpu_destroy(PoolGpu* p) {
 constexpr uint64_t kChunkBytes = 64ull << 20;
 struct Mirror {
     std::vector<gfx::Buffer> chunks;    // the copy, kChunkBytes each (the last one may be shorter); empty until a draw wants a page in it
+    std::vector<uint32_t> chunk_used;   // [nvn] pool_mirror_evict_idle_s: mirror_clock_ms() when each chunk was last asked for (0: never)
     PoolGpu* pg = nullptr;              // the pool (the copies read its chunk imports, mirror_src)
     mem::ww::Region* ww = nullptr;      // the CPU's writes to the pool's pages
     uint64_t npages = 0;
@@ -741,6 +815,7 @@ struct Mirror {
     // compute out (below): pages where a compute result in the copy is newer than the pool, and pages the CPU has read compute results
     // from (any thread sets them; atomics)
     std::unique_ptr<std::atomic<uint64_t>[]> gpu_new, cpu_read;
+    std::atomic<uint32_t> cpu_faults{0};   // guard faults on held results of this pool (compute_out_fault_eager)
 };
 
 namespace {
@@ -774,6 +849,7 @@ uint32_t g_sub_idx = 0, g_sub_last_present = 0xffffffffu;     // index of the su
 int64_t g_hotcopy_pages = 0, g_hotcopy_subs = 0, g_hotcopy_binds = 0, g_hotcopy_over = 0;
 std::vector<Mirror*> g_mirrors;      // render thread
 uint64_t g_mirror_bytes = 0;         // video memory of the chunks made
+std::atomic<int64_t> g_st_spare_bytes{0};   // the chunk made ahead ([nvn] mirror_spare), not in g_mirror_bytes
 bool g_mirror_on = false;            // this submission reads mirrors (mode on and, with [nvn] gpuperf_ab, an "on" window)
 std::vector<uint64_t> g_written_tmp;
 std::vector<VkBufferCopy> g_copy_tmp;
@@ -806,6 +882,7 @@ bool arm_timed(mem::ww::Region* r, uint64_t first, uint64_t count) {
 }
 
 std::atomic<int64_t> g_st_dev_binds{0}, g_st_host_binds{0}, g_st_copied{0}, g_st_hot{0}, g_st_live_bytes{0};
+std::atomic<int64_t> g_st_evictions{0}, g_st_evicted_bytes{0};   // [nvn] pool_mirror_evict_idle_s
 // statistics for the summary line (render thread): binds by use (to the copy / to the pool / not eligible), pages made stale by GPU writes by use
 int64_t g_use_dev[4] = {}, g_use_host[4] = {}, g_use_skip[4] = {};
 int64_t g_sto_n[2][3] = {};         // [nvn] storage_read_copy diagnostics, see storage_probe
@@ -872,17 +949,55 @@ bool range_valid(const Mirror& m, uint64_t first, uint64_t count) {
     return true;
 }
 
+// [nvn] mirror_new_per_present / mirror_chunks_per_present (auto: 4 each with memory limits scaled to the PC, else 0 = no cap): in play
+// (paced, and not in the first 180 presents after a load), at most this many pools get a new device-local copy, and at most this many new
+// copy chunks are made, a present. The rest wait for a later present and are read from the pools meanwhile. Turning the camera in a hub made
+// 15-30 copies (a buffer and a write-tracking region each) in one frame. Loads are not capped. Technique from fefw-recomp #119 (metrist38).
+struct PresentCap {
+    const char* key;
+    int64_t limit = -1;
+    uint32_t at = 0, n = 0;
+    uint64_t refused = 0;
+    // true: one more is allowed now (and counted)
+    bool take() {
+        if (limit < 0) {
+            const std::string v = config_get_str("nvn", key, "auto");
+            limit = (v == "auto" || v.empty()) ? (mem::limits_scaled() ? 4 : 0) : std::max<int64_t>(0, config_get_int("nvn", key, 0));
+            NXLOG_I(kTag, "pool copies: [nvn] %s = %lld%s", key, static_cast<long long>(limit), limit ? " in play" : " (no cap)");
+        }
+        if (limit == 0 || !paced_play(180)) return true;
+        const uint32_t now = presents_now();
+        if (now != at) at = now, n = 0;
+        if (n >= static_cast<uint64_t>(limit)) { ++refused; return false; }
+        ++n;
+        return true;
+    }
+};
+PresentCap g_cap_new{"mirror_new_per_present"}, g_cap_chunks{"mirror_chunks_per_present"};   // render thread
+
+// [nvn] mirror_for_fast (B2, default on: laptop A/B 2026-11-28 with B1): the walk over the pool's chunks and spans for a copy buffer (below) runs only while
+// some pool has one (g_have_copies). Every chunk or span with a copy buffer is in g_copies, and g_have_copies is !g_copies.empty(). Copy
+// buffers are made only on the render thread (copy_fallback), which sets the flag before it returns and is the only caller of mirror_for;
+// a clear (destroy_chunk, which can also run from deferred destroys or pool teardown) happens only once no copy is left. Read once.
+bool mirror_for_fast() {
+    static const bool on = config_get_bool("nvn", "mirror_for_fast", true);
+    return on;
+}
+
 Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
-    for (const PoolChunk& c : pg->chunks) if (c.copy.buffer) return nullptr;
-    for (const PoolChunk& c : pg->spans) if (c.copy.buffer) return nullptr;
+    if (!mirror_for_fast() || g_have_copies.load(std::memory_order_relaxed)) {
+        for (const PoolChunk& c : pg->chunks) if (c.copy.buffer) return nullptr;
+        for (const PoolChunk& c : pg->spans) if (c.copy.buffer) return nullptr;
+    }
     if (pg->mirror || pg->mirror_tried) return pg->mirror;
-    pg->mirror_tried = true;
-    if (!mp || mp->is_virtual || mp->is_shader_code || mp->dead.load() || pg->failed) return nullptr;
+    if (!mp || mp->is_virtual || mp->is_shader_code || mp->dead.load() || pg->failed) { pg->mirror_tried = true; return nullptr; }
     // Tracked copies change the protection of the CPU's view of the pages. With [nvn] pool_view = false the GPU import is that same view;
     // that combination is not tried: no copy.
-    if (!pg->viewed) return nullptr;
+    if (!pg->viewed) { pg->mirror_tried = true; return nullptr; }
     const uint64_t budget = mirror_cap_bytes();
-    if (budget == 0) return nullptr;
+    if (budget == 0) { pg->mirror_tried = true; return nullptr; }
+    if (!g_cap_new.take()) return nullptr;     // a later present makes it
+    pg->mirror_tried = true;
 
     auto m = std::make_unique<Mirror>();
     // Without tracking of the CPU's writes there is no copy: a copy that misses a write serves old vertices and indices, and after an area
@@ -894,6 +1009,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
         return nullptr;
     }
     m->chunks.resize(static_cast<size_t>((pg->size + kChunkBytes - 1) / kChunkBytes));
+    m->chunk_used.assign(m->chunks.size(), 0);
     m->pg = pg;
     m->pool_flags = mp->flags;
     m->npages = pg->size / kPageBytes;
@@ -922,9 +1038,20 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
 // The CPU wrote these pages since their copy: they wait for the next draw that wants them. A copy the CPU overwrote before any draw read it
 // was wasted (data the game writes for one frame, a ring buffer): after kHotHits of those in a row the page is hot and stays in the pool for
 // a hold that doubles every time it comes back.
+// [nvn] mirror_lean (default on; A/B at 720p / 240 fps on an i7-13700K: render thread 7.03 -> 5.98 ms a frame, fps +6.8%): less bookkeeping on the render thread at each submission start (code review RT1, RT3, RT6):
+// a pool copy whose pages no CPU write touched skips the scan of its written bitmap; pages that have not been hot for kSigAge presents
+// leave the hot-copy list (it only grew before: every page ever read from host memory while hot stayed in it); a GPU write marks its
+// diagnostics bits a word at a time; the summary line counts valid pages by popcount.
+constexpr uint32_t kSigAge = 600;
+bool mirror_lean_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "mirror_lean", true);
+    return on;
+}
+
 void absorb_writes(Mirror& m, uint32_t now) {
     g_written_tmp.clear();
-    mem::ww::take_written(m.ww, g_written_tmp);
+    if (mirror_lean_on()) mem::ww::take_written_if_any(m.ww, g_written_tmp);
+    else mem::ww::take_written(m.ww, g_written_tmp);
     m.st_written += static_cast<int64_t>(g_written_tmp.size());
     for (uint64_t p : g_written_tmp) {
         const size_t i = static_cast<size_t>(p);
@@ -956,15 +1083,23 @@ void log_summary(uint32_t now) {
     if (now - last < 1200) return;
     last = now;
     uint64_t valid = 0, hot = 0;
-    for (const Mirror* m : g_mirrors)
+    for (const Mirror* m : g_mirrors) {
+        if (mirror_lean_on()) {     // valid by popcount; hot pages only among those on the hot-copy list
+            valid += mem::ww::count_valid(m->ww);
+            for (uint32_t p : m->sig_pages) hot += m->hot_until[p] > now ? 1 : 0;
+            continue;
+        }
         for (uint64_t p = 0; p < m->npages; ++p) {
             valid += page_valid(*m, p) ? 1 : 0;
             hot += m->hot_until[static_cast<size_t>(p)] > now ? 1 : 0;
         }
-    NXLOG_I(kTag, "pool mirrors: %zu, %llu MiB, valid %llu MiB, hot %llu KiB; binds to mirrors %lld, to pools %lld; copied %lld MiB; write faults %llu",
+    }
+    NXLOG_I(kTag, "pool mirrors: %zu, %llu MiB, valid %llu MiB, hot %llu KiB; binds to mirrors %lld, to pools %lld; copied %lld MiB; write faults %llu (pages released ahead %llu); put off to a later present: new copies %llu, chunks %llu",
             g_mirrors.size(), static_cast<unsigned long long>(g_mirror_bytes >> 20), static_cast<unsigned long long>(valid * kPageBytes >> 20),
             static_cast<unsigned long long>(hot * kPageBytes >> 10), static_cast<long long>(g_st_dev_binds.load()), static_cast<long long>(g_st_host_binds.load()),
-            static_cast<long long>(g_st_copied.load() >> 20), static_cast<unsigned long long>(mem::ww::faults()));
+            static_cast<long long>(g_st_copied.load() >> 20), static_cast<unsigned long long>(mem::ww::faults()),
+            static_cast<unsigned long long>(mem::ww::coalesced_pages()), static_cast<unsigned long long>(g_cap_new.refused),
+            static_cast<unsigned long long>(g_cap_chunks.refused));
     NXLOG_I(kTag, "pool mirror binds (copy/pool/not eligible): vertex %lld/%lld/%lld index %lld/%lld/%lld uniform %lld/%lld/%lld; GPU writes (calls/pages): storage %lld/%lld "
             "stream-out %lld/%lld image copy %lld/%lld update %lld/%lld fill %lld/%lld copy %lld/%lld",
             (long long)g_use_dev[0], (long long)g_use_host[0], (long long)g_use_skip[0], (long long)g_use_dev[1], (long long)g_use_host[1], (long long)g_use_skip[1],
@@ -999,10 +1134,13 @@ void log_summary(uint32_t now) {
 struct MirrorGauges {
     MirrorGauges() {
         nxrt::gauge_register("nvn.mirror.bytes", [] { return g_st_live_bytes.load(std::memory_order_relaxed); });
+        nxrt::gauge_register("nvn.mirror.evictions", [] { return g_st_evictions.load(std::memory_order_relaxed); });
+        nxrt::gauge_register("nvn.mirror.evicted_mb", [] { return g_st_evicted_bytes.load(std::memory_order_relaxed) >> 20; });
         nxrt::gauge_register("nvn.mirror.copied_mb", [] { return g_st_copied.load(std::memory_order_relaxed) >> 20; });
         nxrt::gauge_register("nvn.mirror.dev_binds", [] { return g_st_dev_binds.load(std::memory_order_relaxed); });
         nxrt::gauge_register("nvn.mirror.host_binds", [] { return g_st_host_binds.load(std::memory_order_relaxed); });
         nxrt::gauge_register("nvn.mirror.hot_pages", [] { return g_st_hot.load(std::memory_order_relaxed); });
+        nxrt::gauge_register("nvn.mirror.spare_mb", [] { return g_st_spare_bytes.load(std::memory_order_relaxed) >> 20; });
         // the hitch log (nxrt/gauge.h): growth during a slow frame
         nxrt::hitch_add_counter("pool_mirror_copied_kb", []() -> uint64_t { return static_cast<uint64_t>(g_st_copied.load(std::memory_order_relaxed)) >> 10; });
         nxrt::hitch_add_counter("write_faults", []() -> uint64_t { return mem::ww::faults(); });
@@ -1011,7 +1149,7 @@ struct MirrorGauges {
         nxrt::hitch_add_counter("pools_imported", []() -> uint64_t { Counters* c = counters_if(); return c ? c->pools_imported.load(std::memory_order_relaxed) : 0; });
     }
     ~MirrorGauges() {
-        for (const char* n : {"nvn.mirror.bytes", "nvn.mirror.copied_mb", "nvn.mirror.dev_binds", "nvn.mirror.host_binds", "nvn.mirror.hot_pages"}) nxrt::gauge_unregister(n);
+        for (const char* n : {"nvn.mirror.bytes", "nvn.mirror.copied_mb", "nvn.mirror.dev_binds", "nvn.mirror.host_binds", "nvn.mirror.hot_pages", "nvn.mirror.evictions", "nvn.mirror.evicted_mb", "nvn.mirror.spare_mb"}) nxrt::gauge_unregister(n);
     }
 };
 MirrorGauges g_mirror_gauges;
@@ -1024,14 +1162,222 @@ void out_log();
 
 bool mirror_enabled() { return mirror_mode() != MirrorMode::Off; }
 
+// [nvn] mirror_spare (default on): one full-size chunk of device-local memory is kept made ahead on a worker thread, so the render thread
+// takes it instead of allocating (a new 64 MiB chunk took it 20-50 ms, mostly waits in the driver's allocation path, at area arrivals,
+// s2-default). Made after the first chunk, only while the copies' budget leaves room for it; another one is made when it is taken.
+constexpr VkBufferUsageFlags kMirrorUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+struct SpareChunk {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread th;
+    gfx::Buffer buf;
+    bool want = false, stop = false, failed = false;
+};
+SpareChunk g_spare;
+std::atomic<uint64_t> g_spare_taken{0};
+
+void spare_loop() {
+    std::unique_lock<std::mutex> lk(g_spare.mu);
+    for (;;) {
+        g_spare.cv.wait(lk, [] { return g_spare.stop || (g_spare.want && !g_spare.buf.buffer); });
+        if (g_spare.stop) return;
+        g_spare.want = false;
+        lk.unlock();
+        gfx::Buffer b;
+        const bool ok = device().create_buffer(kChunkBytes, kMirrorUsage, gfx::MemoryUse::GpuOnly, &b, "nvn pool mirror (made ahead)") == VK_SUCCESS;
+        lk.lock();
+        if (ok && !g_spare.stop) {
+            g_spare.buf = b;
+            g_st_spare_bytes.store(static_cast<int64_t>(b.size), std::memory_order_relaxed);
+        }
+        else {
+            if (ok) device().destroy_buffer(b);
+            g_spare.failed = !ok;            // out of video memory: no more spares this session
+            if (!ok) return;
+        }
+    }
+}
+
+// Render thread: the spare chunk if one is ready (and another is asked for); asks for one either way while the budget has room for two more.
+gfx::Buffer spare_take(uint64_t budget_left) {
+    static const bool on = config_get_bool("nvn", "mirror_spare", true);
+    gfx::Buffer got;
+    if (!on) return got;
+    std::lock_guard<std::mutex> lk(g_spare.mu);
+    if (g_spare.failed || g_spare.stop) return got;
+    if (g_spare.buf.buffer) {
+        got = g_spare.buf;
+        g_spare.buf = gfx::Buffer{};
+        g_st_spare_bytes.store(0, std::memory_order_relaxed);
+        g_spare_taken.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (budget_left >= 2 * kChunkBytes) {
+        if (!g_spare.th.joinable()) g_spare.th = std::thread(spare_loop);
+        g_spare.want = true;
+        g_spare.cv.notify_one();
+    }
+    return got;
+}
+
+void spare_shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(g_spare.mu);
+        g_spare.stop = true;
+    }
+    g_spare.cv.notify_all();
+    if (g_spare.th.joinable()) g_spare.th.join();
+    std::lock_guard<std::mutex> lk(g_spare.mu);
+    if (g_spare.buf.buffer) device().destroy_buffer(g_spare.buf);
+    g_spare.buf = gfx::Buffer{};
+    g_st_spare_bytes.store(0, std::memory_order_relaxed);
+    g_spare.stop = g_spare.want = g_spare.failed = false;   // a later back end (tests) starts clean
+}
+
 // The chunk of the copy that holds page `page`, made now if it is not yet (null: over the budget or out of video memory).
+// [nvn] pool_mirror_evict_idle_s (default 0: off; FEFW-recomp ebdb5a1 uses 30): a chunk of a pool copy that no draw or dispatch has asked
+// for in this many seconds may be given back, the longest unused first, when the copies near the video memory budget
+// (pool_mirror_pressure_percent) or their cap (pool_mirror_mb). The game keeps the pools of every scene it loaded (#49), so the copies of
+// old scenes otherwise keep video memory that a new scene's pools then cannot get (they are read over PCIe). An evicted chunk's pages are
+// read from the pool again, and the chunk is made again when a draw wants a page in it. Never a chunk asked for in the last 5 s, nor one
+// holding a compute result newer than the pool. Render thread.
+// auto: 30 s with memory limits scaled to the PC (16 GB of RAM or an 8 GB card and less), else 0 (off).
+uint32_t evict_idle_ms() {
+    static const uint32_t ms = [] {
+        const std::string v = config_get_str("nvn", "pool_mirror_evict_idle_s", "auto");
+        const int64_t s = (v == "auto" || v.empty()) ? (mem::limits_scaled() ? 30 : 0) : config_get_int("nvn", "pool_mirror_evict_idle_s", 0);
+        return static_cast<uint32_t>(std::clamp<int64_t>(s, 0, 86400) * 1000);
+    }();
+    return ms;
+}
+// [nvn] pool_mirror_trim_idle_s (auto: 120 with memory limits scaled, else 0 = off): a chunk no draw or dispatch asked for in this many seconds
+// is given back whatever the pressure, checked every 5 s. Without it the copies of every scene the game keeps stay until video memory nears
+// the budget (#155, #162), so the copies follow what the game draws rather than everything it ever loaded.
+uint32_t trim_idle_ms() {
+    static const uint32_t ms = [] {
+        const std::string v = config_get_str("nvn", "pool_mirror_trim_idle_s", "auto");
+        const int64_t s = (v == "auto" || v.empty()) ? (mem::limits_scaled() ? 120 : 0) : config_get_int("nvn", "pool_mirror_trim_idle_s", 0);
+        const uint32_t r = static_cast<uint32_t>(std::clamp<int64_t>(s, 0, 86400) * 1000);
+        NXLOG_I(kTag, "pool copies: idle chunks given back after %u s under pressure, %u s always ([nvn] pool_mirror_evict_idle_s, pool_mirror_trim_idle_s%s)",
+                evict_idle_ms() / 1000u, r / 1000u, mem::limits_scaled() ? "; limits scaled" : "");
+        return r;
+    }();
+    return ms;
+}
+uint32_t g_trim_checked = 0;
+uint32_t g_mirror_clock = 1;                     // mirror_clock_ms() at the start of the submission being recorded
+uint32_t g_evict_checked = 0, g_evict_tried = 0;  // last proactive check (mirror_begin_submit) / on-demand try (mirror_chunk)
+uint64_t g_evict_credit = 0;                     // bytes freed under pressure that new chunks of the same burst may take
+uint32_t mirror_clock_ms() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) | 1u;
+}
+bool any_new(const Mirror& m, uint64_t first, uint64_t end) {
+    for (uint64_t w = first >> 6; w <= (end - 1) >> 6; ++w)
+        if (m.gpu_new[static_cast<size_t>(w)].load(std::memory_order_acquire)) return true;   // word granular: conservative
+    return false;
+}
+uint64_t mirror_evict_idle(uint64_t want, uint32_t idle_ms, const char* why) {
+    if (!want || g_mirrors.empty()) return 0;
+    const uint32_t floor_ms = std::max<uint32_t>(idle_ms, 5000u);
+    const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+    struct Cand { uint32_t age; Mirror* m; size_t ci; };
+    static std::vector<Cand> cands;
+    cands.clear();
+    for (Mirror* m : g_mirrors)
+        for (size_t ci = 0; ci < m->chunks.size(); ++ci) {
+            if (!m->chunks[ci].buffer || !m->chunk_used[ci]) continue;
+            const uint32_t age = g_mirror_clock - m->chunk_used[ci];
+            if (age < floor_ms || age >= 0x80000000u) continue;
+            const uint64_t p0 = ci * chunk_pages, p1 = std::min<uint64_t>(m->npages, p0 + chunk_pages);
+            if (p0 < p1 && any_new(*m, p0, p1)) continue;
+            if (out_uses_mirror_chunk(m->chunks[ci].buffer)) continue;
+            cands.push_back({age, m, ci});
+        }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.age > b.age; });
+    uint64_t freed = 0;
+    int n = 0;
+    for (const Cand& cd : cands) {
+        if (freed >= want) break;
+        Mirror& m = *cd.m;
+        gfx::Buffer old = m.chunks[cd.ci];
+        m.chunks[cd.ci] = gfx::Buffer{};
+        m.chunk_used[cd.ci] = 0;
+        forget_buffer_views(old.buffer);       // compute texel buffers bound to the copy
+        const uint64_t p0 = cd.ci * chunk_pages, p1 = std::min<uint64_t>(m.npages, p0 + chunk_pages);
+        if (p0 < p1) {
+            mem::ww::invalidate(m.ww, p0, p1 - p0);   // read from the pool again; still armed, so the next copy re-validates them
+            for (uint64_t p = p0; p < p1; ++p) {
+                bit_put(m.want, p, false);
+                bit_put(m.tv, p, false);
+                bit_put(m.used, p, false);
+                bit_put(m.gpu_inv, p, false);
+                m.copied_at[static_cast<size_t>(p)] = 0;
+                m.sig[static_cast<size_t>(p)] = 0;
+            }
+        }
+        g_mirror_bytes -= std::min<uint64_t>(g_mirror_bytes, old.size);
+        freed += old.size;
+        ++n;
+        defer_destroy_vk([old]() mutable { device().destroy_buffer(old); });   // submissions in flight may still read it
+    }
+    if (n) {
+        g_st_live_bytes.store(static_cast<int64_t>(g_mirror_bytes), std::memory_order_relaxed);
+        g_st_evictions.fetch_add(n, std::memory_order_relaxed);
+        g_st_evicted_bytes.fetch_add(static_cast<int64_t>(freed), std::memory_order_relaxed);
+        static int logged = 0;
+        if (logged++ < 40 || logged % 50 == 0)
+            NXLOG_I(kTag, "pool copies: gave back %d idle chunk(s), %llu MiB (%s; unused for %u s or more; %llu MiB of copies left; video memory %d%%)",
+                    n, static_cast<unsigned long long>(freed >> 20), why, floor_ms / 1000u, static_cast<unsigned long long>(g_mirror_bytes >> 20),
+                    gfx::video_usage_percent());
+    }
+    return freed;
+}
+
+// Once a second at a submission start: idle chunks go back while video memory is within 5 points of pool_mirror_pressure_percent, or while
+// the copies are over 85% of their cap (down to 75%).
+void mirror_evict_tick() {
+    if (g_mirrors.empty()) return;
+    if (const uint32_t trim = trim_idle_ms()) {
+        const uint32_t since = g_mirror_clock - g_trim_checked;
+        if (!g_trim_checked || (since >= 5000u && since < 0x80000000u)) {
+            g_trim_checked = g_mirror_clock;
+            mirror_evict_idle(g_mirror_bytes, trim, "unused for long");
+        }
+    }
+    const uint32_t idle = evict_idle_ms();
+    if (!idle) return;
+    const uint32_t since = g_mirror_clock - g_evict_checked;
+    if (g_evict_checked && (since < 1000u || since >= 0x80000000u)) return;
+    g_evict_checked = g_mirror_clock;
+    static const int64_t press = std::clamp<int64_t>(config_get_int("nvn", "pool_mirror_pressure_percent", 85), 0, 100);
+    const int pct = press > 0 ? gfx::video_usage_percent() : -1;
+    const uint64_t cap = mirror_cap_bytes();
+    if (press > 0 && pct >= std::max<int64_t>(press - 5, 1)) {
+        g_evict_credit += mirror_evict_idle(4 * kChunkBytes, pct >= 90 ? std::min<uint32_t>(idle, 10000u) : idle, "near the video memory budget");
+        g_evict_credit = std::min<uint64_t>(g_evict_credit, 2 * kChunkBytes);   // freed room shows in the budget only once the frees run
+    } else {
+        g_evict_credit = 0;
+        if (cap && g_mirror_bytes > cap / 100 * 85) mirror_evict_idle(g_mirror_bytes - cap / 100 * 75, idle, "near the cap");
+    }
+}
+
 VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     const size_t ci = static_cast<size_t>(page * kPageBytes / kChunkBytes);
     if (ci >= m.chunks.size()) return VK_NULL_HANDLE;
     gfx::Buffer& c = m.chunks[ci];
+    m.chunk_used[ci] = g_mirror_clock;
     if (c.buffer) return c.buffer;
+    const uint32_t evict_ms = evict_idle_ms();
     const uint64_t budget = mirror_cap_bytes();
     const uint64_t bytes = std::min<uint64_t>(kChunkBytes, m.pool_bytes - ci * kChunkBytes);
+    // at most every 250 ms (every bind that wants a page of a missing chunk comes here)
+    auto may_try = [] { const uint32_t since = g_mirror_clock - g_evict_tried; return !g_evict_tried || (since >= 250u && since < 0x80000000u); };
+    if (g_mirror_bytes + bytes > budget && evict_ms && may_try()) {
+        g_evict_tried = g_mirror_clock;
+        mirror_evict_idle(bytes, std::min<uint32_t>(evict_ms, 10000u), "over the cap");
+    }
     if (g_mirror_bytes + bytes > budget) {
         static bool logged = false;
         if (!logged) { logged = true; NXLOG_I(kTag, "pool copies: the budget is used up (%llu MiB): further chunks stay in the pools", static_cast<unsigned long long>(g_mirror_bytes >> 20)); }
@@ -1045,7 +1391,17 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     if (press > 0) {
         const int pct = gfx::video_usage_percent();
         static bool refusing = false;
-        if (pct >= press) {
+        // pool_mirror_evict_idle_s: under 92%, idle chunks of older scenes are given back for this one (at most every 250 ms)
+        if (pct >= press && pct < 92 && evict_ms && g_evict_credit < bytes) {
+            if (may_try()) {
+                g_evict_tried = g_mirror_clock;
+                g_evict_credit += mirror_evict_idle(std::max<uint64_t>(bytes, kChunkBytes), std::min<uint32_t>(evict_ms, 10000u), "for a new chunk");
+                g_evict_credit = std::min<uint64_t>(g_evict_credit, 2 * kChunkBytes);
+            }
+        }
+        if (pct >= press && pct < 92 && evict_ms && g_evict_credit >= bytes) {
+            g_evict_credit -= bytes;                // freed room: this chunk takes it
+        } else if (pct >= press) {
             if (!refusing) {
                 refusing = true;
                 NXLOG_I(kTag, "pool copies: video memory at %d%% of the budget (over %lld%%): new chunks stay in the pools ([nvn] pool_mirror_pressure_percent; %llu MiB of copies)",
@@ -1055,12 +1411,20 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
         }
         refusing = false;
     }
+    if (!g_cap_chunks.take()) return VK_NULL_HANDLE;   // [nvn] mirror_chunks_per_present: a later present makes it
     // texel buffer and transfer source usage: compute dispatches bind the copy directly as storage and texel buffers, and their results go
     // back to the pool from it (nvn_replay.cpp, compute shadows)
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
-    if (device().create_buffer(bytes, usage, gfx::MemoryUse::GpuOnly, &c, "nvn pool mirror") != VK_SUCCESS) {
+    if (bytes == kChunkBytes) {
+        gfx::Buffer s = spare_take(budget - g_mirror_bytes - bytes);
+        if (s.buffer) {
+            c = s;
+            g_mirror_bytes += c.size;
+            g_st_chunk_bytes_made.fetch_add(c.size, std::memory_order_relaxed);
+            g_st_live_bytes.store(static_cast<int64_t>(g_mirror_bytes), std::memory_order_relaxed);
+            return c.buffer;
+        }
+    }
+    if (device().create_buffer(bytes, kMirrorUsage, gfx::MemoryUse::GpuOnly, &c, "nvn pool mirror") != VK_SUCCESS) {
         c = gfx::Buffer{};
         static bool logged = false;
         if (!logged) { logged = true; NXLOG_W(kTag, "a device-local chunk of %llu MiB could not be made: those pages stay in the pool", static_cast<unsigned long long>(bytes >> 20)); }
@@ -1100,6 +1464,13 @@ void storage_probe(uint64_t gpu_address, uint64_t size, bool vertex) {
     g_sto_bytes[s][row] += size;
 }
 
+// [nvn] resolve_read_lean (B1, default on: laptop A/B 2026-11-28 with B2): a bind served by the device-local copy skips the per-page page_valid check that only
+// counted hot-copy binds for the stats line (that count then stays 0). Read once.
+bool resolve_read_lean() {
+    static const bool on = config_get_bool("nvn", "resolve_read_lean", true);
+    return on;
+}
+
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
@@ -1122,9 +1493,13 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
         for (uint64_t p = first; p <= last; ++p) bit_put(m->used, p, true);
         if (hot_copy_on()) {
             const uint8_t sb = static_cast<uint8_t>(1u << std::min<uint32_t>(g_sub_idx, 7));
-            bool via_tv = false;
-            for (uint64_t p = first; p <= last; ++p) { if (m->sig[static_cast<size_t>(p)]) m->sig[static_cast<size_t>(p)] |= sb; via_tv |= !page_valid(*m, p); }
-            if (via_tv) ++g_hotcopy_binds;
+            if (resolve_read_lean()) {   // B1: the page_valid check per page only fed the hot-copy bind count of the stats line
+                for (uint64_t p = first; p <= last; ++p) if (m->sig[static_cast<size_t>(p)]) m->sig[static_cast<size_t>(p)] |= sb;
+            } else {
+                bool via_tv = false;
+                for (uint64_t p = first; p <= last; ++p) { if (m->sig[static_cast<size_t>(p)]) m->sig[static_cast<size_t>(p)] |= sb; via_tv |= !page_valid(*m, p); }
+                if (via_tv) ++g_hotcopy_binds;
+            }
         }
         g_st_dev_binds.fetch_add(1, std::memory_order_relaxed);
         g_use_dev[use]++;
@@ -1202,8 +1577,7 @@ void mirror_span_written(uint64_t gpu_address, uint64_t size) {
     }
 }
 
-bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes) {
-    if (bytes) *bytes = 0;
+bool mirror_range_hot(uint64_t gpu_address, uint64_t size) {
     if (!g_mirror_on || !size) return false;
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
@@ -1212,16 +1586,39 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
     if (!out.ok || !pg || !pg->mirror) return false;
     Mirror& m = *pg->mirror;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
+    if (last >= m.npages) return false;
+    const uint32_t now = presents_now();
+    for (uint64_t p = first; p <= last; ++p)
+        if (!page_valid(m, p) && m.hot_until[static_cast<size_t>(p)] > now) return true;
+    return false;
+}
+
+bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes, int* why, bool* barrier_done) {
+    int dummy = 0;
+    int& w = why ? *why : dummy;
+    w = kFillNone;
+    if (bytes) *bytes = 0;
+    if (!g_mirror_on || !size) { w = kFillOff; return false; }
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
+    if (!out.ok || !pg || !pg->mirror) { w = kFillNoMirror; return false; }
+    Mirror& m = *pg->mirror;
+    const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     const uint64_t chunk_pages = kChunkBytes / kPageBytes;
-    if (last >= m.npages || last - first + 1 > kMaxBindPages || first / chunk_pages != last / chunk_pages) return false;
+    if (last >= m.npages || last - first + 1 > kMaxBindPages || first / chunk_pages != last / chunk_pages) { w = kFillRange; return false; }
     const VkBuffer chunk = mirror_chunk(m, first);
-    if (!chunk) return false;
+    if (!chunk) { w = kFillNoChunk; return false; }
     uint64_t src_base = 0;
     const VkBuffer src = mirror_src(m, first, &src_base);
-    if (!src) return false;
+    if (!src) { w = kFillNoSource; return false; }
     const uint32_t now = presents_now();
     for (uint64_t p = first; p <= last; ++p)      // per-frame CPU data (hot) or pages with another view (banned) stay in the pool
-        if (!page_valid(m, p) && (m.hot_until[static_cast<size_t>(p)] > now || mem::ww::page_banned(m.ww, p))) return false;
+        if (!page_valid(m, p) && (m.hot_until[static_cast<size_t>(p)] > now || mem::ww::page_banned(m.ww, p))) {
+            w = m.hot_until[static_cast<size_t>(p)] > now ? kFillHot : kFillBanned;
+            return false;
+        }
     static std::vector<VkBufferCopy> copies;
     copies.clear();
     const uint64_t base = (first / chunk_pages) * kChunkBytes;
@@ -1242,11 +1639,20 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
             if (bytes) *bytes += (q - p) * kPageBytes;
         } else {
             ok = false;
+            w = kFillArm;
         }
         p = q;
     }
-    if (!copies.empty()) vkCmdCopyBuffer(cb, src, chunk, static_cast<uint32_t>(copies.size()), copies.data());
-    return ok && (range_valid(m, first, last - first + 1) || new_servable(m, first, last));
+    if (!copies.empty()) {
+        if (barrier_done && !*barrier_done) {      // earlier writes to these pages (any command) before the copies read them
+            memory_barrier(cb);
+            *barrier_done = true;
+        }
+        vkCmdCopyBuffer(cb, src, chunk, static_cast<uint32_t>(copies.size()), copies.data());
+    }
+    const bool done = ok && (range_valid(m, first, last - first + 1) || new_servable(m, first, last));
+    if (!done && w == kFillNone) w = kFillNotValid;
+    return done;
 }
 
 bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
@@ -1263,10 +1669,12 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     // word by word (page by page this was ~3.5 % of the render thread: draws note their storage buffers, MiBs each; notes/rt.md)
     const bool stale = mem::ww::any_valid(m.ww, first, last - first + 1);
     mem::ww::invalidate(m.ww, first, last - first + 1);
-    for (uint64_t p = first; p <= last; ++p) bit_put(m.gpu_inv, p, true);
+    const bool lean = mirror_lean_on();
+    if (!lean) for (uint64_t p = first; p <= last; ++p) bit_put(m.gpu_inv, p, true);
     for (uint64_t p = first; p <= last;) {
         const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (last + 1 - p));
         const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
+        if (lean) m.gpu_inv[static_cast<size_t>(p >> 6)] |= mask;
         m.want[static_cast<size_t>(p >> 6)] &= ~mask;
         m.tv[static_cast<size_t>(p >> 6)] &= ~mask;
         p += hi - lo;
@@ -1284,17 +1692,25 @@ void mirror_begin_submit(Frame& f, bool on) {
     }
     const uint32_t now = presents_now();
     log_summary(now);
+    g_mirror_clock = mirror_clock_ms();
+    mirror_evict_tick();
     ++g_want_fate[6];
     if (now != g_sub_last_present) { g_sub_last_present = now; g_sub_idx = 0; } else if (g_sub_idx < 255) ++g_sub_idx;
-    for (Mirror* mp0 : g_mirrors) {
-        for (uint32_t p : mp0->tv_list) bit_put(mp0->tv, p, false);
-        mp0->tv_list.clear();
-    }
+    const bool lean = mirror_lean_on();
+    if (!lean)
+        for (Mirror* mp0 : g_mirrors) {
+            for (uint32_t p : mp0->tv_list) bit_put(mp0->tv, p, false);
+            mp0->tv_list.clear();
+        }
     uint64_t budget = kCopyBudget;
     bool barrier_done = false;
     g_arm_spent_ns = 0;          // the arming budget is per submission (mirror_fill and mirror_span_written during recording count too)
     for (Mirror* mp : g_mirrors) {
         Mirror& m = *mp;
+        if (lean && !m.tv_list.empty()) {     // one pass over the mirrors instead of two: a mirror's tv bits are its own
+            for (uint32_t p : m.tv_list) bit_put(m.tv, p, false);
+            m.tv_list.clear();
+        }
         absorb_writes(m, now);
         if (hot_copy_on() && !m.sig_pages.empty()) {
             // hot pages that earlier submissions at this position of the frame read from host memory: a snapshot copy for this submission
@@ -1304,6 +1720,7 @@ void mirror_begin_submit(Frame& f, bool on) {
             size_t keep = 0;
             for (uint32_t p : m.sig_pages) {
                 if (!m.sig[p]) continue;
+                if (lean && m.hot_until[p] <= now && now - m.hot_until[p] > kSigAge) { m.sig[p] = 0; continue; }   // not hot for a while: off the list
                 m.sig_pages[keep++] = p;
                 if (!(m.sig[p] & sb) || page_valid(m, p) || new_get(m, p) || m.hot_until[p] <= now || mem::ww::page_banned(m.ww, p)) continue;
                 cand.push_back(p);
@@ -1469,6 +1886,13 @@ std::atomic<size_t> g_out_n{0};
 std::atomic<uint64_t> g_out_lo{UINT64_MAX}, g_out_hi{0};   // address bounds of the entries (render thread; a quick filter)
 
 // An entry copies into b (a pool import, or a copy buffer standing in for one: retry_imports keeps that one while this holds).
+bool out_uses_mirror_chunk(VkBuffer b) {
+    if (!b || !g_out_n.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    for (const OutEntry& e : g_out)
+        if (e.mbuf == b) return true;
+    return false;
+}
 bool out_uses_buffer(VkBuffer b) {
     if (!b || !g_out_n.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lk(g_out_mu);
@@ -1496,6 +1920,7 @@ void out_grew(uint64_t addr, uint64_t size) {
 std::atomic<uint64_t> g_ob_end{0}, g_ob_gpu{0}, g_ob_fault{0}, g_ob_inval{0};
 std::atomic<uint64_t> g_why_bytes[kOutWhyCount], g_why_n[kOutWhyCount];   // GPU-reader copy-backs by reason
 std::atomic<uint64_t> g_on_fault{0}, g_on_inval{0}, g_on_deferred{0}, g_on_eager_read{0}, g_on_eager_noguard{0}, g_on_gpu_flush{0};
+std::atomic<uint64_t> g_on_eager_small{0}, g_fault_us{0}, g_fault_us_max{0};   // compute_out_fault_eager; time in out_fetch for a guard fault
 
 // A word (64 pages) at a time: page by page, one locked RMW each, it was ~6 % of the render thread in Dagsion crowds (out_add on every
 // draw binding a storage buffer of hundreds of pages). A word already in the wanted state is left alone (no RMW, no cache-line write).
@@ -1625,6 +2050,17 @@ bool out_lazy() {
 }
 
 bool out_any() { return g_out_n.load(std::memory_order_acquire) != 0; }
+
+// [nvn] compute_out_fault_eager (default on): a guard fault marks every page of the held results it hit as CPU-read (not only the page
+// touched), and once a pool has taken two guard faults its small results (64 KiB or less) go back at the end of their submission instead of
+// being held. A fault waits for the GPU on the game's thread (up to a frame) and records its own submission. fefw-recomp #119 (metrist38):
+// Dagsion's guard faults 47 -> 0, each 10-11 ms. Large results stay held: the GPU reads most of them and the CPU never does.
+bool out_fault_eager() {
+    static const bool on = config_get_bool("nvn", "compute_out_fault_eager", true);
+    return on;
+}
+constexpr VkDeviceSize kEagerSmall = 64 << 10;
+constexpr uint32_t kEagerFaults = 2;
 
 uint64_t out_bytes_total() {
     return g_ob_end.load(std::memory_order_relaxed) + g_ob_gpu.load(std::memory_order_relaxed) + g_ob_fault.load(std::memory_order_relaxed) +
@@ -1827,6 +2263,10 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial) {
             if (!e.pending) continue;
             bool hold = out_lazy() && e.m && e.m->ww;
             if (hold && bits_any(e.m->cpu_read.get(), e.first, e.last)) { hold = false; g_on_eager_read.fetch_add(1, std::memory_order_relaxed); }
+            else if (hold && out_fault_eager() && e.size <= kEagerSmall && e.m->cpu_faults.load(std::memory_order_relaxed) >= kEagerFaults) {
+                hold = false;
+                g_on_eager_small.fetch_add(1, std::memory_order_relaxed);
+            }
             else if (hold && !e.guarded && !mem::ww::guard(e.m->ww, e.first, e.last - e.first + 1)) { hold = false; g_on_eager_noguard.fetch_add(1, std::memory_order_relaxed); }
             if (hold) {
                 e.guarded = true;
@@ -1873,6 +2313,17 @@ void out_retire() {
 
 void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
     if (!size || (!by_fault && !out_lazy())) return;
+    struct FaultTimer {      // a guard fault's cost on the faulting thread (the 10 s line)
+        bool on;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~FaultTimer() {
+            if (!on) return;
+            const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+            g_fault_us.fetch_add(us, std::memory_order_relaxed);
+            uint64_t mx = g_fault_us_max.load(std::memory_order_relaxed);
+            while (us > mx && !g_fault_us_max.compare_exchange_weak(mx, us, std::memory_order_relaxed)) {}
+        }
+    } timer{by_fault};
     const uint64_t lo = addr & ~(kPageBytes - 1), hi = (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
     std::unique_lock<std::mutex> lk(g_out_mu);
     const OutChanged changed;
@@ -1899,6 +2350,17 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
             else { copy.push_back(i); need = std::max(need, e.serial); }
         }
         if (idx.empty()) return;
+        if (by_fault && waits == 0 && out_fault_eager()) {
+            // the whole of each result hit is CPU-read: its later results there go back at once, wherever the CPU reads them next
+            std::vector<Mirror*> hit;
+            for (size_t i : idx) {
+                const OutEntry& e = g_out[i];
+                if (!e.m) continue;
+                bits_set(e.m->cpu_read.get(), e.first, e.last, true);
+                if (std::find(hit.begin(), hit.end(), e.m) == hit.end()) hit.push_back(e.m);
+            }
+            for (Mirror* m : hit) m->cpu_faults.fetch_add(1, std::memory_order_relaxed);
+        }
         if (need && !serial_done(need) && !(rt && need >= cur) && waits < 8) {
             lk.unlock();
             if (!wait_serial(need, 5ull * 1000 * 1000 * 1000)) NXLOG_W(kTag, "compute out: waited 5 s for submission %llu to read its result", static_cast<unsigned long long>(need));
@@ -1950,7 +2412,7 @@ void out_reset() {
 // One line every 10 s: what went back to game memory and why, and what the copies hold.
 void out_log() {
     static auto last = std::chrono::steady_clock::now();
-    static uint64_t p_end = 0, p_gpu = 0, p_fault = 0, p_inval = 0, pn_fault = 0, pn_inval = 0, pn_def = 0, pn_read = 0, pn_ng = 0, pn_gf = 0, p_gfaults = 0;
+    static uint64_t p_end = 0, p_gpu = 0, p_fault = 0, p_inval = 0, pn_fault = 0, pn_inval = 0, pn_def = 0, pn_read = 0, pn_ng = 0, pn_gf = 0, p_gfaults = 0, p_fault_us = 0, pn_small = 0;
     const auto now = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(now - last).count();
     if (secs < 10.0) return;
@@ -1967,12 +2429,16 @@ void out_log() {
             if (e.guarded && !e.flushed) { ++held; held_bytes += e.size; }
     }
     NXLOG_I(kTag, "compute out (%s): copied back %.0f KB/s over %.1f s (end of submission %llu KiB, for GPU readers %llu KiB in %llu flushes, on demand: "
-            "CPU touches %llu KiB in %llu copies, invalidates %llu KiB in %llu copies; guard faults %llu); held in the copy %zu results, %llu KiB "
-            "(held %llu, sent back at once %llu: CPU-read pages, %llu: not guardable)",
+            "CPU touches %llu KiB in %llu copies (%.1f ms on the faulting threads, longest %.1f), invalidates %llu KiB in %llu copies; guard faults %llu); "
+            "held in the copy %zu results, %llu KiB (held %llu, sent back at once %llu: CPU-read pages, %llu: small results of a pool the CPU "
+            "faulted on, %llu: not guardable)",
             out_lazy() ? "lazy" : "always", total / 1000.0 / secs, secs, (unsigned long long)page_size_kb(end - p_end), (unsigned long long)page_size_kb(gpu - p_gpu),
             (unsigned long long)(ngf - pn_gf), (unsigned long long)page_size_kb(fault - p_fault), (unsigned long long)(nf - pn_fault),
-            (unsigned long long)page_size_kb(inval - p_inval), (unsigned long long)(ni - pn_inval), (unsigned long long)(gfaults - p_gfaults), held,
-            (unsigned long long)(held_bytes >> 10), (unsigned long long)(nd - pn_def), (unsigned long long)(nr - pn_read), (unsigned long long)(ng - pn_ng));
+            (g_fault_us.load() - p_fault_us) / 1000.0, g_fault_us_max.exchange(0) / 1000.0, (unsigned long long)page_size_kb(inval - p_inval), (unsigned long long)(ni - pn_inval), (unsigned long long)(gfaults - p_gfaults), held,
+            (unsigned long long)(held_bytes >> 10), (unsigned long long)(nd - pn_def), (unsigned long long)(nr - pn_read), (unsigned long long)(g_on_eager_small.load() - pn_small),
+            (unsigned long long)(ng - pn_ng));
+    p_fault_us = g_fault_us.load();
+    pn_small = g_on_eager_small.load();
     static uint64_t pw_b[kOutWhyCount] = {}, pw_n[kOutWhyCount] = {};
     static const char* const kWhyName[kOutWhyCount] = {"reader", "submit end", "copies off", "dispatch", "draw vertex/index/uniform", "draw storage/xfb",
                                                        "indirect", "buffer write", "buffer read", "texture upload", "event", "other"};
@@ -2014,9 +2480,11 @@ void log_import_census(const char* why) {
         std::lock_guard<std::mutex> lk(g_slabs_mu);
         for (const auto& kv : g_slabs) slabs += kv.second.expired() ? 0 : 1;
     }
-    NXLOG_I("nvn.census", "%s: pool imports: %llu pools; host imports %.0f MiB, in shared 16 MiB slabs %.0f MiB (%zu slabs); copy buffers %.0f MiB; "
-            "not imported %.0f MiB; mirrors %llu, %.0f MiB of video memory",
-            why, static_cast<unsigned long long>(pools), imported / 1048576.0, shared / 1048576.0, slabs, copies / 1048576.0, failed / 1048576.0,
+    const double pinned = static_cast<double>(slabs) * static_cast<double>(slab_bytes()) / 1048576.0;
+    NXLOG_I("nvn.census", "%s: pool imports: %llu pools; host imports %.0f MiB, in shared %llu MiB slabs %.0f MiB (%zu slabs, %.0f MiB of RAM pinned); "
+            "copy buffers %.0f MiB; not imported %.0f MiB; mirrors %llu, %.0f MiB of video memory",
+            why, static_cast<unsigned long long>(pools), imported / 1048576.0, static_cast<unsigned long long>(slab_bytes() >> 20), shared / 1048576.0,
+            slabs, pinned, copies / 1048576.0, failed / 1048576.0,
             static_cast<unsigned long long>(mirrors), g_mirror_bytes / 1048576.0);
 }
 

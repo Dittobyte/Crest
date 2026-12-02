@@ -499,12 +499,20 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 s->audio.device = v.empty() ? "default" : v;
                 return true;
             }
+            if (k == "channels") {
+                const std::string w = lower(v);
+                if (w == "stereo" || w == "2") { s->audio.channels = 2; return true; }
+                if (w == "5.1" || w == "surround" || w == "6") { s->audio.channels = 6; return true; }
+                *msg = k + " must be 2 (stereo) or 6 (5.1 surround), got '" + v + "'";
+                return false;
+            }
             break;
         case Sec::Hdr: {
             extras::HdrSettings& h = s->extras.hdr;
             if (k == "mode") {
                 int i = 0;
-                if (!pick_word(k, v, kHdrModeWords, &i, msg)) return false;
+                // "game" (a 0.3.0 test build's word for the game's own HDR picture) is Native now
+                if (!pick_word(k, lower(v) == "game" ? std::string("native") : v, kHdrModeWords, &i, msg)) return false;
                 h.mode = static_cast<extras::HdrMode>(i);
                 return true;
             }
@@ -534,6 +542,17 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 return true;
             }
             if (k == "sharpness") return set_real(0.0, 1.0, &u.sharpness);
+            if (k == "dlss_preset") {   // default, e, f, j, k, l, m
+                std::string w = v;
+                for (char& c : w) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const int pr = extras::dlss_preset_from_word(w);
+                if (pr < 0) {
+                    if (msg) *msg = "dlss_preset: default, e, f, j, k, l or m";
+                    return false;
+                }
+                u.dlss_preset = pr;
+                return true;
+            }
             if (k == "fsr_dll") {   // a path: kept as written
                 u.fsr_dll = v;
                 return true;
@@ -720,7 +739,15 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
             line = strip_inline_comment(line);
         }
 
-        if (line[0] == '[') {
+        // In a bindings section the left-bracket key ("[") is a real binding, as ";" above: a line whose key before the last '=' parses
+        // as an input is not a section header (a header has no '='). Technique from fefw-recomp #101 (metrist38).
+        bool bracket_binding = false;
+        if (line[0] == '[' && sec == Sec::Bindings) {
+            const size_t eq = line.rfind('=');
+            InputId probe;
+            bracket_binding = eq != kNpos && parse_input(trim(line.substr(0, eq)), &probe);
+        }
+        if (line[0] == '[' && !bracket_binding) {
             if (line.back() != ']') {
                 bail(i, "section header without ']'");
                 return false;
@@ -955,6 +982,7 @@ std::string format_settings(const Settings& s) {
     kv("volume", num_exact(s.audio.volume));
     kv("mute_unfocused", flag(s.audio.mute_unfocused));
     kv("device", s.audio.device.empty() ? std::string("default") : s.audio.device);
+    kv("channels", s.audio.channels == 6 ? std::string("6") : std::string("2"));
 
     o += "\n[hdr]\n";
     kv("mode", kHdrModeWords[static_cast<int>(s.extras.hdr.mode)]);
@@ -967,6 +995,7 @@ std::string format_settings(const Settings& s) {
     kv("mode", kUpscaleWords[static_cast<int>(s.extras.upscale.mode)]);
     kv("quality", kUpscaleQualityWords[static_cast<int>(s.extras.upscale.quality)]);
     kv("sharpness", num_exact(s.extras.upscale.sharpness));
+    kv("dlss_preset", extras::dlss_preset_word(s.extras.upscale.dlss_preset));
     kv("scene_scale", std::to_string(s.extras.upscale.scene_scale));
     kv("fsr_dll", s.extras.upscale.fsr_dll);
     kv("dlss_dll", s.extras.upscale.dlss_dll);

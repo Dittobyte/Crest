@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packs the player zip: no game code or data in it. The player's PC lifts and links fefw.exe from their own dump (tools/build/fefw_build.py,
+# Packs the player zip: no game code or data in it. The player's PC lifts and links ObeliskChamber.exe from their own dump (tools/build/fefw_build.py,
 # the bundled Zig and Python), so players install nothing else.
 #
 #   pwsh game-build\scripts\make-release.ps1 -Version 0.1.0
 #
 # Inputs, built beforehand from this checkout:
-#   fefw_rt.dll + fefw_rt.lib   pwsh game-build\scripts\build_fefw.ps1 -Target fefw_rt -BuildDir build\rtdll -CMakeArgs "-DFEFW_RT_DLL=ON"
-#   fefw-launcher.exe           built here (npm, Rust) with the build machine's paths remapped, unless -Launcher names one
+#   fefw_rt.dll + fefw_rt.lib   pwsh game-build\scripts\build_fefw.ps1 -Target fefw_rt -BuildDir build\rtdll -CMakeArgs "-DFEFW_RT_DLL=ON -DNXRT_DAV1D_ASM=ON"
+#                               (NASM 2.14+ on PATH: the movie decoder's assembly; docs/BUILDING.md)
+#   ObeliskChamber-launcher.exe           built here (npm, Rust) with the build machine's paths remapped, unless -Launcher names one
 #   the shader translator       staged Ryujinx sources (tools\shaders\scripts\setup_ryujinx.ps1); this script runs dotnet publish
 # Third-party payload, downloaded into the cache folder from the official sites: Zig (checked against ziglang.org's sha256), the Python
 # embeddable package, and the wheels of capstone, lz4, zbic and zstandard (pip, for CPython 3.13 win_amd64).
@@ -26,9 +27,9 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (-not $Out) { $Out = Join-Path $root 'work\release' }
 if (-not $RtDir) { $RtDir = Join-Path $root 'game-build\fefw\build\rtdll' }
 $buildLauncher = -not $Launcher
-if (-not $Launcher) { $Launcher = Join-Path $root 'launcher\src-tauri\target\release\fefw-launcher.exe' }
+if (-not $Launcher) { $Launcher = Join-Path $root 'launcher\src-tauri\target\release\ObeliskChamber-launcher.exe' }
 $cache = Join-Path $Out 'cache'
-$name = "fefw-recomp-$Version"
+$name = "ObeliskChamber-$Version"
 $stage = Join-Path $Out 'stage'
 $pkg = Join-Path $stage $name
 New-Item -ItemType Directory -Force $cache | Out-Null
@@ -72,6 +73,34 @@ Need "$root\runtime\third_party\renhdrum\renhdrum.dll" 'renhdrum.dll (runtime\th
 if (Select-String -Path (Join-Path $RtDir 'fefw_rt.dll') -SimpleMatch 'NXRT_ASTC2BC7=OFF' -Quiet) {
     throw "fefw_rt.dll was built without the ASTC transcoder (NXRT_ASTC2BC7=OFF): reconfigure with -DNXRT_ASTC2BC7=ON"
 }
+# The movie decoder without its assembly (no NASM at build time) is too slow for the 1440p movies: the pictures fall behind and the sound
+# drops out, then plays out of step. Refuse to package it.
+if (Select-String -Path (Join-Path $RtDir 'fefw_rt.dll') -SimpleMatch 'NXRT_DAV1D_ASM=OFF' -Quiet) {
+    throw "fefw_rt.dll was built without dav1d's assembly (NXRT_DAV1D_ASM=OFF): install NASM 2.14+ and reconfigure with -DNXRT_DAV1D_ASM=ON"
+}
+# The runtime profile the DLL was built with (CMake writes rt_profile.txt next to it) against the source it was trained on (its stamp,
+# tools/perf/pgo_stamp.py): a profile from older runtime code still helps the functions that did not change, so this only warns.
+$rtProfile = Join-Path $RtDir 'rt_profile.txt'
+if (-not (Test-Path $rtProfile)) {
+    Write-Warning "fefw_rt.dll was built without a runtime profile (docs/PGO.md, 'A release runtime')"
+} else {
+    $prof = (Get-Content $rtProfile -TotalCount 1).Trim()
+    $stampFile = "$prof.stamp.txt"
+    if (-not (Test-Path $stampFile)) {
+        Write-Warning "the runtime profile $prof has no stamp: run python tools\perf\pgo_stamp.py `"$prof`" after recording, so its age can be checked"
+    } else {
+        $stamp = @{}
+        foreach ($line in Get-Content $stampFile) { if ($line -match '^(\w+)=(.*)$') { $stamp[$Matches[1]] = $Matches[2] } }
+        $now = (git -C $root rev-parse HEAD:runtime).Trim()
+        if ($stamp['runtime_tree'] -and $stamp['runtime_tree'] -ne $now) {
+            $diff = (git -C $root diff --shortstat $stamp['runtime_tree'] $now) -join ' '
+            Write-Warning "the runtime profile was recorded on older runtime code (commit $($stamp['commit']), $($stamp['written'])); runtime/ has changed since: $diff. Changed functions lose their profile; record it again if much of the render code changed."
+        } else {
+            Write-Host "runtime profile $prof matches the runtime source (recorded $($stamp['written']))"
+        }
+        if ($stamp['dirty'] -eq '1') { Write-Warning "the runtime profile was recorded with uncommitted changes in runtime/" }
+    }
+}
 if ($buildLauncher) {
     # Rust keeps source paths for panic messages: map the user profile (cargo registry, rustup) and the checkout to neutral names
     $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$root=."
@@ -82,7 +111,7 @@ if ($buildLauncher) {
         npm run tauri build -- --no-bundle; if ($LASTEXITCODE) { throw 'launcher build failed' }
     } finally { Pop-Location; Remove-Item Env:RUSTFLAGS }
 }
-Need $Launcher 'fefw-launcher.exe'
+Need $Launcher 'ObeliskChamber-launcher.exe'
 
 # --- built from this checkout
 # --- the haptics engine (MIT OR Apache-2.0, so it can ship, unlike the Streamline and FidelityFX DLLs). src/gfx/haptic.cpp
@@ -95,18 +124,34 @@ Put "$root\runtime\third_party\renhdrum\SHA256SUMS" 'licenses\RenHDrum.SHA256SUM
 Put (Join-Path $RtDir 'fefw_rt.dll') 'fefw_rt.dll'
 Put (Join-Path $RtDir 'fonts\DejaVuSans.ttf') 'fonts\DejaVuSans.ttf'
 Get-ChildItem $RtDir -Filter 'astcdec-*-shared.dll' -ErrorAction SilentlyContinue | ForEach-Object { Put $_.FullName $_.Name }
-Put $Launcher 'fefw-launcher.exe'
+Put $Launcher 'ObeliskChamber-launcher.exe'
 Put (Join-Path $RtDir 'fefw_rt.lib') 'tools\build\sdk\fefw_rt.lib'
-foreach ($f in 'fefw_rt_api.h', 'fefw_stub.cpp', 'fefw_fma.c') { Put "$root\game-build\fefw\src\$f" "tools\build\sdk\$f" }
+foreach ($f in 'fefw_rt_api.h', 'fefw_stub.cpp', 'fefw_fma.c', 'fefw_hle.cpp') { Put "$root\game-build\fefw\src\$f" "tools\build\sdk\$f" }
 foreach ($f in 'fefw.rc', 'fefw.manifest', 'fefw.ico') { Put "$root\game-build\fefw\res\$f" "tools\build\sdk\$f" }
+Mirror "$root\game-build\fefw\third_party\zstd" 'tools\build\sdk\zstd'
 foreach ($f in 'fefw_build.py', 'dump_hashes.json') { Put "$root\game-build\release\$f" "tools\build\$f" }
 Put "$root\tools\nso\nso_unpack.py" 'tools\build\nso_unpack.py'
 Put "$root\recomp\LICENSE" 'tools\build\recomp\LICENSE'
 Mirror "$root\recomp\nxrecomp" 'tools\build\recomp\nxrecomp' @('*__pycache__*', '*.pyc')
 Mirror "$root\recomp\include\nxrecomp" 'tools\build\recomp\include\nxrecomp'
-foreach ($f in 'CMakeLists.txt', 'config.py', 'main.sites') { Put "$root\recomp\games\fefw\$f" "tools\build\recomp\games\fefw\$f" }
+foreach ($f in 'CMakeLists.txt', 'config.py', 'main.sites', 'hot.txt', 'inline.txt') { Put "$root\recomp\games\fefw\$f" "tools\build\recomp\games\fefw\$f" }
 Put "$root\tools\shaders\ampere\extract_corpus.py" 'tools\shaders\extract_corpus.py'
+# Set up's lighting shader step (made for every player): the tool, and spirv-cross and glslang from the Vulkan SDK on this PC.
+# The step can't run without the two programs, so a package is not made without them.
+Put "$root\tools\shaders\lighting_edit.py" 'tools\shaders\lighting_edit.py'
+$sdkBin = if ($env:VULKAN_SDK) { Join-Path $env:VULKAN_SDK 'Bin' } else { '' }
+$glslang = if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'glslang.exe'))) { 'glslang.exe' } elseif ($sdkBin -and (Test-Path (Join-Path $sdkBin 'glslangValidator.exe'))) { 'glslangValidator.exe' } else { '' }
+if ($sdkBin -and (Test-Path (Join-Path $sdkBin 'spirv-cross.exe')) -and $glslang) {
+    Put (Join-Path $sdkBin 'spirv-cross.exe') 'tools\shaders\bin\spirv-cross.exe'
+    Put (Join-Path $sdkBin $glslang) "tools\shaders\bin\$glslang"
+    Put "$root\tools\shaders\licenses\LICENSE.SPIRV-Cross.Apache-2.0" 'licenses\LICENSE.SPIRV-Cross.Apache-2.0.txt'
+    Put "$root\tools\shaders\licenses\LICENSE.glslang.txt" 'licenses\LICENSE.glslang.txt'
+} else {
+    throw "VULKAN_SDK has no Bin\spirv-cross.exe and Bin\glslang.exe: Set up's lighting shader step needs them in the package. Install the Vulkan SDK (or set VULKAN_SDK) and make the package again."
+}
 (Get-Content -Raw "$root\game-build\release\README.txt").Replace('@VERSION@', $Version) | Set-Content -NoNewline (Join-Path $pkg 'README.txt')
+# RecompLauncher reads it from the top of the zip, next to the programs (recomplauncher.json in the checkout; its docs/DEVELOPERS.md)
+Put "$root\recomplauncher.json" 'recomplauncher.json'
 Put "$root\LICENSE" 'LICENSE.txt'
 Put "$root\LEGAL.md" 'LEGAL.txt'
 Put "$root\game-build\release\BUNDLED_TOOLS.txt" 'licenses\BUNDLED_TOOLS.txt'
@@ -124,6 +169,9 @@ $harness = Join-Path $Out 'harness'
 # Always rebuild: reusing Out/harness can silently ship an older translator after
 # the launcher invalidates the player's shader cache for a new translator version.
 Need "$root\tools\shaders\third_party\ryubing" 'staged Ryujinx sources (tools\shaders\scripts\setup_ryujinx.ps1)'
+# MSBuild reads environment variables as properties: a VERSION variable from the calling window (a release bat's "set VERSION=0.3.1t")
+# becomes the projects' $(Version), and a version NuGet cannot parse makes the restore fail with no message (MSB4181, 2026-11-19).
+foreach ($v in 'VERSION', 'VersionPrefix', 'VersionSuffix', 'PackageVersion') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 dotnet publish "$root\tools\shaders\harness\SpirvHarness.csproj" -c Release -r win-x64 --self-contained true -o $harness `
     -p:DebugType=none -p:DebugSymbols=false -p:Deterministic=true "-p:PathMap=$root=."
 if ($LASTEXITCODE) { throw 'dotnet publish failed' }
@@ -162,7 +210,7 @@ function Magic([IO.FileInfo]$f) {
 $bad = Get-ChildItem $pkg -Recurse -Force | Where-Object {
     $rel = $_.FullName.Substring($pkg.Length + 1)
     $_.Name -match '\.(nso|nro|nca|nsp|xci|nup|nsz|xcz|spv|keys|sav)$' -or
-    $_.Name -in 'exefs', 'romfs', 'shader_cache', 'save', 'saves', 'fefw.exe', 'fefw.ini', 'controls.ini' -or
+    $_.Name -in 'exefs', 'romfs', 'shader_cache', 'save', 'saves', 'ObeliskChamber.exe', 'ObeliskChamber.ini', 'fefw.exe', 'fefw.ini', 'controls.ini' -or
     $rel -match '(^|\\)(updates|work|nup_dump)(\\|$)' -or
     (-not $_.PSIsContainer -and (Magic $_) -in 'NSO0', 'NRO0', 'NCA3', 'PFS0', 'HFS0', 'BNSH', 'SARC', 'NUP')
 }

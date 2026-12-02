@@ -13,14 +13,18 @@
 //             camera matrices and the game's own projection jitter (src/gfx/extras/temporal.h, docs/S14.md). XeSS through libxess.dll (temporal_xess.cpp).
 //   Latency   NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag) markers and sleeps around input sampling.
 #pragma once
+#include <cctype>
 #include <cstdint>
 #include <string>
 
 namespace nxrt::extras {
 
 // ---- settings --------------------------------------------------------------------------------------------------------------------
-// Auto: HDR when the display offers it. On: the HDR scene pipeline even without an HDR display. Native: as On, and the levels follow what the game
-// declares for an HDR TV on Switch 2 (nn::vi layer content luminance ranges, NVN2 window colour space and HDR metadata); see docs/S14.md.
+// Auto: HDR when the display offers it. On: the HDR scene pipeline even without an HDR display (the runtime expands the game's SDR picture).
+// Native: the game's own HDR picture, as on a Switch 2 with an HDR TV: with an HDR10 swapchain the display is reported to the game as HDR
+// (nn::vi::QueryDisplayHdrStatus, QueryDisplayHdrPaperWhite), the game renders PQ-encoded BT.2020 and the present passes it through unchanged
+// (no HDR scene pipeline, no tone-map patch); the swapchain metadata carries the levels the game declares. Without HDR10 it behaves like On.
+// (Before 0.3.0 Native was the HDR scene pipeline with the game's declared levels; "game" is read as Native too.)
 enum class HdrMode : uint8_t { Off = 0, Auto, On, Native };
 enum class HdrFormat : uint8_t { Auto = 0, Hdr10, ScRgb };     // swapchain flavour (Auto: HDR10 when offered, else scRGB)
 
@@ -42,6 +46,7 @@ struct UpscaleSettings {
     UpscaleMode mode = UpscaleMode::Off;
     UpscaleQuality quality = UpscaleQuality::Quality;
     double sharpness = 0.8;          // 0 .. 1 (FSR 1 RCAS or the NIS sharpening; 1 = sharpest)
+    int dlss_preset = 0;             // DLSS model preset: 0 = the DLSS library's default, else the preset letter's number (E 5, F 6, J 10, K 11, L 12, M 13)
     int scene_scale = 100;           // 25 .. 100: percent of the output size the 3D scene is rendered at (the game's own dynamic-resolution path; HUD and post stay native)
     std::string fsr_dll;             // FidelityFX API DLL for FSR 3 (amd_fidelityfx_loader_vk.dll or amd_fidelityfx_vk.dll; empty: next to the exe)
     std::string dlss_dll;            // folder (or sl.interposer.dll path) of the Streamline + DLSS DLLs (empty: next to the exe)
@@ -97,6 +102,30 @@ void set_settings(const Settings& s);
 // Lock-free reads of the live upscale fields (the render thread asks every frame).
 UpscaleMode upscale_mode();
 float upscale_sharpness();
+int dlss_preset();                 // the DLSS model preset in use (0 = default): a game's own choice ([dlss] preset, set_dlss_preset_override) or [upscale] dlss_preset
+void set_dlss_preset_override(int preset);   // -1: none
+// The presets a current DLSS library still has: E and F (the older convolutional models, the lightest), J and K (transformer), L and M
+// (second transformer generation). The other letters fall back to the default inside DLSS. Inline: the launcher's settings code
+// (play_config.cpp, linked into mpr_launcher without the graphics library) uses them too.
+inline int dlss_preset_from_word(const std::string& w) {   // "default", "e" .. "m"; -1 when unknown
+    if (w.empty() || w == "default" || w == "auto" || w == "0") return 0;
+    if (w.size() == 1) {
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(w[0])));
+        if (c == 'e' || c == 'f' || (c >= 'j' && c <= 'm')) return c - 'a' + 1;
+    }
+    return -1;
+}
+inline const char* dlss_preset_word(int preset) {
+    switch (preset) {
+        case 5: return "e";
+        case 6: return "f";
+        case 10: return "j";
+        case 11: return "k";
+        case 12: return "l";
+        case 13: return "m";
+        default: return "default";
+    }
+}
 int upscale_scene_scale();          // percent, 100 = off (a temporal mode with a quality preset other than Custom: the preset's percent)
 UpscaleQuality upscale_quality();
 bool upscale_temporal();            // the mode is FSR 3, DLSS, DLAA or XeSS
@@ -124,13 +153,14 @@ struct HdrState {
     bool display_hdr = false;        // Windows reports HDR on for the monitor (informational)
     float display_peak_nits = 0;
     float display_sdr_white_nits = 80;
-    // What the game declares about its own output (0 / -1: not declared). Used by HdrMode::Native.
+    // What the game declares about its own output (0 / -1: not declared). Used by HdrMode::Native (the swapchain metadata).
     float game_standard_nits = 0;    // nn::vi::SetLayerNextHdrStandardContentLuminanceRangeMetadata: the SDR-graded (paper white) range's maximum
     float game_extended_nits = 0;    // nn::vi::SetLayerNextHdrExtendedContentLuminanceRangeMetadata: the content's highlight maximum
     int game_color_space = -1;       // nvnWindowBuilderSetColorSpace value (NVN2 enum, raw)
     float game_max_cll = 0, game_max_fall = 0;   // nvnWindow(Builder)SetHdrContentMetadata
     float game_display_max_nits = 0; // nvnWindow(Builder)SetHdrDisplayMetadata maximum luminance
     uint32_t metadata_serial = 0;    // bumped whenever the swapchain's HDR metadata should be sent again
+    bool game_pq = false;            // HdrMode::Native with an HDR10 swapchain: the game renders PQ itself, the present passes it through
 };
 // Readable from any thread (a copy of a snapshot behind a lock-free sequence).
 HdrState hdr_state();
@@ -141,11 +171,13 @@ inline bool hdr_scene_active() { return hdr_state().scene_hdr; }
 // The swapchain's output kind and scene_hdr never change here (they are decided when the renderer is created).
 void hdr_refresh_levels();
 
-// The game's declarations (HdrMode::Native). Thread-safe; each call refreshes the levels and the swapchain metadata, and logs the native decision once.
+// The game's declarations (HdrMode::Native). Thread-safe; each call refreshes the swapchain metadata and logs the native decision once.
 void hdr_note_layer_luminance(bool extended, unsigned min_nits, unsigned max_nits);
 // color_space: the NVN2 value (-1 = not set); display: 10 floats (red, green, blue, white x/y, max, min luminance) or null; content: max CLL, max FALL or null.
 void hdr_note_window_hdr(int color_space, const float* display, const float* content);
 bool hdr_mode_native();
+// HdrMode::Native is in effect: an HDR10 swapchain, and the game is told the display is HDR (core/switch2.cpp).
+inline bool hdr_game_pq() { const HdrState s = hdr_state(); return s.game_pq && s.output == OutputKind::Hdr10; }
 
 // Resolves the numbers the settings leave at 0 ("auto") against what the display reports.
 void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);

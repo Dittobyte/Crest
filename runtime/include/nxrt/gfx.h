@@ -60,6 +60,9 @@ struct DeviceDesc {
     int headless = -1;                    // 1 no window/surface, 0 use the platform window, -1: [gfx] headless (env NXRT_GFX_HEADLESS)
 };
 
+struct VideoAllocStats;   // src/gfx/video_alloc_stats.h
+struct VideoBlockStats;   // src/gfx/video_alloc_stats.h
+
 struct ValidationStats {
     uint64_t errors = 0, warnings = 0, infos = 0, verbose = 0;
     std::string first_error;              // text of the first error since the last reset
@@ -83,6 +86,13 @@ struct ImageDesc {
     // [gfx] residency's demoted textures: placed in a pool of small blocks of their own, so they do not fill the room their whole images
     // left in the shared blocks (which then empty and go back to the OS)
     bool small_pool = false;
+    // [gfx] defrag: a game texture that can move (gfx::Device::defrag_*): placed in the texture pools (one per memory type, video block
+    // size) when defragmentation is on, so a defragmentation context sees textures only
+    bool movable = false;
+    // A1b ([gfx] image_format_lists): the formats a MUTABLE_FORMAT image's views may use, chained as VkImageFormatListCreateInfo, so the
+    // driver can keep compression it would turn off for "any compatible format". 0: no list (every compatible format allowed).
+    VkFormat view_formats[4] = {};
+    uint32_t view_format_count = 0;
 };
 
 struct Image {
@@ -127,16 +137,22 @@ struct DeviceFeatures {
     bool dynamic_rendering_unused_attachments = false;
     bool transform_feedback = false, transform_feedback_queries = false;   // VK_EXT_transform_feedback (the feedback queries: transformFeedbackQueries)
     bool index_type_uint8 = false;        // VK_EXT/KHR_index_type_uint8 (8-bit index buffers, indexTypeUint8)
+    bool device_fault = false;                // VK_EXT_device_fault: after a device loss the driver can say what faulted (vk_renderer.cpp)
+    bool gpu_checkpoints = false;             // VK_NV_device_diagnostic_checkpoints, enabled by [gfx] gpu_checkpoints (nvn_checkpoints.cpp)
+    bool buffer_marker_amd = false;           // VK_AMD_buffer_marker, enabled by [gfx] gpu_checkpoints where the NVIDIA extension is missing (#157)
+    bool buffer_float32_atomic_add = false;   // VK_EXT_shader_atomic_float: shaderBufferFloat32AtomicAdd (OpAtomicFAddEXT on storage buffers)
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;
     bool sparse_binding = false, sparse_residency_image2d = false, sparse_residency_image3d = false, sparse_residency_aliased = false;
     // VK_EXT_pipeline_robustness for uniform buffers only: 0 none, 1 robustBufferAccess, 2 robustBufferAccess2 (reads past the bound
     // range give zero, as the console's constant buffers do)
     int ubo_robustness = 0;
+    bool fragment_shading_rate = false;   // VK_KHR_fragment_shading_rate, per pipeline ([nvn] shading_rate)
     // Display extras (S14): HDR swapchains and low-latency markers. Enabled whenever the GPU / driver offers them; used only when the settings ask.
     bool swapchain_colorspace = false;    // VK_EXT_swapchain_colorspace (instance): HDR10 and scRGB colour spaces in the surface format list
     bool hdr_metadata = false;            // VK_EXT_hdr_metadata
     bool present_id = false;              // VK_KHR_present_id (feature presentId)
+    bool present_wait = false;            // VK_KHR_present_wait (feature presentWait; needs present_id)
     bool low_latency2 = false;            // VK_NV_low_latency2 (NVIDIA Reflex)
     bool anti_lag = false;                // VK_AMD_anti_lag (AMD Anti-Lag 2)
 };
@@ -152,9 +168,19 @@ struct GpuQuirks {
     // texture_detail = half does), so scene loads stop pushing video memory past the budget, where Windows moves it to system memory
     // and the frame rate halves (#49).
     bool pressure_detail = false;
+    // [gfx] intel_compat (auto: on for every Intel GPU, integrated or Arc): the paths that lost the device on Intel's driver, or were never
+    // tested there, default to off. Upstream fefw-recomp's matrix on an Arc B390 (their #18, 0c35aec / f906f7b by metrist38): with every
+    // path added after 0.1.7 off, [nvn] lean_draws on alone and [gfx] residency on alone each lost the device on the title screen, so
+    // turning off only one never helped (our #81 on an Arc B580: residency off, lean_draws on, still lost). They turn the two off on
+    // integrated GPUs; our B580 is discrete. Also as upstream does on every GPU but NVIDIA: [nvn] dispatch_barriers and game_barriers
+    // = full, batch_ubo_updates, feedback_levels and depth_ro_sticky = false (measured on NVIDIA only). A key set in the ini or the
+    // environment still wins.
+    bool intel_compat = false;
 };
 const GpuQuirks& gpu_quirks();
 uint64_t video_budget_bytes();      // the OS's video memory budget for this process on the largest device-local heap (0: no device yet)
+// The device-lost report appends what this returns (nvn_checkpoints.cpp: the draws and dispatches the GPU was at). Set once; may be null.
+void set_device_lost_extra(std::string (*fn)());
 bool video_memory_pressure();       // [gfx] pressure_detail is on and the usage is over 90% of that budget (sampled at most every 250 ms)
 int video_usage_percent();          // this process' use of that budget in percent, on every GPU (sampled at most every 250 ms; -1: not known)
 int video_live_percent();           // the same less the room free inside VMA's blocks (reused by the next allocations): [gfx] residency
@@ -184,6 +210,10 @@ public:
     VkQueue queue() const { return queue_; }
     uint32_t queue_family() const { return queue_family_; }
     std::mutex& queue_mutex() { return queue_mutex_; }              // hold while calling vkQueueSubmit / vkQueuePresentKHR
+    // [gfx] async_compute: a second queue of the graphics family for background GPU work (the ASTC transcodes); null when off or the
+    // family has no queue to spare. Same family, so no ownership transfers are needed between it and queue().
+    VkQueue async_queue() const { return async_queue_; }
+    std::mutex& async_queue_mutex() { return async_queue_mutex_; }  // hold while calling vkQueueSubmit2 on async_queue()
     VmaAllocator allocator() const { return vma_; }
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
@@ -199,6 +229,11 @@ public:
     // Validation (debug builds, or [gfx] validation). The counters cover everything the layer reported since create/reset.
     bool validation_enabled() const { return validation_; }
     ValidationStats validation_stats() const;
+    // What the allocator holds and has handed out (video_alloc_stats.h). Walks the allocator: a few ms, once per load census.
+    void alloc_stats(VideoAllocStats* out) const;
+    // What each block of the video heap holds, by kind (textures, render targets, storage images, buffers): whether moving textures could
+    // empty it. Walks every live image and buffer: a few ms, once per load census.
+    void block_stats(VideoBlockStats* out) const;
     void validation_reset();
 
     // Image formats: every image is checked with vkGetPhysicalDeviceImageFormatProperties2 (format, type, tiling, usage,
@@ -207,6 +242,34 @@ public:
     bool image_supported(const ImageDesc& d, std::string* why = nullptr);
     VkResult create_image(const ImageDesc& d, Image* out, std::string* why = nullptr);   // VK_ERROR_FORMAT_NOT_SUPPORTED when refused
     void destroy_image(Image& img);
+
+    // ---- [gfx] defrag: VMA's defragmentation of the texture pools (the defragmentation plan, #155) ---------------------------------
+    // On when [gfx] defrag resolved on (needs [gfx] kind_pools). Owners: an opaque pointer kept in the allocation (VMA user data).
+    bool defrag_enabled() const;
+    void set_alloc_owner(VmaAllocation a, void* owner);
+    struct DefragMove {
+        VmaAllocation src = nullptr;      // the allocation that moves; after defrag_end_pass it is at the new place (same handle)
+        VmaAllocation dst_tmp = nullptr;  // bind the new image here (create_image_at)
+        void* owner = nullptr;            // set_alloc_owner's pointer, or null
+        uint64_t size = 0;
+        bool ignore = false;              // set by the caller: this one could not move
+    };
+    struct DefragStats {
+        uint64_t moved = 0, moved_bytes = 0, ignored = 0, passes = 0, blocks_freed = 0, bytes_freed = 0;
+    };
+    // The next pass over the texture pools, at most max_bytes / max_moves; false when every pool is done (the context is ended).
+    // Between defrag_next_pass and defrag_end_pass the moves' source allocations are pinned: destroy_image of one is held until the end.
+    bool defrag_next_pass(uint64_t max_bytes, uint32_t max_moves, std::vector<DefragMove>* moves);
+    // After the copies finished and the old images are destroyed (vkDestroyImage only: the allocation stays, see DefragMove::src).
+    void defrag_end_pass(const std::vector<DefragMove>& moves);
+    void defrag_stop();                    // ends the context between passes (the load is over)
+    bool defrag_active() const;            // a context is open
+    DefragStats defrag_take_stats();       // since the last call
+    // The texture pools' blocks, and what defragmentation could give back: per pool, the blocks beyond those the allocations need when
+    // packed, less the one empty block VMA keeps (so a pool's unused tail and that block don't count).
+    void defrag_pool_bytes(uint64_t* block_bytes, uint64_t* reclaimable) const;
+    // A new VkImage of the description bound at an allocation (a defragmentation move's destination); no view, no allocation of its own.
+    VkResult create_image_at(const ImageDesc& d, VmaAllocation at, VkImage* out);
     FormatCheckStats format_check_stats() const;
 
     VkResult create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use, Buffer* out, const char* name = nullptr);
@@ -239,6 +302,8 @@ private:
     uint32_t queue_family_ = 0;
     uint32_t timestamp_valid_bits_ = 0;
     std::mutex queue_mutex_;
+    VkQueue async_queue_ = VK_NULL_HANDLE;
+    std::mutex async_queue_mutex_;
     VmaAllocator vma_ = nullptr;
     VkPhysicalDeviceProperties props_ = {};
     DeviceFeatures features_;
@@ -306,6 +371,10 @@ public:
         VkSemaphore timeline = VK_NULL_HANDLE;
         uint64_t value = 0;
         bool submitted = false;           // out: vkQueueSubmit2 succeeded
+        // A timeline value the frame's submission waits for before it starts (any stage), with or without cmds: the frame's own work when
+        // it went to the GPU in a submission of its own before this one.
+        VkSemaphore wait = VK_NULL_HANDLE;
+        uint64_t wait_value = 0;
     };
     // Runs the overlay hook, finishes and submits the command buffer (GPU timestamp 1), saves a requested screenshot and
     // presents.

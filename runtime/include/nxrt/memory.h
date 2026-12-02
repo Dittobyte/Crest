@@ -53,6 +53,16 @@ bool decommit(uint64_t addr, uint64_t size);
 bool protect(uint64_t addr, uint64_t size, Prot p);
 uint64_t alloc_kernel(uint64_t size, uint64_t align = kPage);   // committed RW memory from the kernel region (bump allocator)
 bool is_mapped(uint64_t addr, uint64_t size);                // every byte of the range is committed and accessible (VirtualQuery)
+// [memory] unmapped_access = zero (default): guest reads of unmapped addresses below 4 GiB return 0 (and writes there land in zeroed
+// memory) instead of crashing, as on the yuzu-family emulators (src/mem/unmapped.cpp). unmapped_release gives back the zeroed granules
+// that overlap a range about to be reserved.
+void unmapped_install();
+void unmapped_release(uint64_t addr, uint64_t size);
+int unmapped_base_register_for_test(const uint8_t* code);
+bool unmapped_keeps_base_for_test(const uint8_t* code);   // the redirect keeps what the instruction wrote to the base register   // the memory operand's base register (0..15), -1 if it can't be moved
+bool unmapped_effective_address_for_test(const uint8_t* code, const uint64_t regs[16], uint64_t* ea);   // base + index*scale + disp of the memory operand
+void unmapped_set_eden_for_test(bool on);   // [memory] unmapped_eden after unmapped_install (tests)
+bool unmapped_knows_lifted_for_test(uint64_t host_fn);   // the fault handler's list of lifted functions holds it (tests)
 
 // ---- heap section ---------------------------------------------------------------------------------------------------
 // One pagefile-backed section (SEC_RESERVE, nothing is charged until committed) with a primary view at kHeapBase. Under Wine
@@ -65,7 +75,23 @@ bool heap_has_section();                        // false: private memory, no oth
 uint64_t heap_reserved();                       // section size
 bool heap_commit(uint64_t offset, uint64_t size);     // commit [kHeapBase+offset, +size) (page granularity)
 bool heap_decommit(uint64_t offset, uint64_t size);
-uint64_t heap_committed();                      // bytes committed through heap_commit minus heap_decommit
+uint64_t heap_committed();
+// [memory] heap_lazy_commit: commits the heap pages of [addr, +size) that SetHeapSize only reserved, before the OS reads or writes them
+// (ReadFile and WriteFile fail on uncommitted pages instead of faulting). True outside the heap and with the switch off.
+bool heap_touch(uint64_t addr, uint64_t size);
+// The write tracker's fault handler asks this first: true when addr was a heap page waiting for its first use, now committed (the access
+// can run again). Its own handler is registered later and runs first, and its slow path would walk the heap view for every first touch.
+bool heap_lazy_fault(uint64_t addr);                      // bytes committed through heap_commit minus heap_decommit
+
+// Memory limits scaled to the PC ([memory] scale_limits = auto: on with 20 GiB of RAM or less or a card of 8.5 GiB or less): the physical
+// RAM the limits are sized for ([memory] test_ram_gb pretends a smaller PC, for tests), the graphics card's largest device-local heap (noted
+// by the device when it is made), whether scaling is on, and a size picked by RAM class: `at8` at 10 GiB or less (an 8 GB PC), `at16` at
+// 20 GiB or less (16 GB), else `over16`. With scaling off it returns `over16` (the old defaults). (Not "small": rpcndr.h defines it.)
+uint64_t limits_ram_bytes();
+void limits_note_video_heap(uint64_t bytes);
+uint64_t limits_video_heap_bytes();
+bool limits_scaled();
+int64_t limit_by_ram(int64_t over16, int64_t at16, int64_t at8);
 // The heap's own page table, without VirtualQuery (which walks every page of the run of identical pages after the address: up to 85 ms
 // on a 10 GiB heap): 1 when every page of [addr, addr + size) is in the primary view and this module left it committed read-write, 0 when
 // one is not, -1 when the table cannot say (outside the primary view, [memory] fast_query = false). heap_epoch() changes with every

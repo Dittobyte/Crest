@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "nxrt/kernel.h"
+#include "nxrt/memguard.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/ftrace.h"
@@ -263,7 +264,10 @@ void write_trace_line(State& s, uint64_t k, uint64_t h, const GameState& g, bool
     if (!s.trace) return;
     char b[1024];
     int n = std::snprintf(b, sizeof b, "{\"f\":%llu,\"h\":\"%016llx\"", static_cast<unsigned long long>(k), static_cast<unsigned long long>(h));
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-security"      // every call below passes a literal
     auto add = [&](const char* fmt, auto... a) { n += std::snprintf(b + n, sizeof b - n, fmt, a...); };
+#pragma clang diagnostic pop
     if (valid) {
         if (g.have_world) add(",\"world\":\"%s\",\"area\":\"%s\"", tt_guid_hex(g.world).c_str(), tt_guid_hex(g.area).c_str());
         if (g.have_player) add(",\"pos\":[%.9g,%.9g,%.9g],\"vel\":[%.9g,%.9g,%.9g],\"yaw\":%.9g,\"state\":%u", g.pos[0], g.pos[1], g.pos[2], g.vel[0], g.vel[1], g.vel[2], g.yaw, g.move_state);
@@ -448,7 +452,13 @@ bool init() {
     }
     diag_set_frame_listener(tick_listener);
     if (s.src == Source::Svc) detail::svc_every.store(s.svc_n);
-    if (s.src == Source::Hook) install_game_hooks();
+    // A game without a frame hook of its own (Fortune's Weave) counts frames at the runtime's present tick instead: with the hook
+    // source and no hook, no frame boundary would ever come and a script would never start.
+    if (s.src == Source::Hook && !install_game_hooks()) {
+        s.src = Source::Tick;
+        NXLOG_I("tt", "frame source: the game (%s) has no frame hook, so each presented frame is a frame boundary ([test] frame_source = tick)",
+                game::info().id);
+    }
     if (s.wall_timeout_s > 0) s.wall_thread = std::thread(wall_loop, &s, s.wall_timeout_s);
     return true;
 }
@@ -709,7 +719,7 @@ void frame_boundary(::Ctx* c) {
     if (k - s.last_mem_frame >= 30 || k == 0) {
         s.last_mem_frame = k;
         PROCESS_MEMORY_COUNTERS_EX pmc{};
-        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) s.mem_mb = static_cast<double>(pmc.PrivateUsage) / 1048576.0;
+        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) s.mem_mb = static_cast<double>(memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage)) / 1048576.0;
         write_trace_line(s, k, h, g, valid, ms, s.mem_mb);
     } else {
         write_trace_line(s, k, h, g, valid, ms, 0);

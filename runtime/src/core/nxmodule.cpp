@@ -15,6 +15,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -239,6 +240,22 @@ const char* import_name(uint32_t import_id) {
     return nx && sym < static_cast<uint32_t>(nx->nsyms) && nx->syms[sym].name ? nx->syms[sym].name : "";
 }
 
+uint64_t import_resolve_named(uint32_t import_id, const char** name_out) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (e && sym < e->ncache) {
+        const char* name = e->nx->syms[sym].name;
+        if (name) {
+            if (const uint64_t hit = e->cache[sym].load(std::memory_order_acquire)) {
+                *name_out = name;
+                return hit;
+            }
+        }
+    }
+    *name_out = import_name(import_id);
+    return import_resolve(import_id);
+}
+
 uint64_t import_resolve(uint32_t import_id) {
     Entry* e = by_index(NX_IMPORT_MODULE(import_id));
     uint32_t sym = NX_IMPORT_SYM(import_id);
@@ -269,9 +286,13 @@ void import_cache_invalidate() {
 uint64_t import_calls() { return import_calls_sum(); }
 
 namespace detail {
+// On every call of an import: 2.3 % of the game's main thread in a profile as an atomic add behind a thread_local with a dynamic
+// initialiser. The slot is this thread's own while fewer than kImportSlots threads make imports, so a plain load and store count the same;
+// threads that share a slot may lose a count now and then (the number is a statistic: the end-of-run summary and a gauge).
 void count_import() {
-    thread_local ImportSlot* slot = &g_import_slots[g_import_next.fetch_add(1, std::memory_order_relaxed) % kImportSlots];
-    slot->n.fetch_add(1, std::memory_order_relaxed);
+    thread_local ImportSlot* slot = nullptr;
+    if (!slot) slot = &g_import_slots[g_import_next.fetch_add(1, std::memory_order_relaxed) % kImportSlots];
+    slot->n.store(slot->n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 }  // namespace detail
 

@@ -11,12 +11,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
+#include "nxrt/boot_timeline.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/ftrace.h"
@@ -24,7 +28,9 @@
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/platform.h"
+#include "nxrt/runtime.h"
 #include "extras/framegen.h"
+#include "present_log.h"
 #include "extras/framegen_ffx.h"
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
@@ -44,6 +50,89 @@ constexpr uint32_t kStallRecreate = 3;
 // cannot test (#100 windowed only on a Radeon 8060S, #92 / #65 on the Steam Deck) then say which GPU, driver, window mode and size.
 std::mutex g_lost_ctx_mu;
 std::string g_lost_ctx;
+std::atomic<const Device*> g_lost_dev{nullptr};   // the renderer's device, for the fault query in the report
+// When a frame's fence was last seen signalled (steady clock, ns; 0: none yet). The device-lost report says how long before the loss that
+// was: Windows resets a GPU that does not finish its work within 2 s (TDR), and #126 (GTX 970) lost the device after frames of 1.0 and 2.0 s.
+std::atomic<int64_t> g_last_frame_done_ns{0};
+int64_t steady_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+std::string gpu_timeout_hint() {
+    const int64_t done = g_last_frame_done_ns.load(std::memory_order_relaxed);
+    if (!done) return "";
+    const double s = static_cast<double>(steady_ns() - done) * 1e-9;
+    char b[640];
+    if (s >= 1.5)
+        std::snprintf(b, sizeof b,
+                      "  The GPU last finished a frame %.1f s before this. Windows resets a GPU that has not finished its work within 2 s (TDR): the GPU\n"
+                      "  was most likely still busy rather than faulted. On an older or slower GPU, a lower render resolution and [gfx] astc_gpu = off in\n"
+                      "  ObeliskChamber.ini take work off it.\n",
+                      s);
+    else
+        std::snprintf(b, sizeof b, "  The GPU last finished a frame %.1f s before this.\n", s);
+    return b;
+}
+
+std::atomic<std::string (*)()> g_lost_extra{nullptr};   // set_device_lost_extra
+
+const char* fault_type_name(VkDeviceFaultAddressTypeEXT t) {
+    switch (t) {
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT: return "none";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT: return "invalid read";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT: return "invalid write";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT: return "invalid execute";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT: return "instruction pointer (unknown)";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT: return "instruction pointer (invalid)";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT: return "instruction pointer (fault)";
+        default: return "unknown";
+    }
+}
+
+// VK_EXT_device_fault: what the driver says about the fault (#121: device losses with nothing else to go on). An invalid read or write
+// with an address points at memory a shader or a copy reached outside its buffers; none at all, with a vendor code, at a hang or timeout.
+std::string device_fault_report() {
+    const Device* d = g_lost_dev.load();
+    if (!d) return "";
+    if (!d->features().device_fault || !vkGetDeviceFaultInfoEXT) return "  Device fault info: not offered by this driver (VK_EXT_device_fault).\n";
+    VkDeviceFaultCountsEXT counts = {VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    VkResult r = vkGetDeviceFaultInfoEXT(d->device(), &counts, nullptr);
+    char b[512];
+    if (r != VK_SUCCESS) {
+        std::snprintf(b, sizeof b, "  Device fault info: the query failed (%d).\n", static_cast<int>(r));
+        return b;
+    }
+    std::vector<VkDeviceFaultAddressInfoEXT> addrs(std::min<uint32_t>(counts.addressInfoCount, 64));
+    std::vector<VkDeviceFaultVendorInfoEXT> vendor(std::min<uint32_t>(counts.vendorInfoCount, 64));
+    counts.addressInfoCount = static_cast<uint32_t>(addrs.size());
+    counts.vendorInfoCount = static_cast<uint32_t>(vendor.size());
+    counts.vendorBinarySize = 0;
+    VkDeviceFaultInfoEXT info = {VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = addrs.empty() ? nullptr : addrs.data();
+    info.pVendorInfos = vendor.empty() ? nullptr : vendor.data();
+    r = vkGetDeviceFaultInfoEXT(d->device(), &counts, &info);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+        std::snprintf(b, sizeof b, "  Device fault info: the query failed (%d).\n", static_cast<int>(r));
+        return b;
+    }
+    std::string out;
+    std::snprintf(b, sizeof b, "  Device fault info: \"%.*s\", %u address record(s), %u vendor record(s)\n", static_cast<int>(sizeof info.description),
+                  info.description, counts.addressInfoCount, counts.vendorInfoCount);
+    out += b;
+    for (uint32_t i = 0; i < counts.addressInfoCount && i < addrs.size(); ++i) {
+        const VkDeviceFaultAddressInfoEXT& a = addrs[i];
+        const uint64_t prec = a.addressPrecision ? a.addressPrecision : 1;
+        const uint64_t lo = a.reportedAddress & ~(prec - 1);
+        std::snprintf(b, sizeof b, "    address: %s at 0x%llx (range 0x%llx..0x%llx)\n", fault_type_name(a.addressType),
+                      static_cast<unsigned long long>(a.reportedAddress), static_cast<unsigned long long>(lo), static_cast<unsigned long long>(lo + prec));
+        out += b;
+    }
+    for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendor.size(); ++i) {
+        const VkDeviceFaultVendorInfoEXT& v = vendor[i];
+        std::snprintf(b, sizeof b, "    vendor: \"%.*s\", code 0x%llx, data 0x%llx\n", static_cast<int>(sizeof v.description), v.description,
+                      static_cast<unsigned long long>(v.vendorFaultCode), static_cast<unsigned long long>(v.vendorFaultData));
+        out += b;
+    }
+    return out;
+}
 
 const char* window_mode_name() {
     switch (platform::fullscreen_mode()) {
@@ -66,17 +155,23 @@ const char* window_mode_name() {
                   "  (a driver crash or timeout, an out-of-video-memory condition, or a GPU hang). The game was stopped.\n",
                   where, static_cast<int>(r), static_cast<unsigned long long>(frames));
     std::string text = b;
+    if (*app_build()) text += std::string("  build: ") + app_build() + "\n";
     {
         std::lock_guard<std::mutex> lk(g_lost_ctx_mu);
         if (!g_lost_ctx.empty()) text += g_lost_ctx;
     }
+    text += diag_vk_failure_text(true);   // the first failed Vulkan call, which may be earlier than this one (gpu_diag.cpp)
+    text += gpu_timeout_hint();
+    text += device_fault_report();
+    if (auto* extra = g_lost_extra.load()) text += extra();
     text += frames == 0
                 ? "  What to try: the first frame never finished on the GPU. Update the graphics driver; if it happens in one window mode only "
-                  "(windowed, say), use another (F1 > Display) and tell us which works; [gfx] gpu in fefw.ini picks another GPU.\n"
+                  "(windowed, say), use another (F1 > Display) and tell us which works; [gfx] gpu in ObeliskChamber.ini picks another GPU.\n"
                 : "  What to try: update the graphics driver; on a GPU that shares system memory (laptop, handheld) lower the render scale "
-                  "or the texture quality. Please attach this file and fefw.log to an issue.\n";
+                  "or the texture quality. Please attach this file and ObeliskChamber.log to an issue.\n";
     text += "\n";
     text += diag_thread_dump();
+    text += diag_extra_reports();   // as in a freeze dump: the GPU state, frame times, the last compute dispatches
     for (size_t pos = 0; pos < text.size();) {
         size_t eol = text.find('\n', pos);
         if (eol == std::string::npos) eol = text.size();
@@ -181,6 +276,33 @@ bool save_png_rgba(const std::string& path, const uint8_t* rgba, uint32_t w, uin
     return ok;
 }
 
+// [gfx] screenshot_thumb (default false; tools/perf/ab_run.ps1 sets it): next to a screenshot, <file>.thumb: the picture box-averaged
+// down to 320 pixels wide, as "NXTHUMB1", width, height (u32) and RGB bytes. tools/perf/shot_diff.py compares the A/B runs' pictures
+// from these without a PNG decoder (Python's standard library has none); averaging also evens out the temporal upscaler's jitter.
+static void save_screenshot_thumb(const std::string& png_path, const uint8_t* rgba, uint32_t w, uint32_t h) {
+    static const bool on = config_get_bool("gfx", "screenshot_thumb", false);
+    if (!on || !w || !h) return;
+    const uint32_t f = std::max(1u, w / 320u);
+    const uint32_t tw = w / f, th = h / f;
+    if (!tw || !th) return;
+    std::vector<uint8_t> t(static_cast<size_t>(tw) * th * 3);
+    for (uint32_t y = 0; y < th; ++y)
+        for (uint32_t x = 0; x < tw; ++x) {
+            uint32_t sum[3] = {0, 0, 0};
+            for (uint32_t dy = 0; dy < f; ++dy) {
+                const uint8_t* row = rgba + (static_cast<size_t>(y * f + dy) * w + static_cast<size_t>(x) * f) * 4;
+                for (uint32_t dx = 0; dx < f; ++dx)
+                    for (int c = 0; c < 3; ++c) sum[c] += row[dx * 4 + c];
+            }
+            for (int c = 0; c < 3; ++c) t[(static_cast<size_t>(y) * tw + x) * 3 + c] = static_cast<uint8_t>(sum[c] / (f * f));
+        }
+    std::ofstream o(png_path + ".thumb", std::ios::binary | std::ios::trunc);
+    o.write("NXTHUMB1", 8);
+    o.write(reinterpret_cast<const char*>(&tw), 4);
+    o.write(reinterpret_cast<const char*>(&th), 4);
+    o.write(reinterpret_cast<const char*>(t.data()), static_cast<std::streamsize>(t.size()));
+}
+
 bool load_png_rgba(const std::string& path, std::vector<uint8_t>* rgba, uint32_t* w, uint32_t* h) {
     SDL_Surface* s = SDL_LoadPNG(path.c_str());
     if (!s) return false;
@@ -237,6 +359,7 @@ struct Renderer::Impl {
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint32_t format_serial = 0;
     std::unique_ptr<extras::LowLatency> latency;
+    std::unique_ptr<PresentLog> plog;   // [gfx] present_log (present_log.h); null when off
     VkExtent2D extent = {0, 0};
     uint32_t headless_w = 0, headless_h = 0;
     struct Target {
@@ -340,18 +463,23 @@ struct Renderer::Impl {
             extras::HdrState hs = extras::hdr_state();
             hs.output = k;
             if (k == extras::OutputKind::Sdr8) hs.peak_ratio = 1.0f;
+            if (hs.game_pq && k != extras::OutputKind::Hdr10) {
+                // the game's own PQ picture needs an HDR10 swapchain; without one the game keeps its SDR picture (it is only told HDR with HDR10)
+                hs.game_pq = false;
+                NXLOG_W(kTag, "HDR native: the swapchain is %s, not HDR10: the game is told the display is SDR", extras::output_kind_name(k));
+            }
             extras::hdr_set_state(hs);
         }
     }
 
-    // The swapchain's HDR metadata (VK_EXT_hdr_metadata): the display's peak; in [hdr] mode = native the content levels are the game's own
+    // The swapchain's HDR metadata (VK_EXT_hdr_metadata): the display's peak; with the game's own PQ picture ([hdr] mode = native) the content levels are the game's own
     // declarations (NVN window content metadata, else the nn::vi extended content range). Sent again when HdrState::metadata_serial moves.
     uint32_t md_serial = 0;
     void apply_hdr_metadata() {
         const extras::HdrState hs = extras::hdr_state();
         md_serial = hs.metadata_serial;
         if (headless || !swapchain || kind == extras::OutputKind::Sdr8 || !dev->features().hdr_metadata) return;
-        const bool native = extras::settings().hdr.mode == extras::HdrMode::Native;
+        const bool native = hs.game_pq;
         VkHdrMetadataEXT md = {VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
         md.displayPrimaryRed = {0.708f, 0.292f};       // BT.2020
         md.displayPrimaryGreen = {0.170f, 0.797f};
@@ -383,7 +511,9 @@ struct Renderer::Impl {
         hs.game_max_fall = prev.game_max_fall;
         hs.game_display_max_nits = prev.game_display_max_nits;
         hs.metadata_serial = prev.metadata_serial + 1;
-        const bool forced = es.hdr.mode == extras::HdrMode::On || es.hdr.mode == extras::HdrMode::Native;   // Native: the game's HDR TV path, forced like On
+        // Native: the game's own PQ picture, forced like On, and HDR10 whenever the surface offers it ([hdr] format is not read).
+        const bool game = es.hdr.mode == extras::HdrMode::Native;
+        const bool forced = es.hdr.mode == extras::HdrMode::On || game;
         wanted = extras::OutputKind::Sdr8;
         if (es.hdr.mode != extras::HdrMode::Off) {
             bool o10 = false, osc = false;
@@ -408,24 +538,24 @@ struct Renderer::Impl {
                 if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but Windows does not report HDR on for this monitor (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
                 o10 = osc = false;
             }
-            const bool pick10 = es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;
-            const bool pickSc = es.hdr.format == extras::HdrFormat::ScRgb ? osc : es.hdr.format == extras::HdrFormat::Hdr10 ? false : (!o10 && osc);
+            const bool pick10 = game ? o10 : es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;
+            const bool pickSc = game ? (!o10 && osc) : es.hdr.format == extras::HdrFormat::ScRgb ? osc : es.hdr.format == extras::HdrFormat::Hdr10 ? false : (!o10 && osc);
             if (pick10) wanted = extras::OutputKind::Hdr10;
             else if (pickSc) wanted = extras::OutputKind::ScRgb;
-            hs.scene_hdr = wanted != extras::OutputKind::Sdr8 || forced;
+            // Game with HDR10: the game renders PQ itself, so no HDR scene pipeline (float targets, tone-map patch); otherwise it falls back to On
+            hs.game_pq = game && wanted == extras::OutputKind::Hdr10;
+            if (game && !hs.game_pq) NXLOG_W(kTag, "HDR native: the surface offers no HDR10 format: the HDR scene pipeline (as [hdr] mode = on) is used instead");
+            hs.scene_hdr = !hs.game_pq && (wanted != extras::OutputKind::Sdr8 || forced);
             hs.display_hdr = di.hdr_enabled;
             hs.display_peak_nits = di.valid ? di.max_nits : 0.0f;
             hs.display_sdr_white_nits = di.valid ? di.sdr_white_nits : 80.0f;
             extras::hdr_resolve_levels(es.hdr, di.valid && di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
-            if (es.hdr.mode == extras::HdrMode::Native && es.hdr.paper_white_nits <= 0 && hs.game_standard_nits >= 80.0f) {
-                hs.paper_white_nits = std::clamp(hs.game_standard_nits, 80.0f, 500.0f);
-                hs.peak_nits = std::max(hs.peak_nits, hs.paper_white_nits);
-            }
             hs.peak_ratio = wanted == extras::OutputKind::Sdr8 ? 1.0f : extras::peak_ratio(hs.peak_nits, hs.paper_white_nits, static_cast<float>(es.hdr.highlight_boost));
         }
         hs.output = extras::OutputKind::Sdr8;     // the swapchain sets the real one
         extras::hdr_set_state(hs);
-        NXLOG_I(kTag, "HDR: mode %d, scene %s, wanted output %s, paper white %.0f nits, peak %.0f nits, peak ratio %.2f", static_cast<int>(es.hdr.mode), hs.scene_hdr ? "HDR" : "SDR",
+        NXLOG_I(kTag, "HDR: mode %d, scene %s%s, wanted output %s, paper white %.0f nits, peak %.0f nits, peak ratio %.2f", static_cast<int>(es.hdr.mode),
+                hs.scene_hdr ? "HDR" : "SDR", hs.game_pq ? " (the game's own PQ picture)" : "",
                 extras::output_kind_name(wanted), hs.paper_white_nits, hs.peak_nits, hs.peak_ratio);
     }
 
@@ -571,6 +701,10 @@ struct Renderer::Impl {
             ci.pNext = &fse;
         }
 #endif
+        // before vkCreateSwapchainKHR, which retires `old`: vkWaitForPresentKHR must not wait on a retired swapchain
+        // (VUID-vkWaitForPresentKHR-swapchain-04997), so the present-wait thread lets go of it first. Not under the queue lock: it may
+        // wait for that thread (up to one 10 ms wait).
+        if (old && plog) plog->swapchain_going(old);
         extras::framegen_swapchain_reset();
         VkSwapchainKHR fresh = VK_NULL_HANDLE;
         VkResult r = vkCreateSwapchainKHR(vk(), &ci, nullptr, &fresh);
@@ -611,6 +745,7 @@ struct Renderer::Impl {
         }
         dirty = false;
         st.swapchain_creates++;
+        boot_mark("swapchain");
         NXLOG_I(kTag, "swapchain %ux%u, %u images, format %d, color space %d (%s), present mode %s%s", ext.width, ext.height, count, static_cast<int>(format),
                 static_cast<int>(color_space), extras::output_kind_name(kind), present_mode_name(active), active != requested ? " (requested mode not available)" : "");
         {
@@ -712,6 +847,7 @@ struct Renderer::Impl {
         slots.clear();
         destroy_targets();
         extras::framegen_swapchain_reset();
+        if (swapchain && plog) plog->swapchain_going(swapchain);
         if (swapchain) {
             std::lock_guard<std::mutex> ql(dev->queue_mutex());
             if (latency) latency->swapchain_destroyed(swapchain);
@@ -727,6 +863,7 @@ std::unique_ptr<Renderer> Renderer::create(Device& dev, const RendererDesc& desc
     r->impl_ = new Impl();
     Impl& s = *r->impl_;
     s.dev = &dev;
+    g_lost_dev.store(&dev);
     s.desc = desc_in;
     s.desc.frames_in_flight = static_cast<uint32_t>(std::clamp<int64_t>(config_get_int("gfx", "frames_in_flight", desc_in.frames_in_flight), 1, 3));
     PresentMode pm = desc_in.present_mode;
@@ -739,6 +876,7 @@ std::unique_ptr<Renderer> Renderer::create(Device& dev, const RendererDesc& desc
     s.decide_output();
     s.latency = std::make_unique<extras::LowLatency>(dev);
     extras::lowlat_set(s.latency.get());
+    if (!s.headless) s.plog = PresentLog::create(dev);
     if (!s.create_slots()) {
         if (error) *error = "could not create the frame slots";
         return nullptr;
@@ -758,6 +896,8 @@ std::unique_ptr<Renderer> Renderer::create(Device& dev, const RendererDesc& desc
 
 Renderer::~Renderer() {
     if (impl_) {
+        const Device* mine = impl_->dev;
+        g_lost_dev.compare_exchange_strong(mine, nullptr);
         impl_->destroy_all();
         delete impl_;
     }
@@ -802,8 +942,10 @@ bool Renderer::begin_frame(FrameInfo* out) {
             s.stalled("the previous frame on this slot (GPU)");
             return false;
         }
+        if (fr != VK_SUCCESS && fr != VK_TIMEOUT) diag_vk_note(static_cast<int>(fr), "vkWaitForFences (frame slot)", __FILE__, __LINE__);
         if (fr == VK_ERROR_DEVICE_LOST) device_lost("vkWaitForFences (frame slot)", fr, s.st.frames);
         if (fr != VK_SUCCESS) NXLOG_E(kTag, "vkWaitForFences failed (%d)", static_cast<int>(fr));
+        else g_last_frame_done_ns.store(steady_ns(), std::memory_order_relaxed);
     }
     s.read_timestamps(slot);
 
@@ -816,6 +958,7 @@ bool Renderer::begin_frame(FrameInfo* out) {
             s.stalled("a swapchain image");
             return false;
         }
+        if (r != VK_SUCCESS) diag_vk_note(static_cast<int>(r), "vkAcquireNextImageKHR", __FILE__, __LINE__);
         if (r == VK_ERROR_DEVICE_LOST) device_lost("vkAcquireNextImageKHR", r, s.st.frames);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
             s.dirty = true;
@@ -914,11 +1057,19 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     si.commandBufferInfoCount = static_cast<uint32_t>(cbs.size());
     si.pCommandBufferInfos = cbs.data();
     VkSemaphoreSubmitInfo signals[3] = {};
+    VkSemaphoreSubmitInfo waits[2] = {};
     if (!s.headless) {
-        si.waitSemaphoreInfoCount = 1;
-        si.pWaitSemaphoreInfos = &wait;
+        waits[si.waitSemaphoreInfoCount++] = wait;
         signals[si.signalSemaphoreInfoCount++] = signal;
     }
+    if (prefix && prefix->wait) {
+        VkSemaphoreSubmitInfo& fw = waits[si.waitSemaphoreInfoCount++];
+        fw = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        fw.semaphore = prefix->wait;
+        fw.value = prefix->wait_value;
+        fw.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    }
+    si.pWaitSemaphoreInfos = waits;
     if (prefix && prefix->timeline) {
         VkSemaphoreSubmitInfo& tl = signals[si.signalSemaphoreInfoCount++];
         tl = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
@@ -950,6 +1101,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         VkResult r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
         if (r != VK_SUCCESS) {
             NXLOG_E(kTag, "vkQueueSubmit2 failed (%d)", static_cast<int>(r));
+            diag_vk_note(static_cast<int>(r), "vkQueueSubmit2 (present)", __FILE__, __LINE__);
             if (r == VK_ERROR_DEVICE_LOST) device_lost("vkQueueSubmit2 (present)", r, s.st.frames);
             // The fence was reset in begin_frame and the present below waits for render_done: an empty submission stands in (it waits
             // for the acquire and signals both), so neither the next begin_frame nor the present hangs on something never signalled.
@@ -961,6 +1113,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 stand.pSignalSemaphoreInfos = &signal;
             }
             const VkResult r2 = vkQueueSubmit2(s.dev->queue(), 1, &stand, slot.fence);
+            if (r2 != VK_SUCCESS) diag_vk_note(static_cast<int>(r2), "vkQueueSubmit2 (present stand-in)", __FILE__, __LINE__);
             if (r2 == VK_ERROR_DEVICE_LOST) device_lost("vkQueueSubmit2 (present stand-in)", r2, s.st.frames);
             if (r2 != VK_SUCCESS) {
                 NXLOG_E(kTag, "the stand-in submission failed too (%d): the frame is not presented, the slot's sync objects are made again",
@@ -982,6 +1135,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             pi.pSwapchains = &s.swapchain;
             pi.pImageIndices = &s.cur_image;
             VkPresentIdKHR pid = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+            if (s.plog) present_id = s.plog->id_for_present(present_id);   // [gfx] present_log: an id on every present (Reflex's when it has one)
             if (present_id) {
                 pid.swapchainCount = 1;
                 pid.pPresentIds = &present_id;
@@ -989,6 +1143,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             }
             r = vkQueuePresentKHR(s.dev->queue(), &pi);
             s.st.presents++;
+            if (s.plog && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) s.plog->presented(s.swapchain, present_id);
+            if (r != VK_SUCCESS) diag_vk_note(static_cast<int>(r), "vkQueuePresentKHR", __FILE__, __LINE__);
             if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;
                 s.st.out_of_date++;
@@ -1004,7 +1160,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     s.st.frames++;
     s.frame_number++;
     {   // [gfx] log_fps = 1: one line per second with the presented frame rate and the GPU time of the present command buffer (output pass, FSR 1)
-        static const bool log_fps = config_get_bool("gfx", "log_fps", false);
+        static bool log_fps = config_get_bool("gfx", "log_fps", false);
+        if ((s.frame_number & 127) == 0) log_fps = config_get_bool("gfx", "log_fps", false);   // live: the F1 menu writes it
         static uint64_t last_ns = 0, last_frames = 0;
         if (log_fps) {
             const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1054,6 +1211,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             // the PNG encode takes seconds: write it on a worker so the frame is not held up (wait_screenshot_writes before exit)
             std::thread([path = s.cap_path, data = s.cap_out ? px : std::move(px), w, h]() {
                 if (save_png_rgba(path, data.data(), w, h)) NXLOG_I(kTag, "screenshot %ux%u written to %s", w, h, path.c_str());
+                save_screenshot_thumb(path, data.data(), w, h);
                 g_png_writes.fetch_sub(1);
             }).detach();
         }
@@ -1128,5 +1286,7 @@ bool Renderer::capture_pending() const { return impl_->cap_pending.load(std::mem
 
 RendererStats Renderer::stats() const { return impl_->st; }
 void Renderer::wait_idle() { impl_->dev->wait_idle(); }
+
+void set_device_lost_extra(std::string (*fn)()) { g_lost_extra.store(fn); }
 
 }  // namespace nxrt::gfx

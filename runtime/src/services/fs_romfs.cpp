@@ -11,6 +11,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdlib>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -18,11 +23,14 @@
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
+#include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/nup.h"
+#include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 
 namespace nxrt::services::fs {
@@ -110,6 +118,8 @@ struct Node {
     uint32_t first_child = kNone;  // directories: first subdirectory entry
     uint32_t first_file = kNone;   // directories: first file entry
     uint64_t data = 0;           // files: offset of the data from the partition start
+    std::shared_ptr<const std::vector<uint8_t>> mem;   // files: the content after an edit (RomfsEdits), served instead of the host file
+    bool from_mod = false;       // files: taken from a RomFS mod (merge), to name the clash when a second mod has it too
 };
 
 std::string shown(const Node& n) { return n.path.empty() ? std::string("/") : n.path; }
@@ -172,6 +182,225 @@ bool scan(Node& dir, std::string& msg) {
     // std::string's operator< compares unsigned char values, which is the byte order the RomFS hash tables expect.
     std::sort(dir.kids.begin(), dir.kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
     return true;
+}
+
+// [fs] scan_threads (C1, startup): the same tree as scan, read with FindFirstFileExW (FindExInfoBasic, large fetches: the name, attributes and
+// size come with each entry, no stat per file), every folder a task for a few threads. Fortune's Weave's RomFS is ~252,000 files in ~21,000
+// folders, and scan took ~4.5 s of every start on the laptop (the main thread waits for it at the game's first file access). Same checks and
+// messages as scan: a symbolic link and a junction are refused as there; other reparse points (compressed files of `compact /exe` or
+// CompactGUI, deduplicated or cloud files) are plain files and folders, as std::filesystem treats them.
+struct FastScan {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Node*> work;      // folders still to read
+    int busy = 0;                 // threads reading a folder now (under mu)
+    std::string msg;              // the first error
+    bool failed = false;
+};
+
+// dir.host without a trailing separator (a folder named "game/romfs/" in the ini), so that a child's path has one; a drive root keeps it.
+std::wstring host_base(const std::wstring& h) {
+    std::wstring b = h;
+    while (b.size() > 1 && (b.back() == L'\\' || b.back() == L'/') && !(b.size() >= 2 && b[b.size() - 2] == L':')) b.pop_back();
+    return b;
+}
+
+// Reads one folder's entries into dir.kids (subfolders are left empty and returned in subdirs).
+bool scan_one(Node& dir, std::vector<Node*>& subdirs, std::string& msg) {
+    const std::wstring base = host_base(dir.host);
+    const bool sep = !base.empty() && base.back() == L'\\';
+    WIN32_FIND_DATAW fd;
+    const std::wstring pat = base + (sep ? L"*" : L"\\*");
+    HANDLE h = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) return true;   // an empty folder (no "." entry on some file systems)
+        msg = "cannot read folder " + shown(dir);
+        return false;
+    }
+    bool ok = true;
+    do {
+        const wchar_t* w = fd.cFileName;
+        if ((w[0] == L'.' && w[1] == 0) || (w[0] == L'.' && w[1] == L'.' && w[2] == 0)) continue;
+        std::string name;
+        if (!to_utf8(std::wstring(w), name) || name.empty() || name.size() > kMaxName) {
+            msg = "name cannot be stored in a RomFS (1 to 255 bytes of UTF-8): " + shown(dir) + "/" + name;
+            ok = false;
+            break;
+        }
+        Node k;
+        k.name = name;
+        k.path = dir.path + "/" + name;
+        if (k.path.size() > kMaxPath) {
+            msg = "path too long for a RomFS (0x300 bytes): " + k.path;
+            ok = false;
+            break;
+        }
+        k.host = long_path(base + (sep ? L"" : L"\\") + w);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            // dwReserved0 is the reparse tag here (as std::filesystem's symlink_status reads it)
+            if (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK) {
+                msg = "symbolic link cannot be described: " + k.path;
+                ok = false;
+                break;
+            }
+            if (fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT) {
+                msg = "not a file or folder: " + k.path;
+                ok = false;
+                break;
+            }
+        }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            k.is_dir = true;
+        } else {
+            k.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+        }
+        dir.kids.push_back(std::move(k));
+    } while (FindNextFileW(h, &fd));
+    if (ok && GetLastError() != ERROR_NO_MORE_FILES) {
+        msg = "cannot read folder " + shown(dir);
+        ok = false;
+    }
+    FindClose(h);
+    if (!ok) return false;
+    std::sort(dir.kids.begin(), dir.kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
+    for (Node& k : dir.kids)       // pointers into kids stay valid: the vector is complete and never grows again
+        if (k.is_dir) subdirs.push_back(&k);
+    return true;
+}
+
+bool scan_parallel(Node& root, int threads, std::string& msg) {
+    FastScan st;
+    st.work.push_back(&root);
+    auto worker = [&] {
+        std::vector<Node*> sub;
+        for (;;) {
+            Node* d = nullptr;
+            {
+                std::unique_lock lk(st.mu);
+                // wait for a folder, or for the end: nothing queued and nobody reading (no more can come), or an error
+                st.cv.wait(lk, [&] { return st.failed || !st.work.empty() || st.busy == 0; });
+                if (st.failed || st.work.empty()) return;
+                d = st.work.back();
+                st.work.pop_back();
+                st.busy++;
+            }
+            sub.clear();
+            std::string m;
+            const bool ok = scan_one(*d, sub, m);
+            {
+                std::lock_guard lk(st.mu);
+                if (!ok && !st.failed) {
+                    st.failed = true;
+                    st.msg = m;
+                }
+                st.work.insert(st.work.end(), sub.begin(), sub.end());
+                st.busy--;
+            }
+            st.cv.notify_all();
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    worker();
+    for (auto& t : pool) t.join();
+    if (st.failed) {
+        msg = st.msg;
+        return false;
+    }
+    return true;
+}
+
+int scan_threads() {
+    static const int n = [] {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int fallback = static_cast<int>(std::clamp<unsigned>(hw / 2, 1u, 8u));
+        std::string v = nxrt::config_get_str("fs", "scan_threads", "auto");
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty() || v == "auto") return fallback;
+        char* end = nullptr;
+        const long x = std::strtol(v.c_str(), &end, 10);
+        if (!end || *end || x < 0) {
+            NXLOG_W("fs", "[fs] scan_threads = '%s' is not a number or auto: auto (%d threads) is used", v.c_str(), fallback);
+            return fallback;
+        }
+        return static_cast<int>(std::min<long>(x, 32));
+    }();
+    return n;
+}
+
+// The host tree into dir: scan_parallel, or scan with [fs] scan_threads = 0. Logs how long it took and for which folder.
+bool scan_tree(Node& dir, std::string& msg) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int n = scan_threads();
+    const bool ok = n > 0 ? scan_parallel(dir, n, msg) : scan(dir, msg);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::string where;
+    if (!to_utf8(dir.host, where)) where = "?";
+    NXLOG_I("fs", "romfs: folder %s read in %.2f s (%s)", where.c_str(), s,
+            n > 0 ? (std::to_string(n) + " threads, [fs] scan_threads").c_str() : "one thread, [fs] scan_threads = 0");
+    return ok;
+}
+
+// ---- [fs] prescan --------------------------------------------------------------------------------------------------------------
+// Trees read ahead on a background thread (romfs_prescan), by the host path build() gives its root Node (long_path of the absolute
+// path). Never freed: the thread may still be reading when the process ends.
+struct Prescanned {
+    bool done = false;
+    bool ok = false;
+    Node node;
+    std::string msg;
+    double seconds = 0;
+};
+struct PrescanState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::map<std::wstring, Prescanned> trees;
+    std::atomic<uint32_t> taken{0};
+    std::atomic<bool> started{false};
+};
+PrescanState& prescan_state() {
+    static PrescanState* s = new PrescanState();
+    return *s;
+}
+
+// [fs] prescan: drops every tree no build asked for, read or still being read (its thread then finds no entry and keeps nothing), so a
+// later build reads those folders as they are then.
+void drop_unasked_prescans() {
+    PrescanState& ps = prescan_state();
+    if (!ps.started.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(ps.mu);
+    ps.trees.clear();
+}
+
+// The tree of dir.host: the prescanned one when romfs_prescan read (or is reading) it, else scan_tree.
+bool scan_or_prescanned(Node& dir, std::string& msg) {
+    PrescanState& ps = prescan_state();
+    if (ps.started.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lk(ps.mu);
+        auto it = ps.trees.find(dir.host);
+        if (it != ps.trees.end()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            ps.cv.wait(lk, [&] { return it->second.done; });
+            const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            Prescanned p = std::move(it->second);
+            ps.trees.erase(it);
+            lk.unlock();
+            ps.taken.fetch_add(1, std::memory_order_relaxed);
+            std::string where;
+            if (!to_utf8(dir.host, where)) where = "?";
+            NXLOG_I("fs", "romfs: folder %s from the start-up read ([fs] prescan: read in %.2f s on its own thread, waited %.2f s)", where.c_str(),
+                    p.seconds, waited);
+            if (!p.ok) {   // read again now: what failed at the start (a file held by a scanner, a cloud file not yet local) may work by now
+                NXLOG_W("fs", "romfs: the start-up read of %s failed (%s): reading it again", where.c_str(), p.msg.c_str());
+                return scan_tree(dir, msg);
+            }
+            p.node.name = dir.name;
+            p.node.path = dir.path;
+            dir = std::move(p.node);
+            return true;
+        }
+    }
+    return scan_tree(dir, msg);
 }
 
 void sort_tree(Node& d) {
@@ -251,20 +480,50 @@ bool repath(Node& n, const std::string& parent, std::string& msg) {
     return true;
 }
 
+thread_local uint32_t t_clashes = 0;   // files found in two RomFS mods in the layout being built (make_layout resets and reports it)
+
+void mark_from_mod(Node& n) {
+    n.from_mod = !n.is_dir;
+    for (Node& k : n.kids) mark_from_mod(k);
+}
+
+// [fs] mod_name_case (A/B, default ignore): how a mod's file or folder name is matched to the game's. `ignore`: the exact name,
+// else one differing only in ASCII case (as before). `exact`: the exact name only, as Fortune's Eden 1.7.6.13 does (its layered
+// RomFS merges by exact name: src/core/file_sys/vfs/vfs_layered.cpp GetFiles/GetSubdirectories, vfs_cached.cpp GetFile): a mod's
+// `Data/x` then sits beside the game's `data/` as a folder of its own, which the game never opens.
+bool mod_names_exact() {   // read at each merge (layout builds only), so a test can switch it
+    std::string s = nxrt::config_get_str("fs", "mod_name_case", "ignore");
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        if (s != "ignore" && s != "exact") NXLOG_W("mods", "[fs] mod_name_case = %s: not ignore or exact, ignore is used", s.c_str());
+        if (s == "exact") NXLOG_I("mods", "romfs: mod file and folder names match the game's exactly, case included, as on Eden ([fs] mod_name_case = exact)");
+    }
+    return s == "exact";
+}
+
 // Lays the overlay directory `add` over `base`. `taken` counts the files taken from the overlay.
 bool merge(Node& base, Node& add, uint32_t& taken, std::string& msg) {
+    const bool exact = mod_names_exact();
     for (Node& k : add.kids) {
         auto it = std::find_if(base.kids.begin(), base.kids.end(), [&](const Node& b) { return b.name == k.name; });
-        if (it == base.kids.end())
+        if (it == base.kids.end() && !exact)
             it = std::find_if(base.kids.begin(), base.kids.end(), [&](const Node& b) { return same_name_nocase(b.name, k.name); });
         if (it == base.kids.end()) {
             if (!repath(k, base.path, msg)) return false;
+            mark_from_mod(k);
             taken += count_files(k);
             base.kids.push_back(std::move(k));
         } else if (it->is_dir && k.is_dir) {
             if (!merge(*it, k, taken, msg)) return false;
         } else if (!it->is_dir && !k.is_dir) {
+            if (it->from_mod && ++t_clashes <= 50) {   // one line per file for the first 50, the count at the end (make_layout)
+                std::string from;
+                if (!to_utf8(k.host, from)) from = "?";
+                NXLOG_I("mods", "romfs: %s is in two mods: %s is used ([fs] mod_priority)", it->path.c_str(), from.c_str());
+            }
             it->host = k.host;
+            it->from_mod = true;
             it->size = k.size;
             it->src = 0;
             taken++;
@@ -272,6 +531,7 @@ bool merge(Node& base, Node& add, uint32_t& taken, std::string& msg) {
             // a file where the game has a folder, or the other way round: the overlay's entry replaces the game's
             const std::string name = it->name;
             *it = std::move(k);
+            mark_from_mod(*it);
             it->name = name;
             if (!repath(*it, base.path, msg)) return false;
             taken += count_files(*it);
@@ -292,12 +552,12 @@ void flatten(Node& n, std::vector<Node*>& dirs, std::vector<Node*>& files) {
 }
 
 struct Segment {
-    enum class Kind : uint8_t { kHeader, kTables, kZero, kFile };
+    enum class Kind : uint8_t { kHeader, kTables, kZero, kFile, kMem };
     uint64_t off = 0;            // image offset
     uint64_t len = 0;
     Kind kind = Kind::kZero;
     uint64_t src = 0;            // kHeader/kTables: offset in that buffer; kFile: offset in the host file
-    uint32_t file = 0;           // kFile: index into Layout::files
+    uint32_t file = 0;           // kFile, kMem: index into Layout::files
 };
 
 struct FileRec {
@@ -306,7 +566,31 @@ struct FileRec {
     uint64_t image_off = 0;
     uint64_t src = 0;            // offset of the data in the host file
     std::string path;            // path inside the image ("/a/b.bin"), for the first-read note
+    std::shared_ptr<const std::vector<uint8_t>> mem;   // set: the content is here (an edited file), the host file is not read
+    int16_t overlay = -1;        // the RomFS mod the file comes from (index into Layout::overlay_names), -1: the game's
 };
+
+// The whole of a file of the tree (a host file, or its range of a package). False when it cannot be read.
+bool read_whole(const Node& f, std::vector<uint8_t>& out) {
+    HANDLE h = CreateFileW(f.host.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    out.resize(static_cast<size_t>(f.size));
+    uint64_t done = 0;
+    bool ok = true;
+    while (ok && done < f.size) {
+        const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(f.size - done, 1ull << 30));
+        const uint64_t ofs = f.src + done;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(ofs & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(ofs >> 32);
+        DWORD got = 0;
+        ok = ReadFile(h, out.data() + done, chunk, &got, &ov) && got == chunk;
+        done += chunk;
+    }
+    CloseHandle(h);
+    return ok;
+}
 
 // Everything build() produces. Replaced as a whole.
 struct Layout {
@@ -318,10 +602,12 @@ struct Layout {
     std::vector<Segment> segs;          // contiguous, covering [0, size)
     std::vector<FileRec> files;         // in data order
     std::map<std::string, uint32_t> by_path;
+    std::vector<std::string> overlay_names;   // per applied RomFS mod: its name (the folder holding its romfs folder), for the reports
 };
 
 // Lays out the host folder: entries sorted by full path in each table, file data in that order, 16-byte aligned.
-bool make_layout(const std::string& host_dir, const std::vector<std::string>& overlays, Layout& L, std::string* err) {
+bool make_layout(const std::string& host_dir, const std::vector<std::string>& overlays, const RomfsEdits* edits, Layout& L,
+                 std::string* err) {
     std::string msg;
     std::wstring wdir;
     const bool packaged = nup::is_nup(host_dir);
@@ -338,11 +624,14 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     Node root;
     root.is_dir = true;
     root.host = long_path(abs.wstring());
-    if (!(packaged ? scan_nup(host_dir, root, msg) : scan(root, msg))) {
+    if (!(packaged ? scan_nup(host_dir, root, msg) : scan_or_prescanned(root, msg))) {
+        drop_unasked_prescans();
         if (err) *err = msg;
         return false;
     }
     uint32_t taken = 0;
+    t_clashes = 0;
+    std::vector<std::wstring> overlay_hosts;   // the applied overlays' folders, parallel to L.overlay_names
     for (const std::string& o : overlays) {
         std::wstring wo;
         std::error_code oec;
@@ -355,7 +644,7 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         ov.is_dir = true;
         ov.host = long_path(oabs.wstring());
         std::string omsg;
-        if (!scan(ov, omsg)) {
+        if (!scan_or_prescanned(ov, omsg)) {
             NXLOG_W("fs", "romfs overlay '%s' left out: %s", o.c_str(), omsg.c_str());
             continue;
         }
@@ -369,14 +658,51 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         root = std::move(merged);
         taken += n;
         NXLOG_I("fs", "romfs overlay '%s': %u files", o.c_str(), n);
+        {   // the mod's name: "mods/<name>/romfs" gives <name>, any other folder its own name
+            std::filesystem::path q = oabs;
+            if (!q.has_filename()) q = q.parent_path();
+            std::string leaf;
+            const bool is_romfs = to_utf8(q.filename().wstring(), leaf) && same_name_nocase(leaf, "romfs");
+            const std::filesystem::path named = is_romfs && q.has_parent_path() ? q.parent_path().filename() : q.filename();
+            std::string name;
+            if (!to_utf8(named.wstring(), name) || name.empty()) name = o;
+            L.overlay_names.push_back(name);
+            overlay_hosts.push_back(ov.host);
+        }
     }
     if (!overlays.empty()) sort_tree(root);
+    drop_unasked_prescans();   // [fs] prescan: the trees this build did not ask for, read or still being read
 
     std::vector<Node*> dirs{&root}, files;
     flatten(root, dirs, files);
     auto by_path = [](const Node* a, const Node* b) { return a->path < b->path; };
     std::sort(dirs.begin(), dirs.end(), by_path);
     std::sort(files.begin(), files.end(), by_path);
+
+    // Edits by code mods: the file as it stands after the overlays, changed in memory. Its size is the edited one from here on.
+    uint32_t edited = 0;
+    if (edits && edits->wants && edits->edit) {
+        for (Node* f : files) {
+            if (!edits->wants(f->path)) continue;
+            if (f->size > edits->max_size) {
+                NXLOG_W("fs", "romfs: %s is too large to be edited by a mod (%llu bytes): served as it is", f->path.c_str(),
+                        static_cast<unsigned long long>(f->size));
+                continue;
+            }
+            std::vector<uint8_t> data;
+            if (!read_whole(*f, data)) {
+                NXLOG_W("fs", "romfs: %s cannot be read for a mod's edit: served as it is", f->path.c_str());
+                continue;
+            }
+            const uint64_t before = f->size;
+            if (!edits->edit(f->path, data)) continue;
+            f->size = data.size();
+            f->mem = std::make_shared<const std::vector<uint8_t>>(std::move(data));
+            edited++;
+            NXLOG_I("fs", "romfs: %s edited by a code mod: %llu -> %llu bytes", f->path.c_str(), static_cast<unsigned long long>(before),
+                    static_cast<unsigned long long>(f->size));
+        }
+    }
 
     // Entry offsets in the two tables (root first: its path is empty).
     uint64_t dir_bytes = 0, file_bytes = 0;
@@ -485,8 +811,16 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         const uint64_t img = kPartitionOfs + f->data;
         if (img > cursor) L.segs.push_back({cursor, img - cursor, Segment::Kind::kZero, 0, 0});
         const uint32_t idx = static_cast<uint32_t>(L.files.size());
-        L.files.push_back({f->host, f->size, img, f->src, f->path});
-        if (f->size > 0) L.segs.push_back({img, f->size, Segment::Kind::kFile, f->src, idx});
+        L.files.push_back({f->host, f->size, img, f->src, f->path, f->mem});
+        // a file from a RomFS mod: its host path lies in that mod's folder (the last mod laid down wins, as in merge)
+        for (size_t o = overlay_hosts.size(); o-- > 0;) {
+            const std::wstring& oh = overlay_hosts[o];
+            if (f->host.size() > oh.size() && f->host.compare(0, oh.size(), oh) == 0 && (f->host[oh.size()] == L'\\' || f->host[oh.size()] == L'/')) {
+                L.files.back().overlay = static_cast<int16_t>(o);
+                break;
+            }
+        }
+        if (f->size > 0) L.segs.push_back({img, f->size, f->mem ? Segment::Kind::kMem : Segment::Kind::kFile, f->mem ? 0 : f->src, idx});
         L.by_path[f->path] = idx;
         cursor = img + f->size;
         data_bytes += f->size;
@@ -500,6 +834,8 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     L.stats.data_bytes = data_bytes;
     L.stats.data_offset = kPartitionOfs;
     L.stats.overlay_files = taken;
+    if (t_clashes > 50) NXLOG_I("mods", "romfs: %u files in all are in two mods (the first 50 are named above)", t_clashes);
+    L.stats.edited_files = edited;
     L.built = true;
     return true;
 }
@@ -533,9 +869,15 @@ struct RomfsImage::Impl {
             if (idx >= read_seen.size() || read_seen[idx]) return;
             read_seen[idx] = 1;
         }
-        const std::string& path = l.files[idx].path;
-        NXLOG_D("fs", "romfs: first read of %s", path.c_str());
-        diag_note_file("rom", path.c_str());
+        const FileRec& fr = l.files[idx];
+        NXLOG_D("fs", "romfs: first read of %s", fr.path.c_str());
+        // the crash and device-lost reports list these: a file from a mod, or changed by a code mod, says so (#121)
+        if (fr.overlay >= 0 && static_cast<size_t>(fr.overlay) < l.overlay_names.size())
+            diag_note_file("rom", (fr.path + "  [mod: " + l.overlay_names[static_cast<size_t>(fr.overlay)] + (fr.mem ? ", edited by a code mod]" : "]")).c_str());
+        else if (fr.mem)
+            diag_note_file("rom", (fr.path + "  [edited by a code mod]").c_str());
+        else
+            diag_note_file("rom", fr.path.c_str());
     }
     mutable std::vector<OpenSlot> cache;    // at most kOpenFiles entries
     mutable uint64_t tick = 0;
@@ -569,6 +911,7 @@ struct RomfsImage::Impl {
     bool read_host(uint32_t idx, uint64_t ofs, uint8_t* out, uint64_t n) const {
         std::shared_ptr<HandleBox> box = acquire(idx);
         if (!box) return false;
+        mem::heap_touch(reinterpret_cast<uint64_t>(out), n);   // [memory] heap_lazy_commit: ReadFile fails on uncommitted pages
         const mem::ww::OsWriteScope ws(out, n);   // ReadFile fails on a page the write tracker made read-only
         while (n > 0) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n, 1ull << 30));
@@ -586,12 +929,73 @@ struct RomfsImage::Impl {
     }
 };
 
+void romfs_prescan(const std::vector<std::string>& folders) {
+    PrescanState& ps = prescan_state();
+    if (ps.started.exchange(true)) return;
+    std::vector<std::wstring> hosts;
+    {
+        std::lock_guard<std::mutex> lk(ps.mu);
+        for (const std::string& f : folders) {
+            std::wstring w;
+            std::error_code ec;
+            if (f.empty() || nup::is_nup(f) || !to_wide(f, w)) continue;
+            const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(w), ec);
+            if (ec || !std::filesystem::is_directory(abs, ec)) continue;
+            const std::wstring host = long_path(abs.wstring());
+            if (ps.trees.count(host)) continue;
+            ps.trees[host];   // pending: a build() that needs it waits
+            hosts.push_back(host);
+        }
+    }
+    if (hosts.empty()) return;
+    NXLOG_I("fs", "romfs: reading %zu folder(s) ahead on a background thread ([fs] prescan)", hosts.size());
+    try {
+    std::thread([hosts] {
+        PrescanState& ps = prescan_state();
+        for (const std::wstring& h : hosts) {
+            Node n;
+            n.is_dir = true;
+            n.host = h;
+            std::string msg;
+            const auto t0 = std::chrono::steady_clock::now();
+            bool ok = false;
+            try {
+                ok = scan_tree(n, msg);
+            } catch (const std::exception& e) {   // no thread for the parallel read, no memory: build() reads the folder again itself
+                ok = false;
+                msg = std::string("start-up read failed: ") + e.what();
+                n = Node();
+            }
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            {
+                std::lock_guard<std::mutex> lk(ps.mu);
+                auto it = ps.trees.find(h);
+                if (it != ps.trees.end()) {
+                    it->second.node = std::move(n);
+                    it->second.ok = ok;
+                    it->second.msg = msg;
+                    it->second.seconds = sec;
+                    it->second.done = true;
+                }
+            }
+            ps.cv.notify_all();
+        }
+    }).detach();
+    } catch (const std::exception& e) {   // no thread: nothing is pending, build() reads the folders itself
+        NXLOG_W("fs", "romfs: the read-ahead thread could not start (%s): folders are read when the game opens its RomFS", e.what());
+        std::lock_guard<std::mutex> lk(ps.mu);
+        ps.trees.clear();
+    }
+}
+
+uint32_t romfs_prescan_taken() { return prescan_state().taken.load(std::memory_order_relaxed); }
+
 RomfsImage::RomfsImage() : p_(std::make_unique<Impl>()) {}
 RomfsImage::~RomfsImage() = default;
 
-bool RomfsImage::build(const std::string& host_dir, std::string* err, const std::vector<std::string>& overlays) {
+bool RomfsImage::build(const std::string& host_dir, std::string* err, const std::vector<std::string>& overlays, const RomfsEdits* edits) {
     Layout fresh;
-    const bool ok = make_layout(host_dir, overlays, fresh, err);
+    const bool ok = make_layout(host_dir, overlays, edits, fresh, err);
     std::lock_guard<std::mutex> lk(p_->mu);
     p_->cache.clear();
     p_->l = ok ? std::move(fresh) : Layout{};
@@ -622,6 +1026,10 @@ bool RomfsImage::read(uint64_t offset, void* dst, uint64_t len) const {
             case Segment::Kind::kFile:
                 p_->note_read(g.file);
                 if (!p_->read_host(g.file, g.src + within, out, n)) return false;
+                break;
+            case Segment::Kind::kMem:
+                p_->note_read(g.file);
+                std::memcpy(out, L.files[g.file].mem->data() + within, n);
                 break;
         }
         out += n;

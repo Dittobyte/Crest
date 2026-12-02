@@ -203,6 +203,23 @@ void fn_clear() {
     g_byhost = {};
 }
 
+uint64_t fn_generation() {
+    return (uint64_t(g_fn_epoch.load(std::memory_order_acquire)) << 40) ^ g_fn_count.load(std::memory_order_acquire);
+}
+
+std::vector<uint64_t> host_function_starts() {
+    {
+        std::lock_guard<std::mutex> lk(g_byhost_lock);
+        g_byhost.built_for = ~decltype(g_byhost.built_for)(0);   // rebuild: replacements at an existing address do not change the count
+    }
+    guest_function_of(0);   // (re)builds g_byhost for the functions registered so far
+    std::lock_guard<std::mutex> lk(g_byhost_lock);
+    std::vector<uint64_t> out;
+    out.reserve(g_byhost.v.size());
+    for (const auto& e : g_byhost.v) out.push_back(e.first);
+    return out;
+}
+
 uint64_t guest_function_of(uint64_t host_rip) {
     std::lock_guard<std::mutex> lk(g_byhost_lock);
     size_t n = g_fn_count.load(std::memory_order_relaxed);
@@ -349,7 +366,11 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
     }
     if (hle_is_thunk(addr)) {
         Thunk& t = *g_thunks[thunk_index(addr)];
-        t.calls.fetch_add(1, std::memory_order_relaxed);
+        // The call count of an implemented function is a statistic only (the overlay's call list), and every thread that calls it writes
+        // the same cache line: 2.5% of Fortune's Weave's main thread, whose NVN calls race the GFX workers'. Counted on request
+        // ([hle] count_calls = true); a logging stub is always counted (its warning below is paced by the count).
+        static const bool count_all = config_get_bool("hle", "count_calls", false);
+        if (count_all || !t.fn) t.calls.fetch_add(1, std::memory_order_relaxed);
         const char* saved = t_hle_name;
         t_hle_name = t.name.c_str();
         // [hle] trace: the line is written after the handler ran, so it carries the result (x0) next to the arguments

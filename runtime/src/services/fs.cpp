@@ -12,7 +12,10 @@
 // Command ids, argument layouts: Switchbrew "Filesystem services", ScarletNX fs.swipc (GPL-3.0-or-later), Ryujinx IFileSystemProxy (MIT).
 // The commit/recovery design is smo-recomp runtime/fs/nnfs.c (GPL-3.0), see fs_volume.h.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
+#include <atomic>
+#include <chrono>
 #include <algorithm>
+#include <cwctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +25,7 @@
 #include <sstream>
 
 #include "fs_romfs.h"
+#include "nxrt/boot_timeline.h"
 #include "nxrt/nup.h"
 #include "fs_volume.h"
 #include "nxrt/config.h"
@@ -208,17 +212,43 @@ bool get_path(const Request& req, size_t n, std::string* out, uint32_t* err) {
     return fs::normalize_path(reinterpret_cast<const char*>(static_cast<uintptr_t>(b.addr)), static_cast<size_t>(std::min<uint64_t>(b.size, kPathBuf)), out, err);
 }
 
-#define PATH_OR_FAIL(var, n)                       \
+// A game module's say over the paths of the account save data (services.h set_save_path_hook): `sr` is the save's host folder, empty for
+// every other file system.
+std::atomic<SavePathHook> g_save_path_hook{nullptr};
+void slot_path(const std::string& sr, std::string* path, bool write) {
+    if (sr.empty()) return;
+    if (const SavePathHook h = g_save_path_hook.load()) h(sr, path, write);
+}
+
+// `write`: the command changes the file system (creates, deletes, renames, or opens for writing).
+#define PATH_OR_FAIL(var, n, write)                \
     std::string var;                               \
     {                                              \
         uint32_t perr = 0;                         \
         if (!get_path(req, n, &var, &perr)) return perr; \
+        slot_path(sr, &var, write);                \
     }
 
 // Gauges (include/nxrt/gauge.h). An open file or directory counts while its service object lives: the command handlers hold OpenCount.
 GaugeCounter g_open_files("fs.open_files");
 GaugeCounter g_open_dirs("fs.open_dirs");
 GaugeCounter g_bytes_read("fs.bytes_read");   // bytes returned by IFile::Read so far
+// Reads of files and of the RomFS storage, for the hitch line and the load breakdown ([diag] load_log): KiB read and the time the
+// reads themselves took (the host read, not the IPC around it; the game's decompression is guest code and not in it).
+std::atomic<uint64_t> g_read_bytes{0};
+std::atomic<uint64_t> g_read_ns{0};
+const bool g_read_hitch = (nxrt::hitch_add_counter("fs_read_kb", []() -> uint64_t { return g_read_bytes.load(std::memory_order_relaxed) >> 10; }),
+                           nxrt::hitch_add_counter("fs_read_ms", []() -> uint64_t { return g_read_ns.load(std::memory_order_relaxed) / 1000000; }),
+                           true);
+// Times one read into the two counters above.
+struct ReadTimer {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    void done(uint64_t bytes) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        g_read_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+        g_read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+};
 struct OpenCount {
     explicit OpenCount(GaugeCounter& g) : c(g) { c.add(1); }
     ~OpenCount() { c.sub(1); }
@@ -236,7 +266,9 @@ std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::stri
             const ipc::Buffer out = req.out_buf(0);
             if (!out.addr && size) return fs::rc::kInvalidArgument;
             uint64_t got = 0;
+            ReadTimer rt;
             const uint32_t r = f->read(off, reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), std::min(size, out.size), &got);
+            rt.done(got);
             if (r) return r;
             g_bytes_read.add(static_cast<int64_t>(got));
             rsp.push<uint64_t>(got);
@@ -300,47 +332,54 @@ std::shared_ptr<Service> make_dir(std::vector<fs::DirItem> items) {
 }
 
 std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string label) {
-    return make_iface("nn::fssrv::sf::IFileSystem", [v, label](Service& s) {
-        s.add_cmd(0, "CreateFile", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+    // the host folder of an account save, for the save path hook (which may keep several copies of the save in it: no size limit then)
+    std::string sr;
+    if (v->journalled() && label.rfind("save:account/", 0) == 0 && g_save_path_hook.load()) {
+        const auto u8root = root_of(label.substr(5)).u8string();
+        sr.assign(u8root.begin(), u8root.end());
+        v->set_capacity(0);
+    }
+    return make_iface("nn::fssrv::sf::IFileSystem", [v, label, sr](Service& s) {
+        s.add_cmd(0, "CreateFile", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(p, 0, true);
             return v->create_file(p, req.arg<int64_t>(8));
         });
-        s.add_cmd(1, "DeleteFile", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(1, "DeleteFile", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(p, 0, true);
             return v->delete_file(p);
         });
-        s.add_cmd(2, "CreateDirectory", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(2, "CreateDirectory", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(p, 0, true);
             return v->create_dir(p);
         });
-        s.add_cmd(3, "DeleteDirectory", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(3, "DeleteDirectory", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(p, 0, true);
             return v->delete_dir(p);
         });
-        s.add_cmd(4, "DeleteDirectoryRecursively", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(4, "DeleteDirectoryRecursively", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(p, 0, true);
             return v->delete_dir_recursive(p);
         });
-        s.add_cmd(5, "RenameFile", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(a, 0);
-            PATH_OR_FAIL(b, 1);
+        s.add_cmd(5, "RenameFile", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(a, 0, true);
+            PATH_OR_FAIL(b, 1, true);
             return v->rename_file(a, b);
         });
-        s.add_cmd(6, "RenameDirectory", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(a, 0);
-            PATH_OR_FAIL(b, 1);
+        s.add_cmd(6, "RenameDirectory", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(a, 0, true);
+            PATH_OR_FAIL(b, 1, true);
             return v->rename_dir(a, b);
         });
-        s.add_cmd(7, "GetEntryType", [v](Request& req, Response& rsp) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(7, "GetEntryType", [v, sr](Request& req, Response& rsp) -> uint32_t {
+            PATH_OR_FAIL(p, 0, false);
             uint32_t t = 0;
             const uint32_t r = v->entry_type(p, &t);
             if (r) return r;
             rsp.push<uint32_t>(t);
             return 0;
         });
-        s.add_cmd(8, "OpenFile", [v, label](Request& req, Response& rsp) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(8, "OpenFile", [v, label, sr](Request& req, Response& rsp) -> uint32_t {
+            PATH_OR_FAIL(p, 0, (req.arg<uint32_t>(0) & (fs::kModeWrite | fs::kModeAppend)) != 0);
             std::shared_ptr<fs::VFile> f;
             const uint32_t r = v->open_file(p, req.arg<uint32_t>(0), &f);
             diag_note_file("open", (label + p).c_str());
@@ -351,8 +390,8 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
             rsp.push_object(make_file(f, p));
             return 0;
         });
-        s.add_cmd(9, "OpenDirectory", [v, label](Request& req, Response& rsp) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(9, "OpenDirectory", [v, label, sr](Request& req, Response& rsp) -> uint32_t {
+            PATH_OR_FAIL(p, 0, false);
             std::vector<fs::DirItem> items;
             const uint32_t r = v->list_dir(p, &items);
             diag_note_file("dir", (label + p).c_str());
@@ -364,25 +403,25 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
             rsp.push_object(make_dir(std::move(keep)));
             return 0;
         });
-        s.add_cmd(10, "Commit", [v](Request&, Response&) -> uint32_t { return v->commit(); });
-        s.add_cmd(11, "GetFreeSpaceSize", [v](Request& req, Response& rsp) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(10, "Commit", [v, sr](Request&, Response&) -> uint32_t { return v->commit(); });
+        s.add_cmd(11, "GetFreeSpaceSize", [v, sr](Request& req, Response& rsp) -> uint32_t {
+            PATH_OR_FAIL(p, 0, false);
             const uint64_t cap = v->capacity();
             const uint64_t used = v->used_bytes();
             rsp.push<int64_t>(cap ? static_cast<int64_t>(cap > used ? cap - used : 0) : (int64_t{1} << 40));
             return 0;
         });
-        s.add_cmd(12, "GetTotalSpaceSize", [v](Request& req, Response& rsp) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(12, "GetTotalSpaceSize", [v, sr](Request& req, Response& rsp) -> uint32_t {
+            PATH_OR_FAIL(p, 0, false);
             rsp.push<int64_t>(v->capacity() ? static_cast<int64_t>(v->capacity()) : (int64_t{1} << 40));
             return 0;
         });
-        s.add_cmd(13, "CleanDirectoryRecursively", [v](Request& req, Response&) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(13, "CleanDirectoryRecursively", [v, sr](Request& req, Response&) -> uint32_t {
+            PATH_OR_FAIL(p, 0, true);
             return v->clean_dir_recursive(p);
         });
-        s.add_cmd(14, "GetFileTimeStampRaw", [v](Request& req, Response& rsp) -> uint32_t {
-            PATH_OR_FAIL(p, 0);
+        s.add_cmd(14, "GetFileTimeStampRaw", [v, sr](Request& req, Response& rsp) -> uint32_t {
+            PATH_OR_FAIL(p, 0, false);
             fs::FileTimes t;
             const uint32_t r = v->file_times(p, &t);
             if (r) return r;
@@ -410,7 +449,10 @@ std::shared_ptr<Service> make_storage_rom(std::shared_ptr<fs::RomfsImage> img) {
             const ipc::Buffer out = req.out_buf(0);
             if (!out.addr || out.size < static_cast<uint64_t>(size)) return fs::rc::kInvalidArgument;
             if (static_cast<uint64_t>(off) + static_cast<uint64_t>(size) > img->size()) return fs::rc::kOutOfRange;
-            return img->read(static_cast<uint64_t>(off), reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), static_cast<uint64_t>(size)) ? 0 : fs::rc::kGenericFailure;
+            ReadTimer rt;
+            const bool ok = img->read(static_cast<uint64_t>(off), reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), static_cast<uint64_t>(size));
+            rt.done(ok ? static_cast<uint64_t>(size) : 0);
+            return ok ? 0 : fs::rc::kGenericFailure;
         });
         s.add_cmd(1, "Write", [](Request&, Response&) -> uint32_t { return kUnsupportedWrite; });
         s.add_cmd(2, "Flush", [](Request&, Response&) -> uint32_t { return 0; });
@@ -426,6 +468,57 @@ std::shared_ptr<Service> make_storage_rom(std::shared_ptr<fs::RomfsImage> img) {
     });
 }
 
+// An emulator's code patches in a mod's exefs/ (.ips, .ips32, .pchtxt, also in a folder below exefs/, ...): anything but the DLLs
+// mods_dll.cpp loads and the hook site lists (.sites) Set up reads for them
+bool has_exefs_patches(const RomfsMod& m) {
+    if (exefs_patch_files(m.exefs)) return true;
+    std::error_code ec;
+    for (const stdfs::directory_entry& e : stdfs::directory_iterator(stdfs::u8path(m.exefs), ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::wstring ext = e.path().extension().wstring();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+        if (ext != L".dll" && ext != L".sites") return true;
+    }
+    return false;
+}
+
+// What the last Set up did with each mod's exefs patches: <[fs] exefs>/exefs_mods.txt (fefw_build.py write_exefs_record), lines
+// "applied<TAB>mod", "left out<TAB>mod<TAB>why", "not used<TAB>mod". Empty when the file is missing (no Set up since, or no patches).
+std::map<std::string, std::pair<std::string, std::string>> exefs_record() {
+    std::map<std::string, std::pair<std::string, std::string>> out;
+    const std::string dir = config_get_str("fs", "exefs", "");
+    if (dir.empty()) return out;
+    std::ifstream f(stdfs::u8path(dir) / "exefs_mods.txt");
+    std::string line;
+    while (f && std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const size_t a = line.find('\t');
+        if (a == std::string::npos) continue;
+        const size_t b = line.find('\t', a + 1);
+        const std::string name = line.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
+        out[name] = {line.substr(0, a), b == std::string::npos ? std::string() : line.substr(b + 1)};
+    }
+    return out;
+}
+
+// The start-up log line for a mod with exefs patches: what the last Set up did with them, not only that Set up applies them.
+void log_exefs_patches(const RomfsMod& m, const std::map<std::string, std::pair<std::string, std::string>>& rec) {
+    const auto it = rec.find(m.name);
+    // .ips / .ips32 / .pchtxt: what Set up applies (other files in exefs/ are an emulator's and not used here)
+    const bool patches = exefs_patch_files(m.exefs);
+    if (it == rec.end() && !patches)
+        NXLOG_I("mods", "%s: exefs files other than .ips / .ips32 / .pchtxt patches and DLLs are not used", m.name.c_str());
+    else if (it == rec.end())
+        NXLOG_W("mods", "%s: exefs patches are not in this build (Set up applies them, not the start-up): press Set up to apply them", m.name.c_str());
+    else if (it->second.first == "applied")
+        NXLOG_I("mods", "%s: exefs patches applied by Set up", m.name.c_str());
+    else if (it->second.first == "left out")
+        NXLOG_W("mods", "%s: exefs patches left out by the last Set up: %s", m.name.c_str(), it->second.second.c_str());
+    else
+        NXLOG_I("mods", "%s: exefs patches are for another version of the game (none for this main)", m.name.c_str());
+}
+
 std::shared_ptr<fs::RomfsImage> rom_image() {
     std::lock_guard<std::mutex> lk(st().mu);
     if (st().rom) return st().rom;
@@ -434,22 +527,44 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     std::string err;
     const std::string dir = romfs_dir();
     std::vector<std::string> overlays;
+    const auto record = exefs_record();
+    std::vector<std::pair<std::string, std::string>> romfs_mods;   // (name, host folder)
     for (const RomfsMod& m : installed_mods()) {
-        if (m.has_exefs) NXLOG_W("mods", "%s: exefs patches are left out (the game code is compiled ahead of time)", m.name.c_str());
+        if (m.has_exefs && has_exefs_patches(m)) log_exefs_patches(m, record);
         if (!m.romfs.empty()) {
             NXLOG_I("mods", "%s: RomFS from %s", m.name.c_str(), m.romfs.c_str());
-            overlays.push_back(m.romfs);
+            romfs_mods.emplace_back(m.name, m.romfs);
         }
     }
-    if (!img->build(dir, &err, overlays)) {
+    // [fs] mod_priority: which mod's file is used when two mods have the same path. first (default): as Eden and the yuzu family
+    // (file_sys/patch_manager.cpp: mod folders sorted by name bytes, the first layer that has the file wins), so a pack tested
+    // there gets the same files. last: the mod sorted last (ignoring case) wins, as before. Overlays are laid over each other in
+    // order with the later replacing, so for first they are laid in reverse byte order.
+    const std::string prio = config_get_str("fs", "mod_priority", "first");
+    if (prio != "last") {
+        if (prio != "first") NXLOG_W("mods", "[fs] mod_priority = %s: not first or last, first is used", prio.c_str());
+        std::sort(romfs_mods.begin(), romfs_mods.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+    }
+    if (romfs_mods.size() > 1)
+        NXLOG_I("mods", "RomFS mods: where two have the same file, the %s ([fs] mod_priority = %s)",
+                prio == "last" ? "one sorted last (ignoring case) wins" : "one sorted first (by name bytes) wins, as on Eden",
+                prio == "last" ? "last" : "first");
+    for (const auto& m : romfs_mods) overlays.push_back(m.second);
+    // code mods' file edits (nxrt/mod_api.h edit_file): applied to the tree with the RomFS mods laid over it
+    fs::RomfsEdits edits;
+    edits.wants = &modapi::file_edit_wanted;
+    edits.edit = &modapi::file_edit_run;
+    if (!img->build(dir, &err, overlays, &edits)) {
         NXLOG_E("fs", "RomFS folder '%s' cannot be served: %s (set [fs] romfs)", dir.c_str(), err.c_str());
         st().rom_failed = true;
         return nullptr;
     }
+    boot_mark("RomFS ready (with its mods)");
     const fs::RomfsImage::Stats s = img->stats();
     NXLOG_I("fs", "RomFS image from %s: %u files, %u directories, %llu bytes of data, image size %llu", dir.c_str(), s.files, s.dirs,
             static_cast<unsigned long long>(s.data_bytes), static_cast<unsigned long long>(img->size()));
     if (!overlays.empty()) NXLOG_I("mods", "%zu RomFS mod(s), %u files from mods", overlays.size(), s.overlay_files);
+    if (s.edited_files) NXLOG_I("mods", "%u file(s) edited by code mods", s.edited_files);
     // [fs] romfs_files: the file count of the complete RomFS of the supported version (the game sets it). A dump well short of it (the
     // base game's RomFS beside the update's code, a copy that stopped part way) boots and then crashes on a file that is not there (#64).
     if (const int64_t want = config_get_int("fs", "romfs_files", 0); want > 0 && s.files < want * 95 / 100) {
@@ -838,6 +953,21 @@ void register_fs() {
             installed_aoc().size(), aoc_dir().c_str());
 }
 
+// [fs] prescan (C1): the RomFS folder and the RomFS mods' folders are read on a background thread from here on, while the window and the
+// Vulkan device are made; rom_image() takes the trees (the game opens its RomFS 1.5 to 3 s later). The game's main calls this once [fs]
+// romfs is final (after its --romfs argument), not register_fs: the service tests and --build-pipelines never ask for the RomFS.
+void start_romfs_prescan() {
+    static const bool prescan = config_get_bool("fs", "prescan", true);
+    if (!prescan) return;
+    std::vector<std::string> folders{romfs_dir()};
+    for (const ModInfo& m : mods_list())   // the mods rom_image() lays over the game's files (installed_mods: romfs on in mod.ini)
+        if (m.has_romfs && m.romfs_on) {
+            const std::u8string u = (std::filesystem::u8path(m.dir) / "romfs").u8string();
+            folders.emplace_back(reinterpret_cast<const char*>(u.data()), u.size());
+        }
+    fs::romfs_prescan(folders);
+}
+
 void fs_reset() {
     std::lock_guard<std::mutex> lk(st().mu);
     st().rom.reset();
@@ -845,6 +975,21 @@ void fs_reset() {
     st().aoc_rom.clear();
     st().saves.clear();
     st().ids.clear();
+}
+
+void set_save_path_hook(SavePathHook hook) { g_save_path_hook.store(hook); }
+
+bool read_romfs_file(const std::string& path, std::vector<uint8_t>& out, uint64_t max_bytes) {
+    out.clear();
+    const std::shared_ptr<fs::RomfsImage> img = rom_image();
+    uint64_t off = 0, size = 0;
+    if (!img || !img->file_extent(path, &off, &size) || size > max_bytes) return false;
+    out.resize(static_cast<size_t>(size));
+    if (size && !img->read(off, out.data(), size)) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 namespace fsapi {

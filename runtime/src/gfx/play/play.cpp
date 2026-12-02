@@ -8,11 +8,15 @@
 //                                                            present mode), the ImGui overlay and the settings page
 //   hid sampling thread                                      PlaySource::poll (200 Hz): reads the pad snapshot and asks the binding engine for the
 //                                                            keyboard and mouse contribution at that instant
+#include "nxrt/pgo.h"
+#include "nxrt/gauge.h"
 #include "nxrt/extras.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/play.h"
 
 #include <windows.h>
+
+#include <zstd.h>
 
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_keycode.h>
@@ -63,6 +67,21 @@
 #include "pad_orient.h"
 
 namespace nxrt::play {
+
+// zstd for code mods (nxrt/mod_api.h zstd_decompress / zstd_compress; handed to services::modapi::set_codec)
+static int64_t mod_zstd_decompress(const void* src, uint64_t src_size, void* dst, uint64_t cap) {
+    if (!dst) {
+        const unsigned long long n = ZSTD_getFrameContentSize(src, static_cast<size_t>(src_size));
+        return n == ZSTD_CONTENTSIZE_UNKNOWN || n == ZSTD_CONTENTSIZE_ERROR ? -1 : static_cast<int64_t>(n);
+    }
+    const size_t n = ZSTD_decompress(dst, static_cast<size_t>(cap), src, static_cast<size_t>(src_size));
+    return ZSTD_isError(n) ? -1 : static_cast<int64_t>(n);
+}
+static int64_t mod_zstd_compress(const void* src, uint64_t src_size, void* dst, uint64_t cap, int level) {
+    if (!dst) return static_cast<int64_t>(ZSTD_compressBound(static_cast<size_t>(src_size)));
+    const size_t n = ZSTD_compress(dst, static_cast<size_t>(cap), src, static_cast<size_t>(src_size), level ? level : ZSTD_CLEVEL_DEFAULT);
+    return ZSTD_isError(n) ? -1 : static_cast<int64_t>(n);
+}
 namespace {
 // Keep-alive pump: the window's events are normally pumped at the frame boundary. While the game boots or loads it can go ten seconds and
 // more without one, and Windows then calls the window "Not Responding". busy_pump runs before every SVC (svc_set_busy_hook); on the
@@ -305,8 +324,17 @@ const char* window_mode_name(platform::FullscreenMode m) {
     return "?";
 }
 
-// Master volume (live). The mute while the window has no focus is set every frame (update_hook) and on focus changes.
-void apply_audio(const AudioSettings& a) { audio::set_master_volume(static_cast<float>(a.volume)); }
+// Master volume and the output device (live). The mute while the window has no focus is set every frame (update_hook) and on focus changes.
+// The device goes to [audio] device, which the XAudio2 sink checks once a second and opens again when it changed (audio_xaudio2.cpp
+// follow_device); a device set by the environment (NXRT_AUDIO_DEVICE) stays.
+void apply_audio(const AudioSettings& a) {
+    audio::set_master_volume(static_cast<float>(a.volume));
+    const std::string want = a.device.empty() ? std::string("default") : a.device;
+    if (std::strcmp(config_source("audio", "device"), "env") != 0 && config_get_str("audio", "device", "default") != want) {
+        config_set("audio", "device", want.c_str());
+        NXLOG_I(kTag, "audio output device: %s (the sink opens it within a second)", want.c_str());
+    }
+}
 
 void apply_unfocused_mute() {
     G& st = g();
@@ -468,7 +496,10 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
         st.dirty = false;
     }
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
+    nxrt::load_log_flush();                         // a load still open: its breakdown line
+    nxrt::session_log("session at exit");          // the whole session's frame times (fps, 1% and 0.1% lows)
     nxrt::log_flush();
+    nxrt::profile_flush();                          // profile-guided builds: the counters (TerminateProcess skips the profile runtime's atexit)
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
     for (;;) Sleep(1000);
@@ -734,7 +765,7 @@ void poll_pads(uint64_t now) {
         st.overlay->set_keyboard_abxy(st.settings.pad.label_abxy);
         pf.buttons &= ~st.overlay->set_keyboard_pad(pf.buttons, pf.left.x, pf.left.y);
         // the menu's pad chord and its gamepad navigation; the press that opens or closes it stays away from the game until released
-        pf.buttons &= ~st.overlay->set_menu_pad(pf.buttons, pf.left.x, pf.left.y);
+        pf.buttons &= ~st.overlay->set_menu_pad(pf.buttons, pf.left.x, pf.left.y, pf.right.x, pf.right.y);
     }
     // The settings menu or the on-screen keyboard is open: the pad does not reach the game (the keyboard and mouse are held back the same way in
     // handle_event).
@@ -1024,6 +1055,13 @@ int update_hook(::Ctx*, uint64_t, void*) {
     }
     if (!playing) input::mouse_delta_take();         // aim only counts what arrives while the game is playing (not under one of its menus)
 
+    {   // [play] log_status, live: the F1 menu writes it; read again every two seconds
+        static uint64_t checked = 0;
+        if (now - checked > 2000 * kMs) {
+            checked = now;
+            st.log_status = config_get_bool("play", "log_status", false);
+        }
+    }
     if (st.log_status && now - st.last_status_ns > 1000 * kMs) {
         st.last_status_ns = now;
         GameStatus gs;
@@ -1175,10 +1213,16 @@ public:
     void cancel_capture() override { g().capture_state.store(0); }
     bool reserved_key(const InputId& id) const override {
         G& st = g();
-        return st.overlay && id.kind == InKind::Key && id.code == st.overlay->toggle_scancode();
+        if (!st.overlay || id.kind != InKind::Key) return false;
+        const int mods = st.overlay->mods_scancode();   // the Mods window's key (0 = SDL_SCANCODE_UNKNOWN: none)
+        return id.code == st.overlay->toggle_scancode() || (mods != 0 && id.code == mods);
     }
 };
 Host g_host;
+
+}  // namespace
+UiHost* ui_host() { return &g_host; }
+namespace {
 
 void toggle_fps_counter() {
     Settings s = g_host.settings();
@@ -1236,10 +1280,6 @@ SelfTestHost* selftest_host() {
 extras::Settings merge_env(const extras::Settings& from_file) {
     const extras::Settings env = extras::settings_from_config();
     extras::Settings r = from_file;
-    auto set = [](const char* name) {
-        const char* v = std::getenv(name);
-        return v != nullptr && v[0] != '\0';
-    };
     if (config_has("hdr", "mode")) r.hdr.mode = env.hdr.mode;
     if (config_has("hdr", "format")) r.hdr.format = env.hdr.format;
     if (config_has("hdr", "peak_nits")) r.hdr.peak_nits = env.hdr.peak_nits;
@@ -1247,6 +1287,7 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     if (config_has("hdr", "highlight_boost")) r.hdr.highlight_boost = env.hdr.highlight_boost;
     if (config_has("upscale", "mode")) r.upscale.mode = env.upscale.mode;
     if (config_has("upscale", "sharpness")) r.upscale.sharpness = env.upscale.sharpness;
+    if (config_has("upscale", "dlss_preset")) r.upscale.dlss_preset = env.upscale.dlss_preset;
     if (config_has("upscale", "quality")) r.upscale.quality = env.upscale.quality;
     if (config_has("upscale", "scene_scale")) r.upscale.scene_scale = env.upscale.scene_scale;
     if (config_has("upscale", "fsr_dll")) r.upscale.fsr_dll = env.upscale.fsr_dll;
@@ -1311,6 +1352,10 @@ bool load() {
     else audio::set_master_volume(static_cast<float>(st.settings.audio.volume));
     if (config_has("audio", "device")) st.settings.audio.device = config_get_str("audio", "device", "default");
     else config_set("audio", "device", st.settings.audio.device.c_str());
+    // Speakers: the file's choice becomes [audio] channels unless the ini or the environment set it. The audio services read it when the
+    // game opens its audio renderer (services/audio.cpp configured_channels, audren HostAudioDevice), which is after this.
+    if (config_has("audio", "channels")) st.settings.audio.channels = config_get_int("audio", "channels", 2) == 6 ? 6 : 2;
+    else config_set("audio", "channels", st.settings.audio.channels == 6 ? "6" : "2");
     st.capture_mouse = config_get_bool("play", "capture_mouse", true);
     st.late_sample = config_get_bool("play", "late_sample", true);
     st.quit_on_close = config_get_bool("play", "quit_on_close", true);
@@ -1429,6 +1474,9 @@ bool start(const StartOptions& opt) {
     if (gp && gp->frame_update) st.hook_update = hook_add_entry(st.base + gp->frame_update, &update_hook);
     else NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
     if (gp && gp->install) gp->install(st.base, &g_game_host, st.settings);
+    // code mods (mods/<name>/exefs/*.dll, nxrt/mod_api.h) after the game's own hooks, so theirs run after the game's at a shared site
+    services::modapi::set_codec({&mod_zstd_decompress, &mod_zstd_compress});   // zstd lives in this half of the runtime
+    services::modapi::load_dll_mods(st.base, gp ? gp->frame_update : 0);
     apply_frame_cap(st.settings);      // the game's hooks may have set a frame cap floor (frame_limiter.h)
     st.started = true;
     NXLOG_I(kTag, "play mode started (%s, overlay %s, base 0x%llx, game %s, frame hook %u)", st.window ? "window" : "no window", st.overlay ? "on" : "off",
@@ -1455,6 +1503,11 @@ void stop() {
     }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
     st.started = false;
+}
+
+void open_settings_menu() {
+    G& st = g();
+    if (st.overlay) st.overlay->set_visible(true);
 }
 
 Stats stats() {

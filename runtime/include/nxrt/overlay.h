@@ -42,6 +42,7 @@ public:
     bool visible() const;
     void toggle();
     int toggle_scancode() const;             // SDL scancode of the toggle key
+    int mods_scancode() const;               // SDL scancode of the Mods window's key ([gfx] mods_key), SDL_SCANCODE_UNKNOWN = none
     void set_toggle_scancode(int sc);
     // The on-screen keyboard (the software keyboard applet's question, services_api.h swkbdui): drawn over the game whenever a question is
     // open, menu or not (the menu is not drawn meanwhile). While it is up it takes the keyboard, the mouse and the pad (handle_event returns
@@ -71,8 +72,11 @@ public:
     // set_keyboard_pad. The chord ([gfx] overlay_pad, default "minus+plus"; "none" turns it off) shows and hides the overlay. While it is
     // visible the pad drives ImGui's gamepad navigation: A activate, B back, the d-pad and the left stick move, L / R and ZL / ZR are the
     // shoulders (X, Y, + and - are not passed on). Returns the buttons the game must not see: all while visible, then those still held from
-    // the press that closed it until they are released.
-    uint64_t set_menu_pad(uint64_t buttons, int lx, int ly);
+    // the press that closed it until they are released. The right stick (rx, ry, the same range) is not given to ImGui: a game's menu reads
+    // it with menu_right_stick (Fortune's Weave moves its F1 window with it).
+    uint64_t set_menu_pad(uint64_t buttons, int lx, int ly, int rx = 0, int ry = 0);
+    // The right stick at the last pad poll, -1..1 each (y: up = +); 0, 0 while the overlay is hidden.
+    void menu_right_stick(float* x, float* y) const;
 
     // Applies menu choices that cannot be made in the middle of a frame. Call before Renderer::begin_frame().
     void apply_pending();
@@ -104,5 +108,11 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 };
+
+// The code mods' panels (mod API version 5, add_panel) into the current ImGui window: used by the Mods window and the menu's Mods tab.
+// Call only while building the overlay's UI.
+void draw_mod_panels();
+// Whether any code mod added a panel (the menu shows its Mods tab only then).
+bool has_mod_panels();
 
 }  // namespace nxrt::gfx

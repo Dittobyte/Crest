@@ -2,7 +2,9 @@
 // SPIR-V rewrites (declarations in nvn_spirv_patch.h).
 #include "nvn_spirv_patch.h"
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <map>
 
 namespace nxrt::nvn::be::gpu {
@@ -872,6 +874,7 @@ namespace nxrt::nvn::be::gpu {
 bool spirv_int_samplers(const std::vector<uint32_t>& in, const std::vector<SpvIntSampler>& slots, std::vector<uint32_t>& out) {
     enum : uint32_t { OpTypeIntOp = 21, OpTypeFloatOp = 22, OpTypeVectorOp = 23, OpTypeImageOp = 25, OpTypeSampledImageOp = 27,
                       OpTypePointerOp = 32, OpFunctionOp = 54, OpVariableOp = 59, OpLoadOp = 61, OpDecorateOp = 71,
+                      OpExtInstOp = 12, OpVectorShuffleOp = 79, OpCompositeExtractOp = 81, OpCompositeInsertOp = 82,
                       OpImageSampleImplicitLodOp = 87, OpImageSampleExplicitLodOp = 88, OpImageSampleProjImplicitLodOp = 91,
                       OpImageSampleProjExplicitLodOp = 92, OpImageFetchOp = 95, OpImageGatherOp = 96, OpImageOp = 100,
                       OpImageQuerySizeLodOp = 103, OpImageQuerySizeOp = 104, OpImageQueryLodOp = 105, OpImageQueryLevelsOp = 106,
@@ -981,8 +984,15 @@ bool spirv_int_samplers(const std::vector<uint32_t>& in, const std::vector<SpvIn
     for (const auto& [var, wk] : work) vars[var] = &wk;
     struct Edit { uint32_t new_type = 0, new_result = 0, cast_type = 0; };
     std::map<size_t, Edit> edits;                                  // by instruction position
+    // Words of these instructions that are literals, not ids: the extended instruction number (OpExtInst), the indices of OpCompositeExtract /
+    // OpCompositeInsert and the components of OpVectorShuffle. A literal that equals the id of a sampler variable (SMax is 42 and the
+    // variable was %42) is not a use of it.
+    auto is_literal = [](uint32_t op, uint32_t k) {
+        return (op == OpExtInstOp && k == 4) || (op == OpCompositeExtractOp && k >= 4) || ((op == OpCompositeInsertOp || op == OpVectorShuffleOp) && k >= 5);
+    };
     auto mentions = [&](const uint32_t* w, uint32_t len, const std::map<uint32_t, const Work*>& ids, uint32_t from) {
-        for (uint32_t k = from; k < len; ++k) if (ids.count(w[k])) return true;
+        const uint32_t op = w[0] & 0xffff;
+        for (uint32_t k = from; k < len; ++k) if (!is_literal(op, k) && ids.count(w[k])) return true;
         return false;
     };
     for (const Inst& n : insts) {
@@ -1136,6 +1146,570 @@ std::vector<SpvIntSampler> spirv_predict_int_fetches(const std::vector<uint32_t>
     for (uint32_t v : vars)
         if (has_fetch.count(v) && !bad.count(v)) slots.push_back({set_of[v], binding_of[v], false});
     return slots;
+}
+
+}  // namespace nxrt::nvn::be::gpu
+
+namespace nxrt::nvn::be::gpu {
+
+bool spirv_alpha_test(const std::vector<uint32_t>& in, uint32_t func, std::vector<uint32_t>& out) {
+    enum : uint32_t { OpEntryPointOp = 15, OpTypeIntOp = 21, OpTypeBoolOp = 20, OpTypeFloatOp = 22, OpTypeVectorOp = 23, OpTypeStructOp = 30,
+                      OpTypePointerOp = 32, OpConstantOp = 43, OpFunctionOp = 54, OpFunctionEndOp = 56, OpVariableOp = 59, OpLoadOp = 61,
+                      OpAccessChainOp = 65, OpDecorateOp = 71, OpMemberDecorateOp = 72, OpCompositeExtractOp = 81, OpFOrdEqualOp = 180,
+                      OpFOrdNotEqualOp = 182, OpFOrdLessThanOp = 184, OpFOrdGreaterThanOp = 186, OpFOrdLessThanEqualOp = 188,
+                      OpFOrdGreaterThanEqualOp = 190, OpSelectionMergeOp = 247, OpLabelOp = 248, OpBranchConditionalOp = 250, OpKillOp = 252,
+                      OpReturnOp = 253, DecBlock = 2, DecOffset = 35, DecLocation = 30, DecIndex = 32, DecComponent = 31, StorageOutput = 3,
+                      StoragePushConstant = 9, ModelFragment = 4 };
+    if (in.size() < 5 || func < 1 || func > 7) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t bound = in[3], f32 = 0, boolean = 0, int32 = 0, int_zero = 0, entry_func = 0;
+    uint32_t entries = 0;
+    size_t first_function = 0, first_type = 0;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> vec_parts, ptr_of;     // vector -> (component, count); pointer -> (storage, pointee)
+    std::map<uint32_t, uint32_t> location, index, component;
+    std::vector<std::pair<uint32_t, uint32_t>> outputs;                        // (variable, pointer type)
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpFunctionOp) { if (!first_function) first_function = n.at; continue; }
+        if (first_function) continue;
+        if (!first_type && n.op >= 19 && n.op < OpDecorateOp) first_type = n.at;   // the annotations end where the type declarations start
+        if (n.op == OpEntryPointOp && n.len >= 4) { if (!entries++ && w[1] == ModelFragment) entry_func = w[2]; }
+        else if (n.op == OpTypeFloatOp && n.len >= 3 && w[2] == 32) f32 = w[1];
+        else if (n.op == OpTypeBoolOp && n.len == 2) boolean = w[1];
+        else if (n.op == OpTypeIntOp && n.len == 4 && w[2] == 32 && w[3] == 1) int32 = w[1];
+        else if (n.op == OpTypeVectorOp && n.len == 4) vec_parts[w[1]] = {w[2], w[3]};
+        else if (n.op == OpTypePointerOp && n.len == 4) ptr_of[w[1]] = {w[2], w[3]};
+        else if (n.op == OpDecorateOp && n.len >= 4 && w[2] == DecLocation) location[w[1]] = w[3];
+        else if (n.op == OpDecorateOp && n.len >= 4 && w[2] == DecIndex) index[w[1]] = w[3];
+        else if (n.op == OpDecorateOp && n.len >= 4 && w[2] == DecComponent) component[w[1]] = w[3];
+        else if (n.op == OpVariableOp && n.len >= 4 && w[3] == StorageOutput) outputs.emplace_back(w[2], w[1]);
+        else if (n.op == OpVariableOp && n.len >= 4 && w[3] == StoragePushConstant) return false;   // the module has its own push constants
+    }
+    if (entries != 1 || !entry_func || !f32 || !first_function || !first_type) return false;
+    for (const Inst& n : insts)                                              // an OpConstant 0 of the 32-bit signed type, when there is one
+        if (n.at < first_function && n.op == OpConstantOp && n.len == 4 && int32 && in[n.at + 1] == int32 && in[n.at + 3] == 0) int_zero = in[n.at + 2];
+    uint32_t var = 0, vec4 = 0;
+    for (const auto& [v, pt] : outputs) {
+        auto l = location.find(v);
+        if (l == location.end() || l->second != 0) continue;
+        if ((index.count(v) && index[v] != 0) || (component.count(v) && component[v] != 0)) continue;
+        auto p = ptr_of.find(pt);
+        if (p == ptr_of.end() || p->second.first != StorageOutput) continue;
+        auto vp = vec_parts.find(p->second.second);
+        if (vp == vec_parts.end() || vp->second.first != f32 || vp->second.second != 4) continue;
+        var = v;
+        vec4 = p->second.second;
+        break;
+    }
+    if (!var) return false;
+    // New declarations, before the first function: a push constant block { float alpha_ref; } (offset 0, the fragment stage's range of the
+    // alpha-test pipeline layout) and what it needs. Its decorations go where the annotations end.
+    std::vector<uint32_t> decls, annots;
+    if (!boolean) {
+        boolean = bound++;
+        decls.insert(decls.end(), {(2u << 16) | OpTypeBoolOp, boolean});
+    }
+    if (!int32) {
+        int32 = bound++;
+        decls.insert(decls.end(), {(4u << 16) | OpTypeIntOp, int32, 32u, 1u});
+    }
+    if (!int_zero) {
+        int_zero = bound++;
+        decls.insert(decls.end(), {(4u << 16) | OpConstantOp, int32, int_zero, 0u});
+    }
+    const uint32_t block = bound++, ptr_block = bound++, ptr_float = bound++, pc_var = bound++;
+    annots.insert(annots.end(), {(3u << 16) | OpDecorateOp, block, DecBlock, (5u << 16) | OpMemberDecorateOp, block, 0u, DecOffset, 0u});
+    decls.insert(decls.end(), {(3u << 16) | OpTypeStructOp, block, f32});
+    decls.insert(decls.end(), {(4u << 16) | OpTypePointerOp, ptr_block, StoragePushConstant, block});
+    decls.insert(decls.end(), {(4u << 16) | OpTypePointerOp, ptr_float, StoragePushConstant, f32});
+    decls.insert(decls.end(), {(4u << 16) | OpVariableOp, ptr_block, pc_var, StoragePushConstant});
+    uint32_t cmp = 0;
+    switch (func) {
+        case 1: cmp = OpFOrdLessThanOp; break;             // NEVER: a < a is false
+        case 2: cmp = OpFOrdLessThanOp; break;
+        case 3: cmp = OpFOrdEqualOp; break;
+        case 4: cmp = OpFOrdLessThanEqualOp; break;
+        case 5: cmp = OpFOrdGreaterThanOp; break;
+        case 6: cmp = OpFOrdNotEqualOp; break;
+        default: cmp = OpFOrdGreaterThanEqualOp; break;
+    }
+    out.clear();
+    out.reserve(in.size() + decls.size() + annots.size() + 48);
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    bool in_entry = false;
+    uint32_t returns = 0;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.at == first_type) out.insert(out.end(), annots.begin(), annots.end());
+        if (n.at == first_function) out.insert(out.end(), decls.begin(), decls.end());
+        if (n.op == OpFunctionOp) in_entry = w[2] == entry_func;
+        else if (n.op == OpFunctionEndOp) in_entry = false;
+        if (in_entry && n.op == OpReturnOp) {
+            const uint32_t v = bound++, a = bound++, rp = bound++, r = bound++, c = bound++, merge = bound++, kill = bound++;
+            const uint32_t rhs = func == 1 ? a : r;
+            const uint32_t seq[] = {(4u << 16) | OpLoadOp, vec4, v, var,
+                                    (5u << 16) | OpCompositeExtractOp, f32, a, v, 3,
+                                    (5u << 16) | OpAccessChainOp, ptr_float, rp, pc_var, int_zero,
+                                    (4u << 16) | OpLoadOp, f32, r, rp,
+                                    (5u << 16) | cmp, boolean, c, a, rhs,
+                                    (3u << 16) | OpSelectionMergeOp, merge, 0,
+                                    (4u << 16) | OpBranchConditionalOp, c, merge, kill,
+                                    (2u << 16) | OpLabelOp, kill,
+                                    (1u << 16) | OpKillOp,
+                                    (2u << 16) | OpLabelOp, merge};
+            out.insert(out.end(), std::begin(seq), std::end(seq));
+            ++returns;
+        }
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
+    }
+    if (!returns) return false;
+    out[3] = bound;
+    return true;
+}
+
+}  // namespace nxrt::nvn::be::gpu
+
+// ---- spirv_native_float_add -------------------------------------------------------------------------------------------------------------
+
+namespace nxrt::nvn::be::gpu {
+
+// ---- spirv_relax_exact ------------------------------------------------------------------------------------------------------------------
+int spirv_relax_exact(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5 || in[0] != 0x07230203u) return 0;
+    std::vector<uint32_t> w;
+    w.reserve(in.size());
+    w.insert(w.end(), in.begin(), in.begin() + 5);
+    int n = 0;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (len == 0 || i + len > in.size()) return 0;     // not a module this can walk
+        if (op == 71 && len == 3 && in[i + 2] == 42) ++n;   // OpDecorate <id> NoContraction
+        else w.insert(w.end(), in.begin() + static_cast<std::ptrdiff_t>(i), in.begin() + static_cast<std::ptrdiff_t>(i + len));
+        i += len;
+    }
+    if (n == 0) return 0;
+    out = std::move(w);
+    return n;
+}
+
+// ---- spirv_no_unroll ---------------------------------------------------------------------------------------------------------------------
+int spirv_no_unroll(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5 || in[0] != 0x07230203u) return 0;
+    std::vector<uint32_t> w = in;
+    int n = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t len = w[i] >> 16, op = w[i] & 0xffff;
+        if (len == 0 || i + len > w.size()) return 0;     // not a module this can walk
+        if (op == 246 && len >= 4) {                       // OpLoopMerge merge continue control [parameters]
+            const uint32_t want = (w[i + 3] & ~1u) | 2u;   // Unroll off, DontUnroll on; the other bits and their parameters stay
+            if (w[i + 3] != want) {
+                w[i + 3] = want;
+                ++n;
+            }
+        }
+        i += len;
+    }
+    if (n == 0) return 0;
+    out = std::move(w);
+    return n;
+}
+
+int spirv_native_float_add(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpExtension = 10, OpCapability = 17, OpTypeRuntimeArray = 29, OpTypeStruct = 30,
+        OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpMemberDecorate = 72, OpCopyObject = 83, OpBitcast = 124, OpFAdd = 129,
+        OpAtomicCompareExchange = 230, OpLabel = 248, OpAtomicFAddEXT = 6035,
+        CapAtomicFloat32AddEXT = 6033, DecArrayStride = 6, DecBlock = 2, DecBufferBlock = 3, DecBinding = 33, DecDescriptorSet = 34,
+        DecAliased = 20, StorageFunction = 7, StorageUniform = 2, StorageBuffer = 12,
+    };
+    if (in.size() < 5 || in[0] != 0x07230203) return 0;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return 0;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    const uint32_t version = in[1];
+    uint32_t f32 = 0, u32 = 0;
+    bool has_cap = false, has_ext = false;
+    size_t after_cap = 0, after_caps = 0, first_type = 0, first_function = 0;
+    std::map<uint32_t, size_t> def;                          // result id -> index in insts (instructions with a result type)
+    std::map<uint32_t, uint32_t> rtarr, var_sc, var_type;   // runtime array -> element; variable -> storage class / pointer type
+    std::map<uint32_t, std::vector<uint32_t>> structs;      // struct -> member types
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> ptr;  // pointer type -> (storage class, pointee)
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> ptr_of;
+    const char kExt[] = "SPV_EXT_shader_atomic_float_add";
+    for (size_t k = 0; k < insts.size(); ++k) {
+        const Inst& n = insts[k];
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpCapability) after_cap = n.at + n.len;
+        if (n.op == OpCapability || n.op == OpExtension) after_caps = n.at + n.len;
+        if (n.op == OpCapability && n.len == 2 && w[1] == CapAtomicFloat32AddEXT) has_cap = true;
+        if (n.op == OpExtension && n.len >= 2 && std::strncmp(reinterpret_cast<const char*>(&w[1]), kExt, (n.len - 1) * 4) == 0) has_ext = true;
+        if (!first_type && is_type_or_constant(n.op)) first_type = n.at;
+        if (!first_function && n.op == OpFunction) first_function = n.at;
+        if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) f32 = w[1];
+        else if (n.op == OpTypeInt && n.len == 4 && w[2] == 32 && w[3] == 0) u32 = w[1];
+        else if (n.op == OpTypeRuntimeArray && n.len == 3) rtarr[w[1]] = w[2];
+        else if (n.op == OpTypeStruct) structs[w[1]].assign(w + 2, w + n.len);
+        else if (n.op == OpTypePointer && n.len == 4) { ptr[w[1]] = {w[2], w[3]}; ptr_of[{w[2], w[3]}] = w[1]; }
+        else if (n.op == OpVariable && n.len >= 4) { var_sc[w[2]] = w[3]; var_type[w[2]] = w[1]; }
+        if ((n.op == OpLoad || n.op == OpBitcast || n.op == OpFAdd || n.op == OpAccessChain || n.op == OpAtomicCompareExchange) && n.len >= 3)
+            def[w[2]] = k;
+    }
+    if (!f32 || !u32 || !after_cap || !first_type || !first_function) return 0;
+    auto def_of = [&](uint32_t id, uint32_t op) -> const uint32_t* {
+        auto it = def.find(id);
+        if (it == def.end() || insts[it->second].op != op) return nullptr;
+        return &in[insts[it->second].at];
+    };
+    // A bitcast to uint of a load of a Function variable: that variable (0: not this shape).
+    auto bits_of_load = [&](uint32_t id, size_t* load_k) -> uint32_t {
+        const uint32_t* b = def_of(id, OpBitcast);
+        if (!b || b[1] != u32) return 0;
+        const uint32_t* l = def_of(b[3], OpLoad);
+        if (!l) return 0;
+        auto sc = var_sc.find(l[3]);
+        if (sc == var_sc.end() || sc->second != StorageFunction) return 0;
+        *load_k = def[b[3]];
+        return l[3];
+    };
+
+    struct Hit { size_t cas_k; uint32_t buffer_var, value; };
+    std::vector<Hit> hits;
+    for (size_t k = 0; k < insts.size(); ++k) {
+        if (insts[k].op != OpAtomicCompareExchange || insts[k].len != 9) continue;
+        const uint32_t* c = &in[insts[k].at];
+        if (c[1] != u32) continue;
+        size_t cmp_load = 0, add_load = 0;
+        const uint32_t L = bits_of_load(c[8], &cmp_load);
+        if (!L) continue;
+        const uint32_t* vb = def_of(c[7], OpBitcast);
+        const uint32_t* fa = vb && vb[1] == u32 ? def_of(vb[3], OpFAdd) : nullptr;
+        if (!fa || fa[1] != f32) continue;
+        uint32_t value = 0;
+        for (int side = 0; side < 2 && !value; ++side) {
+            const uint32_t* fb = def_of(fa[3 + side], OpBitcast);   // the float view of L
+            const uint32_t* fl = fb && fb[1] == f32 ? def_of(fb[3], OpLoad) : nullptr;
+            const uint32_t* dl = def_of(fa[3 + side], OpLoad);       // or L itself is a float variable
+            if (fl && fl[3] == L) { add_load = def[fb[3]]; value = fa[4 - side]; }
+            else if (dl && dl[3] == L && dl[1] == f32) { add_load = def[fa[3 + side]]; value = fa[4 - side]; }
+        }
+        if (!value) continue;
+        // Both loads of L and the CAS in one block, with no store to L between: the CAS compares against what the add started from.
+        const size_t from = std::min(cmp_load, add_load);
+        if (from > k) continue;
+        bool clean = true;
+        for (size_t j = from; j < k && clean; ++j) {
+            if (insts[j].op == OpLabel) clean = false;
+            if (insts[j].op == OpStore && in[insts[j].at + 1] == L) clean = false;
+        }
+        if (!clean) continue;
+        // The pointer: an access chain into a buffer variable whose block is { uint[] }.
+        const uint32_t* ac = def_of(c[3], OpAccessChain);
+        if (!ac || ac[0] >> 16 < 5) continue;
+        auto vt = var_type.find(ac[3]);
+        if (vt == var_type.end()) continue;
+        const uint32_t sc = var_sc[ac[3]];
+        if (sc != StorageUniform && sc != StorageBuffer) continue;
+        auto pt = ptr.find(vt->second);
+        if (pt == ptr.end()) continue;
+        auto st = structs.find(pt->second.second);
+        if (st == structs.end() || st->second.size() != 1) continue;
+        auto ra = rtarr.find(st->second[0]);
+        if (ra == rtarr.end() || ra->second != u32) continue;
+        hits.push_back({k, ac[3], value});
+    }
+    if (hits.empty()) return 0;
+
+    // A float alias for each buffer: runtime array of float, the same block decorations, a variable at the same set and binding.
+    uint32_t bound = in[3];
+    std::vector<uint32_t> caps, exts, decos, decls;
+    if (!has_cap) caps.insert(caps.end(), {(2u << 16) | OpCapability, CapAtomicFloat32AddEXT});
+    if (!has_ext) {
+        const uint32_t n = static_cast<uint32_t>(sizeof(kExt) + 3) / 4;
+        std::vector<uint32_t> s(n, 0);
+        std::memcpy(s.data(), kExt, sizeof(kExt));
+        exts.push_back(((n + 1) << 16) | OpExtension);
+        exts.insert(exts.end(), s.begin(), s.end());
+    }
+    auto pointer = [&](uint32_t sc, uint32_t pointee) -> uint32_t {
+        auto it = ptr_of.find({sc, pointee});
+        if (it != ptr_of.end()) return it->second;
+        const uint32_t id = bound++;
+        decls.insert(decls.end(), {(4u << 16) | OpTypePointer, id, sc, pointee});
+        ptr_of[{sc, pointee}] = id;
+        return id;
+    };
+    std::map<uint32_t, uint32_t> alias;   // buffer variable -> float alias
+    for (const Hit& h : hits) {
+        if (alias.count(h.buffer_var)) continue;
+        const uint32_t sc = var_sc[h.buffer_var];
+        const uint32_t old_struct = ptr[var_type[h.buffer_var]].second;
+        const uint32_t arr = bound++, blk = bound++, var = bound++;
+        decls.insert(decls.end(), {(3u << 16) | OpTypeRuntimeArray, arr, f32});
+        decls.insert(decls.end(), {(3u << 16) | OpTypeStruct, blk, arr});
+        const uint32_t blk_ptr = pointer(sc, blk);
+        decls.insert(decls.end(), {(4u << 16) | OpVariable, blk_ptr, var, sc});
+        decos.insert(decos.end(), {(4u << 16) | OpDecorate, arr, DecArrayStride, 4u});
+        bool set = false, binding = false;
+        for (const Inst& n : insts) {
+            const uint32_t* w = &in[n.at];
+            if (n.op == OpDecorate && n.len >= 3 && w[1] == old_struct && (w[2] == DecBlock || w[2] == DecBufferBlock)) {
+                decos.push_back(in[n.at]);
+                decos.push_back(blk);
+                decos.insert(decos.end(), w + 2, w + n.len);
+            } else if (n.op == OpMemberDecorate && n.len >= 4 && w[1] == old_struct && w[2] == 0) {
+                decos.push_back(in[n.at]);
+                decos.push_back(blk);
+                decos.insert(decos.end(), w + 2, w + n.len);
+            } else if (n.op == OpDecorate && n.len == 4 && w[1] == h.buffer_var && (w[2] == DecDescriptorSet || w[2] == DecBinding)) {
+                decos.insert(decos.end(), {in[n.at], var, w[2], w[3]});
+                (w[2] == DecBinding ? binding : set) = true;
+            }
+        }
+        if (!set || !binding) return 0;
+        // The two views of one buffer may alias: the compiler must not reorder the uint view's loads around the float view's add.
+        decos.insert(decos.end(), {(3u << 16) | OpDecorate, var, DecAliased});
+        bool aliased = false;
+        for (const Inst& n : insts)
+            if (n.op == OpDecorate && n.len == 3 && in[n.at + 1] == h.buffer_var && in[n.at + 2] == DecAliased) aliased = true;
+        if (!aliased) decos.insert(decos.end(), {(3u << 16) | OpDecorate, h.buffer_var, DecAliased});
+        alias[h.buffer_var] = var;
+    }
+    std::map<size_t, std::vector<uint32_t>> before;   // insts index of a CAS -> the access chain and the add that go in front of it
+    std::map<size_t, uint32_t> cas_hit;
+    for (const Hit& h : hits) {
+        const uint32_t* c = &in[insts[h.cas_k].at];
+        const uint32_t* ac = def_of(c[3], OpAccessChain);
+        const uint32_t elem_ptr = pointer(var_sc[h.buffer_var], f32);
+        const uint32_t ac_id = bound++, add_id = bound++;
+        std::vector<uint32_t>& b = before[h.cas_k];
+        const uint32_t ac_len = ac[0] >> 16;
+        b.push_back((ac_len << 16) | OpAccessChain);
+        b.insert(b.end(), {elem_ptr, ac_id, alias[h.buffer_var]});
+        b.insert(b.end(), ac + 4, ac + ac_len);
+        b.insert(b.end(), {(7u << 16) | OpAtomicFAddEXT, f32, add_id, ac_id, c[4], c[5], h.value});
+    }
+
+    const bool interface_all = version >= 0x00010400;   // SPIR-V 1.4+: the entry point lists every global variable it uses
+    out.clear();
+    out.reserve(in.size() + caps.size() + exts.size() + decos.size() + decls.size() + 32 * hits.size());
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    for (size_t k = 0; k < insts.size(); ++k) {
+        const Inst& n = insts[k];
+        const uint32_t* w = &in[n.at];
+        if (n.at == first_type) out.insert(out.end(), decos.begin(), decos.end());
+        if (n.at == first_function) out.insert(out.end(), decls.begin(), decls.end());
+        if (n.op == OpEntryPoint && interface_all) {
+            out.push_back(((n.len + static_cast<uint32_t>(alias.size())) << 16) | OpEntryPoint);
+            out.insert(out.end(), w + 1, w + n.len);
+            for (const auto& a : alias) out.push_back(a.second);
+        } else if (before.count(k)) {
+            const std::vector<uint32_t>& b = before[k];
+            out.insert(out.end(), b.begin(), b.end());
+            out.insert(out.end(), {(4u << 16) | OpCopyObject, w[1], w[2], w[8]});   // the CAS "returns" the comparator: the loop ends
+        } else {
+            out.insert(out.end(), w, w + n.len);
+        }
+        if (n.at + n.len == after_cap) out.insert(out.end(), caps.begin(), caps.end());
+        if (n.at + n.len == after_caps) out.insert(out.end(), exts.begin(), exts.end());
+    }
+    out[3] = bound;
+    return static_cast<int>(hits.size());
+}
+
+}  // namespace nxrt::nvn::be::gpu
+
+// ---- 64-bit floats to 32-bit (spirv_lower_float64) ----------------------------------------------------------------------------
+namespace nxrt::nvn::be::gpu {
+namespace {
+
+enum : uint32_t {
+    kOpSourceContinued = 2, kOpSource = 3, kOpSourceExtension = 4, kOpName = 5, kOpMemberName = 6, kOpString = 7, kOpLine = 8,
+    kOpExtension = 10, kOpExtInstImport = 11, kOpExtInst = 12, kOpMemoryModel = 14, kOpEntryPoint = 15, kOpExecutionMode = 16,
+    kOpCapability = 17, kOpTypeVoid = 19, kOpTypeInt = 21, kOpTypeFloat = 22, kOpTypePointer = 32, kOpTypeForwardPointer = 39,
+    kOpConstantFirst = 41, kOpConstant = 43, kOpConstantComposite = 44, kOpConstantLast = 52, kOpFunction = 54,
+    kOpDecorate = 71, kOpMemberDecorate = 72, kOpCompositeConstruct = 80, kOpCopyObject = 83, kOpFConvert = 115, kOpBitcast = 124,
+    kOpExecutionModeId = 331, kOpModuleProcessed = 330, kOpNoLine = 317,
+    kCapFloat64 = 10, kStorageFunction = 7, kGlslPackDouble = 59, kGlslUnpackDouble = 60,
+};
+
+// Instructions whose word 1 is not a result type (so a literal or an id there is not taken for one).
+bool no_result_type(uint32_t op) {
+    switch (op) {
+        case kOpSourceContinued: case kOpSource: case kOpSourceExtension: case kOpName: case kOpMemberName: case kOpString: case kOpLine:
+        case kOpExtension: case kOpExtInstImport: case kOpMemoryModel: case kOpEntryPoint: case kOpExecutionMode: case kOpCapability:
+        case kOpDecorate: case kOpMemberDecorate: case kOpModuleProcessed: case kOpNoLine: case kOpExecutionModeId:
+            return true;
+        default:
+            return op >= kOpTypeVoid && op <= kOpTypeForwardPointer;   // type declarations: word 1 is their own id
+    }
+}
+
+}  // namespace
+
+bool spirv_lower_float64(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (len == 0 || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    auto W = [&](const Inst& n, uint32_t k) { return in[n.at + k]; };
+
+    // Pass 1: the types and imports involved.
+    std::map<uint32_t, uint32_t> f64, f32, u32;   // ids (value unused)
+    std::map<uint32_t, uint32_t> glsl;
+    std::map<uint32_t, uint32_t> is_type;
+    bool cap64 = false;
+    for (const Inst& n : insts) {
+        if (n.op >= kOpTypeVoid && n.op <= kOpTypeForwardPointer && n.len >= 2) is_type[W(n, 1)] = n.op;
+        if (n.op == kOpTypeFloat && n.len >= 3) (W(n, 2) == 64 ? f64 : W(n, 2) == 32 ? f32 : is_type)[W(n, 1)] = n.op;
+        if (n.op == kOpTypeInt && n.len >= 4 && W(n, 2) == 32 && W(n, 3) == 0) u32[W(n, 1)] = 1;
+        if (n.op == kOpCapability && n.len >= 2 && W(n, 1) == kCapFloat64) cap64 = true;
+        if (n.op == kOpExtInstImport && n.len >= 3) {
+            const char* name = reinterpret_cast<const char*>(&in[n.at + 2]);
+            const size_t room = (n.len - 2) * 4;
+            if (std::strncmp(name, "GLSL.std.450", room) == 0) glsl[W(n, 1)] = 1;
+        }
+    }
+    if (f64.empty() || f32.empty() || !cap64) return false;
+    const uint32_t float32 = f32.begin()->first;
+
+    // Pointers to a double: only in function variables (memory the host or other shaders also see keeps its layout). The pointer
+    // type is mapped onto an existing Function pointer to float, or kept with float as its pointee.
+    std::map<uint32_t, uint32_t> remap;   // type id -> the type it becomes
+    std::map<uint32_t, uint32_t> drop;    // declarations left out
+    for (const auto& kv : f64) { remap[kv.first] = float32; drop[kv.first] = 1; }
+    uint32_t f32_fn_ptr = 0;
+    for (const Inst& n : insts)
+        if (n.op == kOpTypePointer && n.len == 4 && W(n, 2) == kStorageFunction && f32.count(W(n, 3)) && !f32_fn_ptr) f32_fn_ptr = W(n, 1);
+    std::map<uint32_t, uint32_t> f64_ptr;
+    for (const Inst& n : insts) {
+        if (n.op != kOpTypePointer || n.len != 4 || !f64.count(W(n, 3))) continue;
+        if (W(n, 2) != kStorageFunction) return false;
+        f64_ptr[W(n, 1)] = 1;
+        if (f32_fn_ptr) { remap[W(n, 1)] = f32_fn_ptr; drop[W(n, 1)] = 1; }
+        else f32_fn_ptr = W(n, 1);   // this declaration stays, with float as its pointee
+    }
+    // No other type may contain a double or a pointer to one (vectors, matrices, arrays, structs, function signatures, ...).
+    for (const Inst& n : insts) {
+        if (!(n.op >= kOpTypeVoid && n.op <= kOpTypeForwardPointer) || n.op == kOpTypeFloat || n.op == kOpTypeInt) continue;
+        if (n.op == kOpTypePointer) {
+            if (n.len == 4 && f64_ptr.count(W(n, 3))) return false;   // a pointer to a pointer to a double
+            continue;
+        }
+        if (n.op == kOpTypeForwardPointer) {
+            if (n.len >= 2 && f64_ptr.count(W(n, 1))) return false;
+            continue;
+        }
+        // the type ids of these declarations start at word 2 (OpTypeImage's later words and array lengths are literals or constants,
+        // neither of which can be one of these type ids)
+        for (uint32_t k = 2; k < n.len; ++k)
+            if (f64.count(W(n, k)) || f64_ptr.count(W(n, k))) return false;
+    }
+
+    // Values: their types, the definitions, and the 32-bit unsigned and float constants.
+    std::map<uint32_t, uint32_t> value_type;
+    std::map<uint32_t, const Inst*> def;
+    std::map<uint32_t, uint32_t> u32_const, f32_const_by_bits;
+    for (const Inst& n : insts) {
+        if (no_result_type(n.op) || n.len < 3 || !is_type.count(W(n, 1))) continue;
+        value_type[W(n, 2)] = W(n, 1);
+        def[W(n, 2)] = &n;
+        if (n.op >= kOpConstantFirst && n.op <= kOpConstantLast && f64.count(W(n, 1))) return false;   // a double constant
+        if (n.op == kOpConstant && n.len == 4 && u32.count(W(n, 1))) u32_const[W(n, 2)] = W(n, 3);
+        if (n.op == kOpConstant && n.len == 4 && f32.count(W(n, 1)) && !f32_const_by_bits.count(W(n, 3))) f32_const_by_bits[W(n, 3)] = W(n, 2);
+    }
+    auto is64 = [&](uint32_t value) {
+        const auto it = value_type.find(value);
+        return it != value_type.end() && f64.count(it->second) != 0;
+    };
+
+    uint32_t bound = in[3];
+    std::vector<uint32_t> new_consts;
+    auto float_const = [&](uint32_t bits) {
+        if (const auto it = f32_const_by_bits.find(bits); it != f32_const_by_bits.end()) return it->second;
+        const uint32_t id = bound++;
+        f32_const_by_bits[bits] = id;
+        new_consts.insert(new_consts.end(), {(4u << 16) | kOpConstant, float32, id, bits});
+        return id;
+    };
+
+    std::vector<uint32_t> res(in.begin(), in.begin() + 5);
+    res.reserve(in.size() + 32);
+    size_t first_fn = 0;
+    for (const Inst& n : insts) {
+        std::vector<uint32_t> q(in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
+        if (n.op == kOpCapability && n.len >= 2 && W(n, 1) == kCapFloat64) continue;
+        if ((n.op == kOpTypeFloat || n.op == kOpTypePointer) && drop.count(W(n, 1))) continue;
+        if ((n.op == kOpName || n.op == kOpDecorate || n.op == kOpMemberName || n.op == kOpMemberDecorate) && n.len >= 2 && drop.count(W(n, 1))) continue;
+        if (n.op == kOpTypePointer && n.len == 4 && f64.count(W(n, 3))) q[3] = float32;   // the kept pointer declaration
+        if (n.op == kOpBitcast && n.len == 4 && (f64.count(W(n, 1)) || is64(W(n, 3)))) return false;
+        if (n.op == kOpExtInst && n.len >= 5) {
+            bool touches = f64.count(W(n, 1)) != 0;
+            for (uint32_t k = 5; k < n.len && !touches; ++k) touches = is64(W(n, k));
+            if (touches && !glsl.count(W(n, 3))) return false;
+            if (glsl.count(W(n, 3)) && W(n, 4) == kGlslUnpackDouble && touches) return false;
+            if (glsl.count(W(n, 3)) && W(n, 4) == kGlslPackDouble && f64.count(W(n, 1))) {
+                if (n.len != 6) return false;
+                const auto d = def.find(W(n, 5));
+                if (d == def.end()) return false;
+                const Inst& c = *d->second;
+                if ((c.op != kOpCompositeConstruct && c.op != kOpConstantComposite) || c.len != 5) return false;
+                const auto lo = u32_const.find(W(c, 3)), hi = u32_const.find(W(c, 4));
+                if (lo == u32_const.end() || hi == u32_const.end()) return false;
+                const uint64_t bits = static_cast<uint64_t>(lo->second) | (static_cast<uint64_t>(hi->second) << 32);
+                double dv;
+                std::memcpy(&dv, &bits, 8);
+                const float fv = static_cast<float>(dv);
+                uint32_t fb;
+                std::memcpy(&fb, &fv, 4);
+                q = {(4u << 16) | kOpCopyObject, float32, W(n, 2), float_const(fb)};
+            }
+        }
+        if (n.op == kOpFConvert && n.len == 4 && (f64.count(W(n, 1)) || is64(W(n, 3)))) {
+            const auto ot = value_type.find(W(n, 3));
+            const bool from32 = ot != value_type.end() && f32.count(ot->second), from64 = is64(W(n, 3));
+            const bool to32 = f32.count(W(n, 1)) != 0, to64 = f64.count(W(n, 1)) != 0;
+            if (!((to64 && from32) || (to32 && from64) || (to64 && from64))) return false;   // a 16-bit side
+            q = {(4u << 16) | kOpCopyObject, float32, W(n, 2), W(n, 3)};
+        }
+        // the result type of a value (only instructions that define one: def[] is keyed by their own result id)
+        if (!no_result_type(n.op) && n.len >= 3) {
+            const auto d = def.find(W(n, 2));
+            if (d != def.end() && d->second == &n) {
+                if (const auto r = remap.find(q[1]); r != remap.end()) q[1] = r->second;
+            }
+        }
+        if (n.op == kOpFunction && !first_fn) first_fn = res.size();
+        res.insert(res.end(), q.begin(), q.end());
+    }
+    if (!first_fn) return false;
+    res.insert(res.begin() + static_cast<std::ptrdiff_t>(first_fn), new_consts.begin(), new_consts.end());
+    res[3] = bound;
+
+    // Nothing 64-bit may be left: no Float64 capability, no 64-bit float type, no value typed with a dropped type.
+    for (size_t i = 5; i < res.size();) {
+        const uint32_t len = res[i] >> 16, op = res[i] & 0xffff;
+        if (len == 0 || i + len > res.size()) return false;
+        if (op == kOpCapability && len >= 2 && res[i + 1] == kCapFloat64) return false;
+        if (op == kOpTypeFloat && len >= 3 && res[i + 2] == 64) return false;
+        if (!no_result_type(op) && len >= 3 && drop.count(res[i + 1])) return false;
+        i += len;
+    }
+    out = std::move(res);
+    return true;
 }
 
 }  // namespace nxrt::nvn::be::gpu

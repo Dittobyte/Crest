@@ -29,11 +29,15 @@ void install_host_placement();                    // [sched] render_place / plac
 // [kernel] occupancy (occupancy.cpp): which of the game's pools run while main is blocked. Hooks are no-ops unless it is on.
 extern bool g_occ_on;
 void occ_block(const KThread& t, int kind);      // g_k held, the thread is about to block (kind as block_on_wake)
-void occ_unblock(const KThread& t);              // g_k held, it is running again
+void occ_unblock(KThread& t);                    // g_k held, it is running again
 void occ_name(KThread& t, const char* game_name);   // nn::os::SetThreadName: the pool the thread belongs to
 bool occupancy_wanted();
 void install_occupancy();
 void occ_tag_main(KThread& t);                    // main_thread_adopt
 void occ_main_woken();                            // g_k held: the calling thread wakes main (who main waits for)
 void occ_lock_contended();                        // g_k was busy: takes it, counting the wait
+// The game named thread t (nn::os::SetThreadName; main: "main" when adopted): keeps the name for the wait statistics and applies
+// [kernel] spin_threads / lock_spin_threads (kernel_sync.cpp). Takes g_k.
+void kernel_thread_named(KThread& t, const char* game_name);
+bool kernel_names_wanted();                       // wait_stats or a thread list is set: thread_diag.cpp wraps SetThreadName
 }

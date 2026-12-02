@@ -5,6 +5,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,16 +53,20 @@ struct KObject {
     virtual ObjType type() const { return ObjType::Unknown; }
     virtual bool signaled() const { return false; }        // for WaitSynchronization
     virtual void consume() {}                              // called on the object WaitSynchronization returned
+    // What notify_waitable_changed(key) names when this object's signaled state changes ([kernel] per_object_wakes): the object itself,
+    // or the state its handles share (KEvent).
+    virtual const void* wait_key() const { return this; }
 };
 
 struct EventState {
-    bool signaled = false;
+    std::atomic<bool> signaled{false};   // set and read by any thread without the kernel lock (svc_thread.cpp, ServiceEvent)
 };
 struct KEvent : KObject {                                  // readable and writable handles share `state`
     std::shared_ptr<EventState> state = std::make_shared<EventState>();
     bool writable = false;
     ObjType type() const override { return ObjType::Event; }
     bool signaled() const override { return state->signaled; }
+    const void* wait_key() const override { return state.get(); }
 };
 
 struct KSharedMemory : KObject {
@@ -70,6 +75,9 @@ struct KSharedMemory : KObject {
     std::string name;
     ObjType type() const override { return ObjType::SharedMemory; }
 };
+// Runs fn on s.host while MapSharedMemory and UnmapSharedMemory are held off, so the memory is neither moved nor released under it. For
+// service threads that write while the guest runs. fn must not call a memory SVC. (src/kernel/svc_memory.cpp)
+void with_shared_memory_host(const KSharedMemory& s, const std::function<void(uint64_t host)>& fn);
 
 struct KTransferMemory : KObject {
     uint64_t addr = 0, size = 0;
@@ -105,13 +113,20 @@ struct KThread : KObject {
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
     std::atomic<int> last_proc{-1};     // host processor the thread was on at its last SVC (svc_dispatch), for the starvation line
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
+    int64_t occ_t_run = 0;              // [kernel] occupancy: QPC time this thread last stopped being blocked (occupancy.cpp; g_k held)
     // wait state, protected by the kernel lock (kernel_sync.cpp)
     bool wake = false;
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
+    const void* const* sync_keys = nullptr;   // in WaitSynchronization: the wait_key() of each object it waits on
+    int sync_nkeys = 0;
     void* cv_storage[1] = {nullptr};    // CONDITION_VARIABLE is pointer sized: this thread's own wake-up (kernel_sync.cpp)
     std::weak_ptr<KThread> self;
+    // [kernel] spin_threads / lock_spin_threads (kernel_sync.cpp): this thread spins on its wake flag before it sleeps / polls a held mutex
+    // word before it queues. Set when the game names the thread (main: when it is adopted). Read by the thread itself.
+    bool spin_ok = false, lock_spin_ok = false;
+    char game_name[32] = {};            // the name nn::os::SetThreadName gave it (thread_diag.cpp), written under the kernel lock; empty until then
     ~KThread() override;                // closes host_handle
     ObjType type() const override { return ObjType::Thread; }
     bool signaled() const override { return exited; }
@@ -165,6 +180,14 @@ int sched_current_core();
 // background CPU load a woken thread waits a full scheduler quantum for its processor (debug 180, S10 measurements: 100 to 200 ms
 // stalls and half the frame rate with every core busy); a class above the background keeps the hand-overs immediate.
 void sched_set_process_priority(bool interactive);
+// [sched] high_qos (default false): Windows' power throttling (EcoQoS) is turned off for the whole process, so neither a laptop on battery
+// nor a hybrid CPU's scheduler runs the game's or the render thread at a lower clock or on the efficiency cores, and the process's timer
+// resolution request is kept while its window is hidden. Threads that set their own state (the background compile and texture threads in
+// efficiency mode, [nvn] compile_eco / [gfx] texture_eco) keep it. Called once by sched_set_process_priority.
+void sched_set_process_qos();
+// [sched] high_qos: a background worker's memory priority. `background` = low (Windows takes its pages off the standby list first under
+// memory pressure), false = normal again. Nothing without the switch.
+void sched_background_memory(bool background, void* thread = nullptr);   // thread: a HANDLE (null: the calling thread)
 void sched_apply(KThread& t);            // (re)applies affinity + priority of t to its host thread
 std::string sync_wait_report();          // the guest threads blocked in WaitForAddress / process-wide keys / mutex hand-overs, with the word each waits on (watchdog dump; never blocks)
 void yield_host();                       // the calling thread offers its processor to another ready thread (SwitchToThread), unless the starvation guard aged it
@@ -192,7 +215,9 @@ uint32_t wait_for_address(uint64_t addr, uint32_t arb_type, int32_t value, int64
 uint32_t signal_to_address(uint64_t addr, uint32_t signal_type, int32_t value, int32_t count);     // 0 signal, 1 +1 if equal, 2 modify by waiting
 uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t timeout_ns, int32_t* index_out);
 uint32_t cancel_synchronization(uint32_t thread_handle);
-void notify_waitable_changed();          // wake threads blocked in wait_synchronization (call after changing an object's signaled state)
+// Wake threads blocked in wait_synchronization (call after changing an object's signaled state). key: that object's wait_key() (an
+// event's shared state); with [kernel] per_object_wakes only the threads waiting on it are woken. nullptr wakes every waiter.
+void notify_waitable_changed(const void* key = nullptr);
 // A host function that one host thread runs while it is blocked in a kernel wait (WaitSynchronization, mutex, condition variable and address
 // waits, and SleepThread longer than 10 ms): its wait is cut into 10 ms slices and fn runs between them, without the kernel lock. The play layer gives the window's thread one,
 // so the window keeps working while the game waits on something the player must do (the software keyboard applet). fn null: off.

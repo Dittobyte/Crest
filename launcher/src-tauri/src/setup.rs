@@ -6,12 +6,13 @@
 //! Steps, in order (each is skipped when its output is already there and current, so Set up after a pause continues):
 //!   python   tools/.venv with recomp/requirements.txt (uv)
 //!   exefs    game/dump/exefs: the dump's NSOs, `main` written uncompressed (tools/nso/prepare_exefs.py)
-//!   lift     work/build/fefw/fefw_*.lib: lift and compile the six modules (recomp/scripts/build_game.cmd fefw)
+//!   lift     work/build/fefw/fefw_*.lib: lift and compile the six modules (recomp/scripts/build_game.cmd fefw), main with main.sites
+//!            plus the installed mods' exefs/*.sites (lift_sites_file); not done while a mod has a site the build lacks
 //!   textures tools/textures/third_party: astc-encoder and bc7enc sources for the ASTC to BC7 transcoder (fetch_third_party.ps1)
-//!   exe      game-build/fefw/build/release/fefw.exe (game-build/scripts/build_fefw.ps1)
+//!   exe      game-build/fefw/build/release/ObeliskChamber.exe (game-build/scripts/build_fefw.ps1)
 //!   harness  the shader translator (tools/shaders: Ryujinx sources staged, dotnet build)
 //!   shaders  work/shaders/spirv: shaders found in the romfs and main, translated to SPIR-V
-//!   ini      fefw.ini in the run folder (settings.rs)
+//!   ini      ObeliskChamber.ini in the run folder (settings.rs)
 //! Pause kills the running step's process tree; the build tools keep finished work (ninja, the harness's results.tsv).
 
 use serde::Serialize;
@@ -29,18 +30,21 @@ pub const STEPS: [(&str, &str); 8] = [
     ("exefs", "Game code from your dump"),
     ("lift", "Recompile the game code"),
     ("textures", "Texture transcoder sources"),
-    ("exe", "Build fefw.exe"),
+    ("exe", "Build ObeliskChamber.exe"),
     ("harness", "Shader translator"),
     ("shaders", "Translate the shaders"),
-    ("ini", "Write fefw.ini"),
+    ("ini", "Write ObeliskChamber.ini"),
 ];
 
-/// The steps of the release package (no toolchain on the player's PC: the bundled Python and Zig build fefw.exe).
+/// The steps of the release package (no toolchain on the player's PC: the bundled Python and Zig build ObeliskChamber.exe).
 pub const PACKAGE_STEPS: [(&str, &str); 3] = [
     ("build", "Recompile the game code from your dump"),
     ("shaders", "Translate the shaders"),
-    ("ini", "Write fefw.ini"),
+    ("ini", "Write ObeliskChamber.ini"),
 ];
+
+/// The game's program ID (as Set up's fefw_build.py PROGRAM_ID): a mods/ folder named after another title's ID is skipped.
+pub const PROGRAM_ID: u64 = 0x04007EF01F8AE000;
 
 /// Every path the setup and Play use, derived from the checkout (or the release package), the dump and the run folder.
 #[derive(Clone)]
@@ -54,6 +58,9 @@ pub struct Paths {
     pub game_dir: PathBuf,
     /// the release package's tools/ folder (tools/build/fefw_build.py next to the launcher); None in a checkout
     pub package: Option<PathBuf>,
+    /// The lighting shader edit (on for every player since its A/B; it was a Set up box): after the shaders are translated,
+    /// tools/shaders/lighting_edit.py makes an edited copy of the lighting shader that the runtime uses ([nvn] edited_shaders)
+    pub lighting_edit: bool,
 }
 
 impl Paths {
@@ -81,7 +88,7 @@ impl Paths {
     }
     pub fn exe(&self) -> PathBuf {
         match &self.package {
-            Some(_) => self.in_game(&["fefw.exe"]),
+            Some(_) => self.in_game(&["ObeliskChamber.exe"]),
             None => exe_path(&self.repo),
         }
     }
@@ -96,6 +103,18 @@ impl Paths {
             Some(t) => t.join("shaders").join("extract_corpus.py"),
             None => self.repo.join("tools").join("shaders").join("ampere").join("extract_corpus.py"),
         }
+    }
+    /// tools/shaders/lighting_edit.py (the package has it next to the extractor, with spirv-cross and glslang in shaders/bin)
+    pub fn lighting_tool(&self) -> PathBuf {
+        match &self.package {
+            Some(t) => t.join("shaders").join("lighting_edit.py"),
+            None => self.repo.join("tools").join("shaders").join("lighting_edit.py"),
+        }
+    }
+    /// The edited modules, beside the translated ones: the runtime reads <shader cache>/../edited
+    pub fn edited(&self) -> PathBuf {
+        let spirv = self.spirv();
+        spirv.parent().map(|d| d.join("edited")).unwrap_or_else(|| spirv.join("edited"))
     }
     pub fn corpus(&self) -> PathBuf {
         match &self.package {
@@ -129,16 +148,233 @@ impl Paths {
     }
 }
 
-/// The last `fefw_build.py --check`: (done.json mtime and size, fefw.exe mtime) -> current. The tools do not change while the
-/// launcher runs and a finished build rewrites done.json, so one Python run per finished build is enough.
-type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>);
+// ---- hook sites of mods (mods/<name>/exefs/*.sites; game-build/release/fefw_build.py collect_mod_sites) ------------------------------
+// A code mod can hook only an instruction main was lifted with as a site; a mod that needs its own lists them in exefs/*.sites. The
+// release package's build stamp covers them (fefw_build.py --check). In a checkout, Set up lifts main with main.sites plus these
+// sites (FEFW_SITES, recomp/games/fefw/CMakeLists.txt), and the lift step is not done while a mod has a site the build lacks.
+
+const MOD_SITE_KINDS: [&str; 3] = ["inline", "midhook", "entryhook"];
+
+/// A site list: its @nsobid (upper case, "" when it has none) and its (kind, address) lines.
+fn read_site_list(path: &Path) -> Option<(String, Vec<(String, u64)>)> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut bid = String::new();
+    let mut sites = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut t = line.split_whitespace();
+        let (Some(kind), Some(arg)) = (t.next(), t.next()) else { continue };
+        if kind.eq_ignore_ascii_case("@nsobid") {
+            bid = arg.to_ascii_uppercase();
+        } else if let Ok(a) = u64::from_str_radix(arg.trim_start_matches("0x").trim_start_matches("0X"), 16) {
+            sites.push((kind.to_string(), a));
+        }
+    }
+    Some((bid, sites))
+}
+
+/// A mod's build ID against main's: a prefix of it, the rest zeros (as fefw_build.py bid_matches and the runtime's same_build).
+fn same_build(mod_bid: &str, main_bid: &str) -> bool {
+    if main_bid.is_empty() {
+        return true;
+    }
+    let mut full = main_bid.to_ascii_uppercase();
+    while full.len() < 64 {
+        full.push('0');
+    }
+    let t = mod_bid.to_ascii_uppercase();
+    t.len() >= 16 && t.len() <= 64 && full.starts_with(&t) && full[t.len()..].chars().all(|c| c == '0')
+}
+
+/// main's build ID (NSO header +0x40, 32 bytes) as hex and its code (.text memory offset and size, header +0x14 / +0x18); None
+/// when the file cannot be read.
+fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
+    let mut head = [0u8; 0x60];
+    fs::File::open(p.plain_exefs().join("main")).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    let word = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]) as u64;
+    Some((head[0x40..0x60].iter().map(|b| format!("{b:02X}")).collect(), word(0x14), word(0x18)))
+}
+
+/// One site a mod adds: `<mod>/exefs/<file>:<line>`, kind, guest address.
+type ModSite = (String, String, u64);
+
+const MAIN_BASE: u64 = 0x71_0000_0000;
+const NEXT_MODULE: u64 = 0x75_0000_0000;
+
+/// The installed mods' sites for this game build, checked as game-build/release/fefw_build.py collect_mod_sites and write_sites
+/// check them, with the same messages: a kind a mod cannot add, a line that is not `<kind> <hex address>`, a file without
+/// @nsobid, an address that is not an instruction in main's code. The first problem is the error. A mod's exefs/ folder counts
+/// whether or not its mod.ini switches exefs off (fefw_build.py keeps those sites too, so switching a mod needs no Set up).
+fn mod_sites(p: &Paths) -> Result<Vec<ModSite>, String> {
+    let header = main_header(p);
+    let bid = header.as_ref().map(|h| h.0.clone()).unwrap_or_default();
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(p.mods()) else { return Ok(out) };
+    let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|d| d.join("exefs").is_dir()).collect();
+    dirs.sort_by_key(|d| d.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    for d in dirs {
+        let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Ok(files) = fs::read_dir(d.join("exefs")) else { continue };
+        let mut files: Vec<PathBuf> = files
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| f.is_file() && f.extension().map_or(false, |x| x.eq_ignore_ascii_case("sites")))
+            .collect();
+        files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        for f in files {
+            let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let where_ = format!("{name}/exefs/{file}");
+            let Ok(text) = fs::read_to_string(&f) else { continue };
+            let mut mbid: Option<String> = None;
+            let mut recs = Vec::new();
+            for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+                let ln = i + 1;
+                let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+                if t.is_empty() {
+                    continue;
+                }
+                if t[0].eq_ignore_ascii_case("@nsobid") {
+                    if t.len() != 2 {
+                        return Err(format!("{where_}:{ln}: @nsobid takes one build ID"));
+                    }
+                    mbid = Some(t[1].to_string());
+                    continue;
+                }
+                if !MOD_SITE_KINDS.contains(&t[0]) {
+                    // a kind another port defines, or a later one: skipped, as the release script does (fefw-recomp issue #165)
+                    continue;
+                }
+                let addr = (t.len() == 2)
+                    .then(|| u64::from_str_radix(t[1].trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                    .flatten()
+                    .ok_or_else(|| format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\""))?;
+                recs.push((ln, t[0].to_string(), addr));
+            }
+            let Some(mbid) = mbid else {
+                return Err(format!("{where_} has no @nsobid line (the build ID of the main its sites are for)"));
+            };
+            if !same_build(&mbid, &bid) {
+                continue; // another version of the game
+            }
+            for (ln, kind, addr) in recs {
+                if addr % 4 != 0 || !(MAIN_BASE..NEXT_MODULE).contains(&addr) {
+                    return Err(format!("{where_}:{ln}: 0x{addr:x} is not an instruction address in main (main is at 0x{MAIN_BASE:x})"));
+                }
+                if let Some((_, text_off, text_size)) = &header {
+                    let off = addr - MAIN_BASE;
+                    if !(*text_off..text_off + text_size).contains(&off) {
+                        return Err(format!("{where_}:{ln}: 0x{addr:x} is outside main's code"));
+                    }
+                }
+                out.push((format!("{where_}:{ln}"), kind, addr));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The mod folder of a site's `<mod>/exefs/<file>:<line>`.
+fn site_mod(where_: &str) -> &str {
+    where_.split('/').next().unwrap_or(where_)
+}
+
+/// Mods with a hook site that the lifted module libraries lack (work/build/fefw/main.sites). Empty when
+/// all mod sites are present in main.sites, or when a .sites file has an error (reported by mod_sites_problem).
+/// When main.sites does not exist yet (before the first lift), compares against the base recomp/games/fefw/main.sites.
+pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
+    let site_file = p.libs().join("main.sites");
+    let base_file = p.repo.join("recomp").join("games").join("fefw").join("main.sites");
+    let check_file = if site_file.is_file() { &site_file } else { &base_file };
+    let Some((_, lifted)) = read_site_list(check_file) else { return vec![] };
+    let lifted: std::collections::HashSet<(String, u64)> = lifted.into_iter().collect();
+    let mut names: Vec<String> = Vec::new();
+    for (where_, kind, a) in mod_sites(p).unwrap_or_default() {
+        let name = site_mod(&where_).to_string();
+        if !lifted.contains(&(kind, a)) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Mods with a hook site that the built ObeliskChamber.exe was not lifted with (its ObeliskChamber.sites next to it). Empty when the
+/// exe or its list is not there yet (the lift / exe steps are not done then anyway), or when a .sites file has an error (reported
+/// by mod_sites_problem instead).
+pub fn mods_missing_sites(p: &Paths) -> Vec<String> {
+    let Some((_, lifted)) = read_site_list(&p.exe().with_extension("sites")) else { return vec![] };
+    let lifted: std::collections::HashSet<(String, u64)> = lifted.into_iter().collect();
+    let mut names: Vec<String> = Vec::new();
+    for (where_, kind, a) in mod_sites(p).unwrap_or_default() {
+        let name = site_mod(&where_).to_string();
+        if !lifted.contains(&(kind, a)) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// A problem in the mods' .sites files (the first one), as the release script reports it.
+fn mod_sites_problem(p: &Paths) -> Option<String> {
+    mod_sites(p).err()
+}
+
+/// Checkout: the site list the lift uses, main.sites plus the mods' sites (written only when it changes, since the lift depends on
+/// the file). Without mod sites it is main.sites itself. A problem in a .sites file stops Set up with its message.
+fn lift_sites_file(p: &Paths) -> Result<PathBuf, String> {
+    let own_path = p.repo.join("recomp").join("games").join("fefw").join("main.sites");
+    let extra = mod_sites(p)?;
+    if extra.is_empty() {
+        return Ok(own_path);
+    }
+    let own = fs::read_to_string(&own_path).map_err(|e| format!("cannot read {}: {e}", own_path.display()))?;
+    let have: std::collections::HashSet<(String, u64)> = read_site_list(&own_path).map(|(_, s)| s).unwrap_or_default().into_iter().collect();
+    let mut text = own.trim_end().to_string() + "\n\n# ---- added by mods (exefs/*.sites)\n";
+    let mut seen = std::collections::HashSet::new();
+    for (where_, kind, a) in extra {
+        if have.contains(&(kind.clone(), a)) || !seen.insert((kind.clone(), a)) {
+            continue;
+        }
+        text += &format!("{kind} 0x{a:x}   # {where_}\n");
+    }
+    let out = p.libs().join("main_with_mods.sites");
+    if fs::read_to_string(&out).ok().as_deref() != Some(text.as_str()) {
+        fs::create_dir_all(p.libs()).map_err(|e| e.to_string())?;
+        fs::write(&out, text).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+    }
+    Ok(out)
+}
+
+/// The mods' exefs files (names, sizes, times): part of the release package's check key, so installing, updating or removing a code
+/// mod while the launcher runs asks fefw_build.py --check again.
+fn mods_exefs_stamp(p: &Paths) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Ok(rd) = fs::read_dir(p.mods()) {
+        let mut files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)> = Vec::new();
+        for d in rd.flatten() {
+            for f in fs::read_dir(d.path().join("exefs")).into_iter().flatten().flatten() {
+                if let Ok(m) = f.metadata() {
+                    files.push((f.path(), m.len(), m.modified().ok()));
+                }
+            }
+        }
+        files.sort();
+        files.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// The last `fefw_build.py --check`: (done.json mtime and size, ObeliskChamber.exe mtime, the mods' exefs files, the game's
+/// ObeliskChamber.ini mtime: Set up reads `[mods] exefs_order` there) -> current. The tools do not change while the launcher runs and a
+/// finished build rewrites done.json, so one Python run per finished build, mod set and ini is enough.
+type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>);
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
 fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
     let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()));
+    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_exefs_stamp(p), mtime(&p.in_game(&["ObeliskChamber.ini"])));
     if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
             return *b;
@@ -146,7 +382,7 @@ fn package_build_ok(p: &Paths) -> bool {
     }
     let mut cmd = Command::new(p.python());
     cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
-    // the build for this processor (cpu.rs): a fefw.exe built for the other one is not current, so Set up rebuilds it
+    // the build for this processor (cpu.rs): an ObeliskChamber.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
         cmd.args(["--cpu", v]);
     }
@@ -171,7 +407,7 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
 }
 
 pub fn exe_path(repo: &Path) -> PathBuf {
-    repo.join("game-build").join("fefw").join("build").join("release").join("fefw.exe")
+    repo.join("game-build").join("fefw").join("build").join("release").join("ObeliskChamber.exe")
 }
 
 pub const MODULES: [&str; 6] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"];
@@ -245,14 +481,24 @@ fn libs_ok(p: &Paths) -> bool {
 
 fn exe_ok(p: &Paths) -> bool {
     let exe = mtime(&p.exe());
-    exe.is_some() && MODULES.iter().all(|m| mtime(&p.libs().join(format!("fefw_{m}.lib"))) <= exe)
+    exe.is_some()
+        && MODULES.iter().all(|m| mtime(&p.libs().join(format!("fefw_{m}.lib"))) <= exe)
+        && mods_missing_sites(p).is_empty()
 }
 
 fn textures_ok(p: &Paths) -> bool {
     p.repo.join("tools").join("textures").join("third_party").join("astc-encoder").join("Source").join("astcenc.h").is_file()
 }
 
-const SHADER_TRANSLATOR_VERSION: u32 = 3; // 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
+const SHADER_TRANSLATOR_VERSION: u32 = 4; // 4: integer abs without SAbs, which hangs NVIDIA GPUs (#121); 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
+
+/// U1 (opt-in, for Intel testers): `[setup] intel_shaders = true` in ObeliskChamber.ini translates the shaders as Ryujinx does for
+/// Intel GPUs: 64-bit float math lowered to 32-bit and no barriers in divergent branches (upstream #45, for issue #81). Changing it
+/// makes the next Set up translate every shader again (the stamp records it).
+fn intel_shaders(p: &Paths) -> bool {
+    let ini = crate::ini::Ini::parse(&fs::read_to_string(crate::settings::game_ini(&p.game_dir)).unwrap_or_default());
+    matches!(ini.get("setup", "intel_shaders").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("true" | "1" | "on" | "yes"))
+}
 
 fn shaders_ok(p: &Paths) -> bool {
     let stamp = fs::read_to_string(p.shader_stamp()).unwrap_or_default();
@@ -261,6 +507,65 @@ fn shaders_ok(p: &Paths) -> bool {
         && v["complete"].as_bool() == Some(true)
         && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
         && v["romfs"].as_str() == Some(crate::dump::fwd(&p.romfs).as_str())
+        && v["intel_shaders"].as_bool().unwrap_or(false) == intel_shaders(p)
+}
+
+/// What the edited lighting shader was made from: the tool and the translated shaders. A stamp that differs (a new launcher, shaders
+/// translated again) makes the next Set up run the tool again.
+fn lighting_marker(p: &Paths) -> serde_json::Value {
+    serde_json::json!({ "tool": file_stamp(&p.lighting_tool()), "shaders": file_stamp(&p.spirv().join("results.tsv")) })
+}
+
+fn lighting_stamp(p: &Paths) -> PathBuf {
+    p.edited().join("setup.json")
+}
+
+/// The edit is wanted and the tool ran on these shaders, or it is not wanted and no edited module is left.
+fn lighting_ok(p: &Paths) -> bool {
+    if p.lighting_edit {
+        let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(lighting_stamp(p)).unwrap_or_default()).unwrap_or_default();
+        have == lighting_marker(p)
+    } else {
+        !edited_modules(p).iter().any(|f| f.is_file())
+    }
+}
+
+fn edited_modules(p: &Paths) -> Vec<PathBuf> {
+    fs::read_dir(p.edited())
+        .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).filter(|f| f.extension().and_then(|x| x.to_str()) == Some("spv")).collect())
+        .unwrap_or_default()
+}
+
+/// Set up's lighting shader step (made for every player). It never stops Set up: when the tool
+/// cannot run or leaves the shader alone, the log says so and the game uses the translated shader.
+fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
+    // (lighting_edit is always true from the launcher now; false is left for tests and for a caller that wants the translated shader)
+    if lighting_ok(p) {
+        return Ok(true);
+    }
+    if !p.lighting_edit {
+        for f in edited_modules(p) {
+            let _ = fs::remove_file(f);
+        }
+        let _ = fs::remove_file(lighting_stamp(p));
+        let _ = fs::remove_file(p.edited().join("edit.json"));
+        r.log(vec!["Lighting shader edit: not wanted, so the edited shader was removed. The game uses the translated shader.".to_string()]);
+        return Ok(true);
+    }
+    if !p.lighting_tool().is_file() {
+        r.log(vec![format!("Lighting shader edit: {} is missing, nothing was changed.", crate::dump::fwd(&p.lighting_tool()))]);
+    } else {
+        let mut c = Command::new(p.python());
+        c.arg("-I").arg(p.lighting_tool()).arg("--spirv").arg(p.spirv()).arg("--out").arg(p.edited());
+        match r.run("shaders", "Editing the lighting shader", c, cwd) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => r.log(vec![format!("Lighting shader edit: the tool did not finish ({}). The game uses the translated shader.", e.lines().next().unwrap_or(""))]),
+        }
+    }
+    let _ = fs::create_dir_all(p.edited());
+    fs::write(lighting_stamp(p), lighting_marker(p).to_string()).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// What is done already, step by step (the page's checklist).
@@ -270,11 +575,11 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
         "build" => package_build_ok(p),
         "python" => python_ok(p),
         "exefs" => exefs_ok(p),
-        "lift" => libs_ok(p),
+        "lift" => libs_ok(p) && mod_sites_problem(p).is_none() && mods_missing_lift_sites(p).is_empty(),
         "exe" => exe_ok(p),
         "textures" => textures_ok(p),
         "harness" => p.harness().is_file() && shaders_ok(p),
-        "shaders" => shaders_ok(p),
+        "shaders" => shaders_ok(p) && lighting_ok(p),
         "ini" => crate::settings::play_paths_ok(&p.game_dir, p),
         _ => false,
     };
@@ -284,9 +589,22 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
             id: id.to_string(),
             title: title.to_string(),
             state: if running == Some(*id) { "running".into() } else if done(id) { "done".into() } else { "todo".into() },
-            detail: String::new(),
+            detail: if *id == "lift" && p.package.is_none() { missing_sites_detail(p) } else { String::new() },
         })
         .collect()
+}
+
+/// The lift step's note: a problem in a mod's .sites file, or the mods with hook sites the build lacks.
+fn missing_sites_detail(p: &Paths) -> String {
+    if let Some(problem) = mod_sites_problem(p) {
+        return problem;
+    }
+    let names = mods_missing_lift_sites(p);
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!("new hook sites from {}: Set up lifts the game with them", names.join(", "))
+    }
 }
 
 pub fn complete(p: &Paths) -> bool {
@@ -551,8 +869,28 @@ pub fn check_tools(package: bool) -> Vec<Tool> {
     ];
     items
         .into_iter()
-        .map(|(name, p, hint)| Tool { name: name.into(), ok: p.is_some(), found: p.map(|p| crate::dump::fwd(&p)).unwrap_or_default(), hint: hint.into() })
+        .map(|(name, p, hint)| {
+            // a clang-cl older than 22 is listed as missing: the Visual Studio 18 C++ library (MSVC 14.52) refuses it with STL1000
+            let old = name.starts_with("LLVM") && p.as_deref().and_then(clang_major).is_some_and(|v| v < 22);
+            let found = p.as_ref().map(|p| crate::dump::fwd(p)).unwrap_or_default();
+            Tool { name: name.into(), ok: p.is_some() && !old, found, hint: hint.into() }
+        })
         .collect()
+}
+
+/// The major version clang-cl reports ("clang version 23.1.3" gives 23); None when it does not run or says something else.
+fn clang_major(exe: &Path) -> Option<u32> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let rest = &text[text.find("clang version ")? + "clang version ".len()..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// The Ryujinx source tree the shader translator is built from (MIT). `RYUBING_DIR`, else `<repo>/work/refs/ryubing`, cloned on
@@ -589,7 +927,7 @@ fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result
     if r.shared.cancel.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    r.progress("ini", 0, 0, "Writing fefw.ini");
+    r.progress("ini", 0, 0, "Writing ObeliskChamber.ini");
     crate::settings::ensure_play_paths(&p.game_dir, p)?;
     Ok(true)
 }
@@ -627,9 +965,13 @@ fn crashed_shaders(p: &Paths) -> usize {
 
 /// Finds the shaders in the romfs and main and translates them to SPIR-V (both modes).
 fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, String> {
-    if shaders_ok(p) {
-        return Ok(true);
+    if !shaders_ok(p) && !translate_shaders(r, p, jobs, cwd)? {
+        return Ok(false);
     }
+    lighting_step(r, p, cwd)
+}
+
+fn translate_shaders(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, String> {
     if !p.harness().is_file() {
         return Err(format!("The shader translator is missing ({}).", crate::dump::fwd(&p.harness())));
     }
@@ -651,6 +993,10 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
         }
         fs::write(&marker, want.to_string()).map_err(|e| e.to_string())?;
     }
+    let intel = intel_shaders(p);
+    if intel {
+        r.log(vec!["[setup] intel_shaders is on: the shaders are translated with 64-bit floats lowered to 32-bit and no barriers in divergent branches (for Intel GPUs).".to_string()]);
+    }
     let harness = |jobs: usize| {
         let mut c = if p.package.is_some() {
             Command::new(p.harness())
@@ -660,6 +1006,7 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
             c
         };
         c.arg("--batch").arg(p.corpus()).arg("--out").arg(p.spirv()).args(["--jobs", &jobs.to_string()]);
+        if intel { c.args(["--no-float64", "--no-divergent-barriers"]); }
         // SPIR-V validation needs spirv-val from the Vulkan SDK, which players do not have (the release package never validates)
         if p.package.is_some() || (std::env::var_os("VULKAN_SDK").is_none() && which("spirv-val.exe").is_none()) {
             c.arg("--no-val");
@@ -683,7 +1030,7 @@ fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, 
         r.log(vec![format!("{crashed} shaders crashed the translator and were left out; the game draws without them (status \"crash\" in {}).",
                            crate::dump::fwd(&p.spirv().join("results.tsv")))]);
     }
-    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::fwd(&p.romfs), "crashed": crashed });
+    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::fwd(&p.romfs), "crashed": crashed, "intel_shaders": intel });
     fs::write(p.shader_stamp(), stamp.to_string()).map_err(|e| e.to_string())?;
     // the corpus is only the extractor's output for the translator: several GB the game never reads
     let _ = fs::remove_dir_all(p.corpus());
@@ -718,9 +1065,10 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
             return Ok(false);
         }
     }
-    if !libs_ok(p) {
+    if !libs_ok(p) || mod_sites_problem(p).is_some() || !mods_missing_lift_sites(p).is_empty() {
+        let sites = lift_sites_file(p)?;
         let mut c = Command::new("cmd.exe");
-        c.args(["/d", "/c", "recomp\\scripts\\build_game.cmd", "fefw"]).env("NX_JOBS", jobs.to_string());
+        c.args(["/d", "/c", "recomp\\scripts\\build_game.cmd", "fefw"]).env("NX_JOBS", jobs.to_string()).env("FEFW_SITES", &sites);
         if !r.run("lift", "Recompiling the game code (an hour or more the first time)", c, repo)? {
             return Ok(false);
         }
@@ -734,8 +1082,9 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     }
     if !exe_ok(p) {
         let mut c = Command::new(powershell());
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "game-build\\scripts\\build_fefw.ps1", "-Jobs", &jobs.to_string()]);
-        if !r.run("exe", "Building fefw.exe", c, repo)? {
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "game-build\\scripts\\build_fefw.ps1", "-Jobs", &jobs.to_string(), "-LibDir"])
+            .arg(p.libs());   // an OsStr argument: any folder name works
+        if !r.run("exe", "Building ObeliskChamber.exe", c, repo)? {
             return Ok(false);
         }
     }
@@ -771,9 +1120,74 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     if !shader_steps(r, p, jobs, repo)? {
         return Ok(false);
     }
-    r.progress("ini", 0, 0, "Writing fefw.ini");
+    r.progress("ini", 0, 0, "Writing ObeliskChamber.ini");
     crate::settings::ensure_play_paths(&p.game_dir, p)?;
-    r.log(vec![format!("fefw.ini is in {}", crate::dump::fwd(&p.game_dir))]);
+    r.log(vec![format!("ObeliskChamber.ini is in {}", crate::dump::fwd(&p.game_dir))]);
+    Ok(true)
+}
+
+/// The file count of the complete RomFS of the supported version, as the game sets `[fs] romfs_files` (game-build/fefw/src/fefw_main.cpp).
+const ROMFS_FILES: u64 = 252_686;
+
+/// Files and bytes in the dump's RomFS folder (links not followed). `go` is asked every 4096 entries; false stops the count (None).
+fn romfs_count(dir: &Path, go: &dyn Fn(u64) -> bool) -> Option<(u64, u64)> {
+    let (mut files, mut bytes, mut seen) = (0u64, 0u64, 0u64);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen % 4096 == 0 && !go(files) {
+                return None;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if ft.is_file() {
+                files += 1;
+                bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    Some((files, bytes))
+}
+
+/// Stops Set up early when the dump's RomFS is clearly incomplete, the check the game makes at its start (src/services/fs.cpp: fewer
+/// than 95% of `[fs] romfs_files`), so a player hears it before a long build instead of at a crash. The count comes from the game's
+/// ini or the environment (NXRT_FS_ROMFS_FILES) if set, else the supported version's; 0 turns the check off. The count and size are
+/// logged either way, to compare dumps. After metrist38/fefw-recomp #300 (GPL-3), with the game's own threshold and setting.
+/// Ok(false): paused while counting.
+fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
+    let set = std::env::var("NXRT_FS_ROMFS_FILES").ok().or_else(|| {
+        let text = fs::read_to_string(crate::settings::game_ini(&p.game_dir)).ok()?;
+        crate::ini::Ini::parse(&text).get("fs", "romfs_files")
+    });
+    // as the game reads it (config_get_int): set but not a positive number turns the check off
+    let want = match set {
+        Some(s) => s.trim().parse::<i64>().ok().filter(|&n| n > 0).map(|n| n as u64).unwrap_or(0),
+        None => ROMFS_FILES,
+    };
+    if want == 0 {
+        r.log(vec!["RomFS check off ([fs] romfs_files)".into()]);
+        return Ok(true);
+    }
+    let step = if p.package.is_some() { PACKAGE_STEPS[0].0 } else { STEPS[0].0 };
+    r.progress(step, 0, want, "Checking the game's files (RomFS)");
+    let counted = romfs_count(&p.romfs, &|n| {
+        r.progress(step, n.min(want), want, "Checking the game's files (RomFS)");
+        !r.shared.cancel.load(Ordering::SeqCst)
+    });
+    let Some((files, bytes)) = counted else { return Ok(false) };
+    r.log(vec![format!("RomFS {}: {files} files, {bytes} bytes (complete: {want} files)", crate::dump::fwd(&p.romfs))]);
+    if files < want * 95 / 100 {
+        return Err(format!(
+            "The game's files are incomplete: the RomFS folder {} has {files} files, the complete RomFS of this version has {want}. Use the romfs of the update (updates/<version>/romfs, with the base game's files merged in), not the base game's, and make sure the dump or copy finished; then run Set up again. (To skip this check, set [fs] romfs_files = 0 in ObeliskChamber.ini.)",
+            crate::dump::fwd(&p.romfs)
+        ));
+    }
     Ok(true)
 }
 
@@ -783,7 +1197,7 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
     let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
-    let end = match run_steps(&r, p, jobs) {
+    let end = match check_romfs(&r, p).and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },
         Ok(false) => Progress { state: "cancelled".into(), message: "Paused. Set up continues where it stopped.".into(), ..Default::default() },
         Err(e) => {
@@ -800,10 +1214,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn romfs_count_counts_files_and_bytes() {
+        let d = std::env::temp_dir().join(format!("oc-romfs-count-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("a/b")).unwrap();
+        fs::write(d.join("a/x.bin"), b"123").unwrap();
+        fs::write(d.join("a/b/y.bin"), b"45").unwrap();
+        assert_eq!(romfs_count(&d, &|_| true), Some((2, 5)));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn progress_lines() {
         assert_eq!(ninja_progress("[12/345] Building CXX object x.obj"), Some((12, 345)));
         assert_eq!(ninja_progress("[ 3/ 9] x"), Some((3, 9)));
         assert_eq!(ninja_progress("no"), None);
         assert_eq!(tool_progress("scan: 5 10"), Some((5, 10)));
+    }
+
+    #[test]
+    fn mod_build_ids() {
+        let main = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77000000000000000000000000";
+        assert!(same_build("DB93B0125F4850601D61C3EDDE012F8EB2ECFE77", main));
+        assert!(same_build("db93b0125f4850601d61c3edde012f8eb2ecfe77", main));
+        assert!(!same_build("DB93B0125F485060", main)); // the digits after it are not all zeros
+        assert!(!same_build("DB93B012", main)); // too short to name a build
+        assert!(!same_build("45EAC7636FFC32C7", main));
+        assert!(same_build("45EAC7636FFC32C7", "")); // no build ID known: assume it
+    }
+
+    /// A run folder with one code mod: its sites are reported until the exe's site list has them, and the lift's list adds them.
+    #[test]
+    fn mod_sites_against_the_build() {
+        let root = std::env::temp_dir().join(format!("fefw-sites-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let game = root.join("play");
+        let p = Paths {
+            repo: repo.clone(),
+            exefs: root.join("dump"),
+            romfs: root.join("dump"),
+            dlc: None,
+            game_dir: game.clone(),
+            package: None,
+            lighting_edit: false,
+        };
+        // main's NSO header with its build ID at +0x40
+        let mut nso = vec![0u8; 0x60];
+        nso[0x18..0x1C].copy_from_slice(&0x0200_0000u32.to_le_bytes()); // .text size: main's code covers every site below
+        nso[0x40..0x54].copy_from_slice(&[0xDB, 0x93, 0xB0, 0x12, 0x5F, 0x48, 0x50, 0x60, 0x1D, 0x61, 0xC3, 0xED, 0xDE, 0x01, 0x2F, 0x8E, 0xB2, 0xEC, 0xFE, 0x77]);
+        fs::create_dir_all(p.plain_exefs()).unwrap();
+        fs::write(p.plain_exefs().join("main"), &nso).unwrap();
+        let own = repo.join("recomp").join("games").join("fefw").join("main.sites");
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        fs::write(&own, "# hook sites of main\ninline 0x71007bf1c0\nmidhook 0x710188bd30\n").unwrap();
+        let ex = game.join("mods").join("Some_Mod").join("exefs");
+        fs::create_dir_all(&ex).unwrap();
+        fs::write(
+            ex.join("some.sites"),
+            "@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x710188bd30   # in main.sites already\nmidhook 0x71016f21f4\n",
+        )
+        .unwrap();
+        // a mod for another game build is left out
+        let other = game.join("mods").join("Old_Mod").join("exefs");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("old.sites"), "@nsobid 45EAC7636FFC32C7\nmidhook 0x7100001000\n").unwrap();
+
+        assert_eq!(mod_sites(&p).unwrap().len(), 2); // the two midhooks of Some_Mod
+        // no exe list yet: nothing to compare with
+        assert!(mods_missing_sites(&p).is_empty());
+        // no lift list yet: compared with base main.sites, missing Some_Mod's new site
+        assert_eq!(mods_missing_lift_sites(&p), vec!["Some_Mod".to_string()]);
+        let list = p.exe().with_extension("sites");
+        fs::create_dir_all(list.parent().unwrap()).unwrap();
+        fs::write(&list, fs::read_to_string(&own).unwrap()).unwrap();
+        assert_eq!(mods_missing_sites(&p), vec!["Some_Mod".to_string()]);
+
+        let lift = lift_sites_file(&p).unwrap();
+        let text = fs::read_to_string(&lift).unwrap();
+        assert!(text.contains("midhook 0x71016f21f4   # Some_Mod/exefs/some.sites:3"));
+        assert_eq!(text.matches("0x710188bd30").count(), 1); // not added twice
+        assert!(!text.contains("0x7100001000"));
+        // libraries lifted from that list: nothing missing in lift step
+        fs::create_dir_all(p.libs()).unwrap();
+        fs::write(p.libs().join("main.sites"), &text).unwrap();
+        assert!(mods_missing_lift_sites(&p).is_empty());
+        // the exe built from that list: nothing missing any more
+        fs::write(&list, &text).unwrap();
+        assert!(mods_missing_sites(&p).is_empty());
+
+        // problems are reported with the release script's messages, and the lift step is not done meanwhile
+        let bad = ex.join("bad.sites");
+        let check = |text: &str, want: &str| {
+            fs::write(&bad, text).unwrap();
+            let e = mod_sites(&p).unwrap_err();
+            assert!(e.contains(want), "{e}");
+            assert_eq!(missing_sites_detail(&p), e);
+        };
+        // a kind a mod cannot add here (another port's, or a later one) is skipped, not an error (fefw-recomp issue #165)
+        fs::write(&bad, "@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\npatch 0x7100000000\ndynimm 0x7100000004\n").unwrap();
+        assert!(mod_sites(&p).is_ok());
+        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook zz\n", "bad.sites:2: expected \"<kind> <guest address in hex>\"");
+        check("midhook 0x71016f21f4\n", "Some_Mod/exefs/bad.sites has no @nsobid line");
+        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x71016f21f2\n", "is not an instruction address in main");
+        // main's code: .text at memory offset 0 with 0x1000 bytes (NSO header +0x14 / +0x18)
+        nso[0x18..0x1C].copy_from_slice(&0x1000u32.to_le_bytes());
+        fs::write(p.plain_exefs().join("main"), &nso).unwrap();
+        check("@nsobid DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\nmidhook 0x7100002000\n", "0x7100002000 is outside main's code");
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -47,6 +47,11 @@ bool page_banned(const Region* r, uint64_t page);
 void invalidate(Region* r, uint64_t first, uint64_t count);
 // Owner: appends the pages written by the CPU since the last call (page indices) and clears that record.
 void take_written(Region* r, std::vector<uint64_t>& out);
+// As take_written, but returns at once when no page was written since the last call that scanned ([nvn] mirror_lean): a flag the fault
+// handler sets after the page's bit, so a write that races the check is found by the next call.
+void take_written_if_any(Region* r, std::vector<uint64_t>& out);
+// Valid pages of the region (a popcount of the valid bitmap).
+uint64_t count_valid(const Region* r);
 
 // Any thread: the operating system is about to write [p, p + n) (a file read into guest memory): armed pages in the range become writable
 // and count as written. Cheap when no region exists.
@@ -68,6 +73,10 @@ private:
 // with VK_EXT_external_memory_host reads and writes back every page it pins, and a CPU write landing between its read and its write
 // was lost (one byte at the start of a page, issue 97: a zstd frame the game then failed to decompress forever, a stuck loading screen).
 // Pages that are no-access (guarded) or read-only already are left as they are; their writes fault and wait the same way.
+// ImportFreezes that found their read-write runs from the heap's page table ([memory] freeze_table) rather than VirtualQuery (tests).
+uint64_t freeze_table_hits();
+// Any thread: some page of [lo, hi) is guarded (no access) by a region.
+bool any_guarded(uint64_t lo, uint64_t hi);
 class ImportFreeze {
 public:
     ImportFreeze(const void* p, uint64_t n);
@@ -120,6 +129,7 @@ bool all_valid_or_armed(const Region* r, uint64_t first, uint64_t count, const s
 uint64_t guard_faults();   // accesses that hit a guarded page (statistics)
 
 uint64_t faults();     // write faults handled so far (statistics)
+uint64_t coalesced_pages();   // pages released ahead of their write by [memory] write_watch_coalesce (statistics)
 uint64_t fault_waits(); // rounds a fault spent waiting for another thread's release of the same page (statistics; stays 0 for foreign faults)
 
 }  // namespace nxrt::mem::ww

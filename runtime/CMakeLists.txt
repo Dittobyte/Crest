@@ -38,8 +38,14 @@ option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, 
 # Game modules (games/<id>/, docs/GAME_BOUNDARY.md): the title-specific code a game exe links. The test executables register one of them, so
 # the tests of the base run against that game's tables (title facts, sites, probes, hooks) as the game exe does.
 option(NXRT_BUILD_GAMES "Build the game modules in games/" ON)
-set(NXRT_GAMES "fefw" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
-set(NXRT_TEST_GAME "fefw" CACHE STRING "id of the game module the test executables register (empty: none)")
+set(NXRT_GAMES "ObeliskChamber" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
+set(NXRT_TEST_GAME "ObeliskChamber" CACHE STRING "id of the game module the test executables register (empty: none)")
+# The module was called fefw before the project was renamed: a build folder or script that still passes the old id gets the same module.
+foreach(_v NXRT_GAMES NXRT_TEST_GAME NXRT_LAUNCHER_GAME)
+    if(DEFINED ${_v})
+        list(TRANSFORM ${_v} REPLACE "^fefw$" "ObeliskChamber")
+    endif()
+endforeach()
 if(NOT NXRT_BUILD_GAMES OR NOT NXRT_TEST_GAME IN_LIST NXRT_GAMES)
     set(NXRT_TEST_GAME "")      # the test game must be one of the modules built
 endif()
@@ -52,6 +58,22 @@ if(EXISTS "${NXRT_RECOMP_INCLUDE}")
     target_include_directories(nxrt PUBLIC "${NXRT_RECOMP_INCLUDE}")
 endif()
 target_link_libraries(nxrt PUBLIC psapi)
+# Media Foundation (src/media/movie_mf.cpp) is loaded only when a movie asks for it: Windows N editions ship without it, and a load-time
+# import kept the game from starting there at all (0xC0000135). After fefw-recomp #221.
+target_link_libraries(nxrt PUBLIC delayimp)
+target_link_options(nxrt PUBLIC /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
+# The known ini keys for config_log_unread (src/diag/config.cpp): regenerated when a source file or CONFIG.md changes.
+set(NXRT_CONFIG_KEYS "${CMAKE_CURRENT_BINARY_DIR}/generated/config_keys.inc")
+file(GLOB_RECURSE NXRT_CONFIG_KEY_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+     "${CMAKE_CURRENT_SOURCE_DIR}/games/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/../game-build/fefw/src/*.cpp")
+add_custom_command(OUTPUT "${NXRT_CONFIG_KEYS}"
+    COMMAND "${CMAKE_COMMAND}" "-DROOTS=${CMAKE_CURRENT_SOURCE_DIR}/src\;${CMAKE_CURRENT_SOURCE_DIR}/games\;${CMAKE_CURRENT_SOURCE_DIR}/../game-build/fefw/src"
+            "-DDOC=${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md" "-DOUT=${NXRT_CONFIG_KEYS}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_keys.cmake"
+    DEPENDS ${NXRT_CONFIG_KEY_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_keys.cmake"
+    COMMENT "Listing the known ini keys" VERBATIM)
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/diag/config.cpp" PROPERTIES OBJECT_DEPENDS "${NXRT_CONFIG_KEYS}")
+target_sources(nxrt PRIVATE "${NXRT_CONFIG_KEYS}")
+target_include_directories(nxrt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 include(cmake/media_deps.cmake)   # libvpx for the Switch 2 video decoders (optional)
 
 if(NXRT_BUILD_TESTS)

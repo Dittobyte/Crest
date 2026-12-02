@@ -6,6 +6,7 @@
 
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
+#include "nxrt/cpu_limit.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/eh.h"
@@ -44,7 +45,10 @@ bool init(const InitOptions& opt) {
     LogOptions lo;
     lo.path = opt.log_path;
     log_init(lo);
-    NXLOG_I("runtime", "nxrt starting (ABI %s)", abi_source());
+    set_app_build(opt.app_build);
+    if (*app_build()) NXLOG_I("runtime", "%s starting (ABI %s)", app_build(), abi_source());
+    else NXLOG_I("runtime", "nxrt starting (ABI %s)", abi_source());
+    cpu_limit_apply();          // [sched] cpu_limit (potato mode): before any thread pool sizes itself
     if (opt.load_symbols) {
         size_t n = symbols_load_map();
         NXLOG_I("runtime", "host symbols: %zu from the linker map%s%s", n, n ? " " : " (no map next to the exe or in its PDB's folder: host frames show module+offset only)", n ? symbols_map_path().c_str() : "");
@@ -55,6 +59,7 @@ bool init(const InitOptions& opt) {
         NXLOG_E("runtime", "address-space layout could not be reserved");
         ok = false;
     }
+    if (opt.memory_init && ok) mem::unmapped_install();   // [memory] unmapped_access: as the yuzu-family emulators
     svc_init();
     kernel::install_spin_hint();
     kernel::starvation_guard_start();
@@ -70,6 +75,7 @@ bool init(const InitOptions& opt) {
     if (opt.memguard) memguard_start();
     if (opt.watchdog) watchdog_start();
     config_log_effective();
+    fault_watch_start();        // [diag] fault_watch: page faults split by address and code (pf_* hitch counters); off by default
     hitch_start();              // frame summary every 10 s and a line per frame over 50 ms ([diag] hitch_log / hitch_summary_s / hitch_ms); on by default
     soak_start();               // gauge sampler ([diag] soak_csv); a no-op when unset
     prof_sampler_start();       // sampling profiler ([prof] sample_hz); a no-op when unset

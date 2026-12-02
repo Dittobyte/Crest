@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/memguard.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/gauge.h"
@@ -39,11 +40,14 @@
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
+#include "nxrt/frame_limiter.h"
 #include "nvn_residency.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_astc_gpu.h"
 #include "nvn_texdata.h"
 #include "nvn_texprep.h"
+#include <windows.h>
+#include <psapi.h>
 #include "nvn_texup.h"
 #include "nvn_texture_layout.h"
 #include "tegra_tiling.h"
@@ -56,9 +60,17 @@ static std::mutex g_live_mu;
 static std::set<struct TexGpu*> g_live_set;
 
 // [gfx] residency: milliseconds since the start (wraps after 49 days; only differences are used)
-uint32_t resid_ms() {
+// It is read for every texture a draw binds (1 % of the render thread in a profile as a clock read each time), and the ages it is compared
+// with are seconds long: the render thread reads the clock once at the start of a submission (resid_tick) and every reader takes that.
+std::atomic<uint32_t> g_resid_now{0};
+uint32_t resid_clock() {
     static const auto t0 = std::chrono::steady_clock::now();
     return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + 1;
+}
+void resid_tick() { g_resid_now.store(resid_clock(), std::memory_order_relaxed); }
+uint32_t resid_ms() {
+    const uint32_t v = g_resid_now.load(std::memory_order_relaxed);
+    return v ? v : resid_clock();      // before the first submission
 }
 
 struct TexGpu {
@@ -70,6 +82,8 @@ struct TexGpu {
     VkExtent3D base = {1, 1, 1};                        // level 0 extent (depth for 3D images)
     uint32_t levels = 1, layers = 1;
     VkImageUsageFlags usage = 0;
+    VkImageCreateFlags create_flags = 0;                // as made (tex_move makes the image again with them)
+    bool create_known = false;                          // create_flags was recorded (not for sparse images)
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;   // tracked layout (the same for every level and layer)
     bool failed = false;                                // no image: the texture is not usable on the GPU (logged once)
@@ -82,6 +96,7 @@ struct TexGpu {
     bool depth = false;                                 // depth and/or stencil aspect
     bool uploaded = false;                              // the image holds the storage's content (or the black fallback)
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
+    uint64_t write_gen = 0;                             // [nvn] compute_memo: bumped by every write except those of memoised dispatches
     bool presented = false;                             // also read by the renderer, outside the NVN submission timeline
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
     bool scale_blocked = false;                         // was scaled, brought back to 1 (bound as a storage image, or paired with an unscaled target)
@@ -92,6 +107,10 @@ struct TexGpu {
     std::array<uint32_t, 12> last_key = {};             // view_for's last answer (render thread): most lookups repeat it (rt agent)
     VkImageView last_view = VK_NULL_HANDLE;
     int refs = 1;                                      // texture objects over the same storage share one image (render thread)
+    // Of those, the ones not yet released (tex_release), and the released ones that took the image afterwards to be drawn through it. A
+    // borrower holds the image only while an owner does: the last owner's release takes it from every borrower (render thread).
+    int owners = 1;
+    std::vector<Ref<Texture>> borrowers;
     struct SparseState* sparse = nullptr;               // a sparse-residency image (a big texture of a virtual pool), else null
     // CPU-streamed textures (tex_ensure_current): uploads for CPU writes that came at most kStreamGap presents apart, in a row
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
@@ -106,6 +125,7 @@ struct TexGpu {
     // tex_demote shrank it (0: whole)
     std::atomic<uint32_t> seen_ms{0};
     uint32_t demoted_ms = 0;
+    uint32_t promoted_ms = 0;                           // tex_promote made it whole again then (resid_ms; 0: never)
 };
 
 // A virtual-pool texture too big to back fully (Mario Kart World's terrain virtual texture caches: 8192x8192 arrays of 68 layers, 1.4 to
@@ -141,6 +161,25 @@ constexpr const char* kTag = "nvn.tex";
 std::atomic<uint64_t> g_live_images{0};
 nxrt::GaugeCounter g_gauge_textures_live("nvn.textures_live");               // TexGpu objects alive (g_live_set)
 nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // debug snapshots kept (g_snaps; the list never shrinks)
+
+// The hitch line: where the render thread's upload time goes (bytes it prepared itself, of them stand-ins; images it made; GPU untiles).
+std::atomic<uint64_t> g_rt_prep_bytes{0}, g_rt_standin_bytes{0}, g_rt_untile_bytes{0}, g_rt_images{0}, g_rt_gpu_untiles{0};
+const bool g_rt_hitch_registered =
+    (nxrt::hitch_add_counter("rt_prep_kb", []() -> uint64_t { return g_rt_prep_bytes.load(std::memory_order_relaxed) >> 10; }),
+     nxrt::hitch_add_counter("rt_standin_kb", []() -> uint64_t { return g_rt_standin_bytes.load(std::memory_order_relaxed) >> 10; }),
+     nxrt::hitch_add_counter("rt_untile_kb", []() -> uint64_t { return g_rt_untile_bytes.load(std::memory_order_relaxed) >> 10; }),
+     nxrt::hitch_add_counter("rt_images", []() -> uint64_t { return g_rt_images.load(std::memory_order_relaxed); }),
+     nxrt::hitch_add_counter("gpu_untiles", []() -> uint64_t { return g_rt_gpu_untiles.load(std::memory_order_relaxed); }), true);
+// A phase timer of the hitch line that counts only on the render thread.
+struct RtPhase {
+    int phase;
+    bool on;
+    uint64_t t0;
+    explicit RtPhase(int p) : phase(p), on(nxrt::hitch_on_render_thread()), t0(on ? nxrt::hitch_ticks() : 0) {}
+    ~RtPhase() { if (on) nxrt::hitch_phase_add(phase, nxrt::hitch_ticks() - t0); }
+    RtPhase(const RtPhase&) = delete;
+    RtPhase& operator=(const RtPhase&) = delete;
+};
 
 // Logs a message only the first time its key is seen (render thread only).
 bool first_time(const std::string& key) {
@@ -325,6 +364,19 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
     d.samples = static_cast<VkSampleCountFlagBits>(s.samples);
     d.create_view = false;
     d.name = "nvn texture";
+    // A1b ([gfx] image_format_lists, default false; Red Tunic's finding for AMD): a mutable image names the formats its views can have
+    // (format_view_ok's family), instead of allowing every compatible format, which keeps AMD's colour compression (DCC) on such images.
+    static const bool lists = nxrt::config_get_bool("gfx", "image_format_lists", false);
+    if (lists && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+        auto put = [&d](VkFormat f) {
+            if (f == VK_FORMAT_UNDEFINED || d.view_format_count >= 4) return;
+            for (uint32_t i = 0; i < d.view_format_count; ++i) if (d.view_formats[i] == f) return;
+            d.view_formats[d.view_format_count++] = f;
+        };
+        put(fmt);
+        put(srgb_partner(fmt));
+        if (bit_alias_class(fmt)) { put(float_alias(fmt)); put(uint_alias(fmt)); put(sint_alias(fmt)); }
+    }
     return d;
 }
 
@@ -711,6 +763,8 @@ TexCensusGauges g_tex_census_gauges;
 constexpr uint32_t kTexRetryPresents = 300;   // a texture whose image failed for want of memory is made again after this many presents (doubling, up to 16 times)
 
 TexGpu* create_texture_gpu(Texture* t, float want_scale) {
+    RtPhase ht_image(nxrt::kHpRenderImage);
+    if (ht_image.on) g_rt_images.fetch_add(1, std::memory_order_relaxed);
     auto* g = new TexGpu();
     { std::lock_guard<std::mutex> lk(g_live_mu); g_live_set.insert(g); }
     g_gauge_textures_live.add(1);
@@ -723,6 +777,11 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     g->layers = s.layers;
     g->cube = s.cube;
     g->seen_ms.store(resid_ms(), std::memory_order_relaxed);   // [gfx] residency: a new image counts as used
+    // every image made (first use, retry, residency restore) tells the background jobs its format (nvn_texprep.h)
+    auto made = [&]() -> TexGpu* {
+        t->image_format.store(static_cast<uint32_t>(g->format), std::memory_order_release);
+        return g;
+    };
     auto fail = [&](const std::string& why) -> TexGpu* {
         NXLOG_E(kTag, "texture %u: no image (%s): the texture is not usable on the GPU", t->id, why.c_str());
         g->failed = true;
@@ -738,7 +797,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         if (max_mb && (t->storage_size >> 20) > max_mb && s.type == VK_IMAGE_TYPE_2D && !s.cube && s.samples == 1 &&
             device().features().sparse_binding && device().features().sparse_residency_image2d && config_get_bool("nvn", "sparse_residency", true)) {
             std::string why;
-            if (create_sparse_texture(t, g, s, &why)) return g;
+            if (create_sparse_texture(t, g, s, &why)) return made();
             return fail("sparse residency image: " + why);
         }
         if (max_mb && (t->storage_size >> 20) > max_mb)
@@ -754,7 +813,8 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     // A disk cache entry that is not BC7 (RGBA8 for a texture BC7 cannot reproduce, BC5 for a two-channel normal map) makes the image in the
     // entry's format; prepare_texture is then told the image's format and delivers the entry's data (docs/S4f.md).
     VkFormat entry = VK_FORMAT_UNDEFINED;
-    if (to_bc7 && !texprep::peek_entry_format(t, entry)) entry = cache_entry_format(*t, astc_bc1_active_impl());   // the background job already found the cache entry
+    // the background job already found the cache entry; else the disk ([nvn] tex_async = standin: what was learned, no file opened on the render thread)
+    if (to_bc7 && !texprep::peek_entry_format(t, entry)) entry = cache_entry_format(*t, astc_bc1_active_impl(), texprep::async_standin());
     const VkFormat want = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? entry : bc7_format) : g->fmt->vk;
     const VkFormat alt = to_bc7 ? (entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED) : g->fmt->vk_fallback;
 
@@ -799,21 +859,53 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     // The console reads and writes any colour texture through an image handle; the builder's IMAGE flag is a hint the game does not always
     // set (the froxel volume of the fog is written by a vertex shader without it). Every uncompressed colour image therefore keeps the
     // storage usage when the GPU accepts the combination.
-    if (!g->depth && !is_block_format(chosen)) {
+    // A1 ([gfx] rt_no_storage, default false; Red Tunic's RX_VK_RT_NO_STORAGE): a 2D single-level render target the game made
+    // COMPRESSIBLE and not IMAGE gets no storage usage, which on AMD turns colour compression (DCC) off for the whole image. The console
+    // could still store to it through an image handle; a shader that does gets the dummy image ("has no storage view" in the log).
+    static const bool rt_no_storage = nxrt::config_get_bool("gfx", "rt_no_storage", false);
+    const bool keep_compression = rt_no_storage && !g->depth && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && s.type == VK_IMAGE_TYPE_2D && s.levels == 1 &&
+                                  (t->b.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(t->b.flags & NVN_TEXTURE_FLAGS_IMAGE);
+    if (keep_compression) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+            NXLOG_I(kTag, "texture %u: %s %ux%u render target made without storage usage, for compression ([gfx] rt_no_storage)", t->id, g->fmt->name,
+                    s.base.width, s.base.height);
+    }
+    if (!g->depth && !is_block_format(chosen) && !keep_compression) {
         add(VK_IMAGE_USAGE_STORAGE_BIT);
         // sRGB formats have no storage support. The console's image stores write the raw bits (no sRGB encode), which is what a UNORM view
         // of the same image does: storage usage is then allowed through EXTENDED_USAGE when the UNORM partner can be stored to.
         const VkFormat unorm = is_srgb(chosen) ? srgb_partner(chosen) : VK_FORMAT_UNDEFINED;
+        // The image itself (the sRGB format with storage usage and EXTENDED_USAGE) must pass too: Intel's driver for 7th-10th gen graphics
+        // (UHD 630, 31.0.101.2137) accepts the UNORM partner with storage but refuses this combination, and the image was then not made at all
+        // (format 43 "says -11", every sRGB render target missing) and the driver crashed soon after (igvk64.dll, reading 0x298).
         if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm != VK_FORMAT_UNDEFINED && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-            device().image_supported(make_desc(s, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags))) {
+            device().image_supported(make_desc(s, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags)) &&
+            device().image_supported(make_desc(s, chosen, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))) {
             flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
-        if ((t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT))
-            NXLOG_W(kTag, "texture %u (%s, image flag set): the GPU refuses storage usage with the other usages (flags 0x%x, usage 0x%x)", t->id, t->fmt ? t->fmt->name : "?",
-                    static_cast<unsigned>(flags), static_cast<unsigned>(usage));
+        // The game sets the IMAGE flag on textures it never stores to (RGB565 ones in Fortune's Weave), and the GPU may not offer storage for the
+        // format (desktop GPUs do not for RGB565). That alone is not a problem: a draw that does bind such a texture as a storage image logs
+        // "storage image: texture N ... has no storage view" (replay) and gets a dummy image. So the image is only noted, once per format.
+        if ((t->b.flags & NVN_TEXTURE_FLAGS_IMAGE) && !(usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+            static std::mutex noted_mu;
+            static std::set<std::string> noted;
+            const std::string name = t->fmt ? t->fmt->name : "?";
+            bool first = false;
+            {
+                std::lock_guard<std::mutex> lk(noted_mu);
+                first = noted.insert(name).second;
+            }
+            if (first)
+                NXLOG_I(kTag, "texture %u (%s, image flag set): the GPU offers no storage usage for it (flags 0x%x, usage 0x%x); a shader that stores to such a texture is logged "
+                              "as 'storage image: ... has no storage view' (this note is logged once per format)", t->id, name.c_str(), static_cast<unsigned>(flags),
+                        static_cast<unsigned>(usage));
+        }
     }
     g->usage = usage;
+    g->create_flags = flags;
+    g->create_known = true;
 
     // Resolution scale: the image is the NVN size times the scale. Other modules keep the NVN size (tex_extent) and ask tex_scale /
     // tex_image_extent where the image size matters (render area, viewports, copies, the support buffer's render_scale).
@@ -841,7 +933,12 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         g->levels = is.levels;
     }
     std::string why2;
-    const VkResult cr = device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2);
+    gfx::ImageDesc cdesc = make_desc(is, chosen, usage, flags);
+    // [gfx] defrag: a sampled-only 2D texture can move (tex_defrag_tick); it goes to the texture pools when defragmentation is on
+    cdesc.movable = !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+                    is.type == VK_IMAGE_TYPE_2D && is.samples <= 1;
+    const VkResult cr = device().create_image(cdesc, &g->img, &why2);
+    if (cr == VK_SUCCESS && cdesc.movable) device().set_alloc_owner(g->img.allocation, g);
     if (cr == VK_ERROR_OUT_OF_DEVICE_MEMORY || cr == VK_ERROR_OUT_OF_HOST_MEMORY) {
         // Out of memory is not the texture's fault: tex_or_null makes it again later (kTexRetryPresents). Under pressure thousands of
         // textures can fail in a row: the first few are logged, then one in 256.
@@ -869,7 +966,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     }
     g_live_images.fetch_add(1);
     counters().textures_created.fetch_add(1);
-    return g;
+    return made();
 }
 
 // The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
@@ -906,9 +1003,21 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
             ++ag->refs;
+            t->image_format.store(static_cast<uint32_t>(ag->format), std::memory_order_release);
+            static const bool borrow = nxrt::config_get_bool("nvn", "finalized_borrow", true);
+            if (borrow && t->released && t->destroyed.load()) {
+                // a finalized texture still drawn through a pool entry: it borrows. A borrower nothing else holds any more goes (its
+                // destructor gives the reference back), so a long-lived owner does not collect them.
+                auto& b = ag->borrowers;
+                b.erase(std::remove_if(b.begin(), b.end(), [](const Ref<Texture>& r) { return r->refs.load(std::memory_order_relaxed) == 1; }), b.end());
+                b.push_back(Ref<Texture>::share(t));
+            } else {
+                ++ag->owners;
+            }
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
-            if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)", t->id, alias->id);
+            if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)%s", t->id, alias->id,
+                                       borrow && t->released ? ", borrowed by a finalized texture" : "");
             return ag;
         }
     }
@@ -939,6 +1048,159 @@ float render_scale_now() {
     NXLOG_I(kTag, "render scale %.3f (%s)", sc, v.empty() ? "play settings" : "[gfx] render_scale");
     return sc;
 }
+
+// ---- dynamic resolution ([nvn] dynres) ----------------------------------------------------------------------------------------------
+// A frame-rate controller for a render scale that the game module applies (dynres_enable gives the function): the game itself rebuilds
+// its render targets and upscaler at the new size, so every change is a heavy step (a hitch) and the controller moves rarely, in 10%
+// steps between [nvn] dynres_min and 1. It is gain-aware: a step down is kept only when the frame rate rose by [nvn] dynres_gain
+// percent, otherwise it is undone and that level is left alone for a while (a CPU-limited scene gains nothing from fewer pixels);
+// under the target it also tries a step up now and then and keeps it when that costs less than the same percentage.
+// (The first version scaled the host images of the scene's targets instead, [gfx] render_scale's way: the game's shaders read some of
+// them by pixel position, which showed the scene shrunk, and it was slower. Removed.)
+namespace dynres {
+constexpr float kStep = 0.10f;
+std::atomic<void (*)(float)> g_apply{nullptr};
+std::atomic<bool> g_on{true};                                         // the menu's switch (dynres_on)
+std::atomic<int> g_target_x10{-1}, g_min_x100{-1}, g_gain_x10{-1};   // -1: the ini value
+std::atomic<int> g_cur_x100{100};                                     // for the menu
+float g_cur = 1.0f;          // render thread: the scale in force
+
+bool active() { return g_apply.load(std::memory_order_relaxed) != nullptr && g_on.load(std::memory_order_relaxed); }
+
+double target() {
+    static const double ini = nxrt::config_get_double("nvn", "dynres_target", 0.0);
+    const int v = g_target_x10.load(std::memory_order_relaxed);
+    return v >= 0 ? v / 10.0 : ini;
+}
+float floor_scale() {
+    static const double ini = nxrt::config_get_double("nvn", "dynres_min", 0.7);
+    const int v = g_min_x100.load(std::memory_order_relaxed);
+    const double f = v >= 0 ? v / 100.0 : ini;
+    return static_cast<float>(std::clamp(f, 0.5, 1.0));
+}
+double min_gain() {
+    static const double ini = nxrt::config_get_double("nvn", "dynres_gain", 3.0);
+    const int v = g_gain_x10.load(std::memory_order_relaxed);
+    return std::clamp(v >= 0 ? v / 10.0 : ini, 0.0, 50.0);
+}
+
+struct Ctl {
+    using Clock = std::chrono::steady_clock;
+    enum State { Steady, Down, Up } state = Steady;
+    Clock::time_point first{}, win_start{}, last_present{}, last_change{}, block_until{};
+    uint64_t win_presents = 0;
+    double worst_gap = 0.0;
+    bool started = false;
+    double hist[3] = {};       // the last windows' frame rates (newest first)
+    int hist_n = 0;
+    int low_windows = 0;
+    int settle = 0;            // windows left: above 3 they are skipped (the rebuild), the last 3 are measured
+    double before = 0.0;       // the frame rate before the step being judged
+    float block_scale = 0.0f;  // a step down to this scale (or lower) gained too little: not tried again before block_until
+    double block_s = 60.0, up_hold_s = 10.0;
+};
+Ctl g_ctl;
+
+void set_scale(float to, const char* why, double fps, double tgt) {
+    to = std::clamp(std::round(to / kStep) * kStep, floor_scale(), 1.0f);
+    if (std::fabs(to - 1.0f) < 0.001f) to = 1.0f;
+    if (to == g_cur) return;
+    NXLOG_I(kTag, "[dynres] render scale %.2f -> %.2f (%s; %.1f fps, target %.0f)", static_cast<double>(g_cur), static_cast<double>(to), why, fps, tgt);
+    g_cur = to;
+    g_cur_x100.store(static_cast<int>(std::lround(to * 100.0f)), std::memory_order_relaxed);
+    if (auto fn = g_apply.load(std::memory_order_relaxed)) fn(to);
+    g_ctl.last_change = Ctl::Clock::now();
+    g_ctl.hist_n = 0;
+    g_ctl.low_windows = 0;
+}
+
+// One 0.5 s window's frame rate (a window with a long frame in it, loading or a hitch, is not judged).
+void window(double fps, bool noisy) {
+    Ctl& c = g_ctl;
+    const double tgt = target();
+    const auto now = Ctl::Clock::now();
+    if (tgt <= 0.0) {                       // paused from the menu: back to full size
+        if (g_cur != 1.0f) set_scale(1.0f, "target off", fps, tgt);
+        c.state = Ctl::Steady;
+        return;
+    }
+    if (noisy) { c.hist_n = 0; c.low_windows = 0; if (c.state != Ctl::Steady) c.settle = 4; return; }
+    if (c.state != Ctl::Steady && c.settle > 3) { --c.settle; return; }      // the windows after a step hold the rebuild
+    c.hist[2] = c.hist[1]; c.hist[1] = c.hist[0]; c.hist[0] = fps;
+    c.hist_n = std::min(c.hist_n + 1, 3);
+    double avg = 0.0;
+    for (int i = 0; i < c.hist_n; ++i) avg += c.hist[i];
+    avg /= c.hist_n;
+    const double since = std::chrono::duration<double>(now - c.last_change).count();
+    const double gain_min = min_gain();
+    auto secs = [](double v) { return std::chrono::duration_cast<Ctl::Clock::duration>(std::chrono::duration<double>(v)); };
+    if (c.state == Ctl::Down) {
+        if (--c.settle > 0) return;
+        const double gain = c.before > 0.0 ? (avg - c.before) / c.before * 100.0 : 0.0;
+        c.state = Ctl::Steady;
+        if (gain_min > 0.0 && gain < gain_min && avg < tgt * 0.99) {   // a least gain of 0 keeps every step
+            NXLOG_I(kTag, "[dynres] %.2f gained %+.1f%% (%.1f -> %.1f fps), under %.1f%%: undone, not tried again for %.0f s", static_cast<double>(g_cur), gain,
+                    c.before, avg, gain_min, c.block_s);
+            c.block_scale = g_cur;
+            c.block_until = now + secs(c.block_s);
+            c.block_s = std::min(c.block_s * 2.0, 480.0);
+            set_scale(g_cur + kStep, "too little gain", avg, tgt);
+        } else {
+            NXLOG_I(kTag, "[dynres] %.2f kept: %+.1f%% (%.1f -> %.1f fps)", static_cast<double>(g_cur), gain, c.before, avg);
+            c.block_s = 60.0;
+            c.hist_n = 0;
+        }
+        return;
+    }
+    if (c.state == Ctl::Up) {
+        if (--c.settle > 0) return;
+        const double loss = c.before > 0.0 ? (c.before - avg) / c.before * 100.0 : 0.0;
+        c.state = Ctl::Steady;
+        if (avg >= tgt * 0.97 || loss < gain_min) {
+            NXLOG_I(kTag, "[dynres] %.2f kept: %.1f -> %.1f fps (%s)", static_cast<double>(g_cur), c.before, avg, avg >= tgt * 0.97 ? "target held" : "the lower scale gained too little");
+            if (avg < tgt * 0.97) {     // the scale just left was not worth its pixels: no step back down to it for a while
+                c.block_scale = g_cur - kStep;
+                c.block_until = now + secs(c.block_s);
+            }
+            c.up_hold_s = 10.0;
+            c.hist_n = 0;
+        } else {
+            c.up_hold_s = std::min(c.up_hold_s * 2.0, 160.0);
+            set_scale(g_cur - kStep, "the step up cost too much", avg, tgt);
+        }
+        return;
+    }
+    if (c.hist_n < 3) return;
+    // A step is judged against the frame rate before it, so that has to be a steady one: not while the game starts or loads (the first
+    // 30 s; three windows more than 8% apart).
+    if (std::chrono::duration<double>(now - c.first).count() < 30.0) return;
+    if (std::max({c.hist[0], c.hist[1], c.hist[2]}) - std::min({c.hist[0], c.hist[1], c.hist[2]}) > avg * 0.08) { c.low_windows = 0; return; }
+    const float fl = floor_scale();
+    if (g_cur < fl - 0.001f) { set_scale(fl, "lowest scale raised", avg, tgt); return; }
+    c.low_windows = avg < tgt * 0.97 ? c.low_windows + 1 : 0;
+    if (since < 5.0) return;                 // a rebuild every few seconds at most
+    if (avg < tgt * 0.97) {
+        const float next = g_cur - kStep;
+        const bool blocked = c.block_scale > 0.0f && next <= c.block_scale + 0.001f && now < c.block_until;
+        if (c.low_windows >= 3 && next >= fl - 0.001f && !blocked) {
+            c.before = avg;
+            set_scale(next, "under the target", avg, tgt);
+            c.state = Ctl::Down;
+            c.settle = 5;
+        } else if (g_cur < 1.0f && since > std::max(c.up_hold_s, 45.0)) {      // is the reduced size still buying anything?
+            c.before = avg;
+            set_scale(g_cur + kStep, "checking what the lower scale gains", avg, tgt);
+            c.state = Ctl::Up;
+            c.settle = 5;
+        }
+    } else if (avg >= tgt * 0.99 && g_cur < 1.0f && since > c.up_hold_s) {
+        c.before = avg;
+        set_scale(g_cur + kStep, "target held", avg, tgt);
+        c.state = Ctl::Up;
+        c.settle = 5;
+    }
+}
+}  // namespace dynres
 
 // The scale a texture gets when its image is made for a render target (after Ryujinx's TextureScaling rules): 2D colour or depth targets
 // of at least 32x32, not block-compressed, not pitch-linear, and not square powers of two (shadow
@@ -1303,6 +1565,7 @@ int dummy_index(VkImageViewType type) {
 struct Shared {
     std::map<uint64_t, std::vector<std::pair<SamplerInfo, VkSampler>>> samplers;
     VkSampler dummy_sampler = VK_NULL_HANDLE;
+    VkSampler reserved_sampler = VK_NULL_HANDLE;   // sampler id 0 of a texel-fetch handle (reserved_sampler())
     Dummy color[6];
     Dummy sint[6], uint[6];
     Dummy depth[6];
@@ -1662,6 +1925,59 @@ TexGpu* tex_gpu_scaled(Texture* t, float scale) { return tex_or_null(t, scale); 
 
 float render_scale() { return render_scale_now(); }
 
+void dynres_enable(void (*apply)(float scale)) {
+    if (!apply || dynres::g_apply.exchange(apply)) return;
+    NXLOG_I(kTag, "[dynres] on: target %.0f fps, lowest scale %.2f, least gain per step %.1f%%, steps of %.0f%%", dynres::target(),
+            static_cast<double>(dynres::floor_scale()), dynres::min_gain(), static_cast<double>(dynres::kStep) * 100.0);
+}
+void dynres_on(bool on) {
+    if (dynres::g_on.exchange(on) != on) NXLOG_I(kTag, "[dynres] %s (the menu)", on ? "on" : "off");
+}
+void dynres_set(double target_fps, double min_scale, double min_gain_pct) {
+    if (target_fps >= 0.0) dynres::g_target_x10.store(static_cast<int>(std::lround(target_fps * 10.0)));
+    if (min_scale > 0.0) dynres::g_min_x100.store(static_cast<int>(std::lround(min_scale * 100.0)));
+    if (min_gain_pct >= 0.0) dynres::g_gain_x10.store(static_cast<int>(std::lround(min_gain_pct * 10.0)));
+}
+int dynres_scale_percent() { return dynres::active() ? dynres::g_cur_x100.load(std::memory_order_relaxed) : 0; }
+
+// Render thread, at the start of a submission (no pass open): counts presented frames into half-second windows for the controller.
+void dynres_tick(uint64_t presents) {
+    resid_tick();      // the residency clock, once per submission
+    if (!dynres::active()) {
+        // switched off in the menu: the configured render size comes back, and the controller starts afresh when it is switched on again
+        if (auto fn = dynres::g_apply.load(std::memory_order_relaxed); fn && dynres::g_cur != 1.0f) {
+            NXLOG_I(kTag, "[dynres] render scale %.2f -> 1.00 (switched off)", static_cast<double>(dynres::g_cur));
+            dynres::g_cur = 1.0f;
+            dynres::g_cur_x100.store(100, std::memory_order_relaxed);
+            fn(1.0f);
+        }
+        if (dynres::g_ctl.started) dynres::g_ctl = dynres::Ctl();
+        return;
+    }
+    dynres::Ctl& c = dynres::g_ctl;
+    const auto now = dynres::Ctl::Clock::now();
+    if (!c.started) {
+        c.started = true;
+        c.first = c.win_start = c.last_present = c.last_change = now;
+        c.win_presents = presents;
+        return;
+    }
+    static uint64_t seen = 0;
+    if (presents == seen) return;
+    seen = presents;
+    c.worst_gap = std::max(c.worst_gap, std::chrono::duration<double>(now - c.last_present).count());
+    c.last_present = now;
+    const double dt = std::chrono::duration<double>(now - c.win_start).count();
+    if (dt < 0.5) return;
+    const uint64_t n = presents - c.win_presents;
+    const double fps = static_cast<double>(n) / dt;
+    const bool noisy = n < 5 || c.worst_gap > 0.1 || c.worst_gap * fps > 4.0;
+    c.win_start = now;
+    c.win_presents = presents;
+    c.worst_gap = 0.0;
+    dynres::window(fps, noisy);
+}
+
 float tex_scale(Texture* t) {
     return (t && t->gpu && !t->gpu->failed) ? t->gpu->scale : 1.0f;
 }
@@ -1679,6 +1995,13 @@ float tex_scale_wanted(Texture* t) {
     return attachment_scale(*t);
 }
 
+// The create flags for an image made again (tex_rescale, tex_demote): the flags it was made with, so an sRGB image with storage usage
+// keeps VK_IMAGE_CREATE_EXTENDED_USAGE_BIT (without it that image is invalid, the #243 crash class); base_flags for images whose flags were
+// not recorded (sparse). tex_move already uses create_flags.
+static VkImageCreateFlags remake_flags(const TexGpu& g, const Shape& s) {
+    return g.create_known ? g.create_flags : base_flags(s, g.format);
+}
+
 // Remakes the image at another scale (Ryujinx scales a texture when it becomes a render target and blacklists one that cannot be
 // scaled). The content is blitted over when the format allows it (otherwise it starts undefined). Going to 1 is for good. The old image
 // and its views are destroyed after the frames that use them.
@@ -1693,7 +2016,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     }
     gfx::Image ni;
     std::string err;
-    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
+    if (device().create_image(make_desc(s, g->format, g->usage, remake_flags(*g, s)), &ni, &err) != VK_SUCCESS) {
         NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
         if (to == 1.0f) g->scale_blocked = true;
         return false;
@@ -1733,7 +2056,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     for (auto& kv : g->views) views.push_back(kv.second);
     g->views.clear();
     g->last_view = VK_NULL_HANDLE;
-    defer_destroy([old, views]() mutable {
+    defer_destroy_vk([old, views]() mutable {
         for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
         device().destroy_image(old);
     });
@@ -1752,6 +2075,7 @@ nxrt::GaugeCounter g_gauge_demoted("nvn.resid.demoted");          // textures he
 nxrt::GaugeCounter g_gauge_demoted_mb("nvn.resid.demoted_mb");    // estimated video memory those gave back
 nxrt::GaugeCounter g_gauge_demotions("nvn.resid.demotions");      // cumulative
 nxrt::GaugeCounter g_gauge_promotions("nvn.resid.promotions");    // cumulative
+nxrt::GaugeCounter g_gauge_restore_paced("nvn.resid.restore_paced");   // presents whose restores residency_pressure_pacing slowed (cumulative)
 struct Demoted {
     Ref<Texture> t;
     const TexGpu* g;      // the image demoted (a texture remade since, by a release or a retry, is no longer ours to promote)
@@ -1809,7 +2133,7 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     ns.layers = g->layers;
     gfx::Image ni;
     std::string err;
-    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, base_flags(s, g->format));
+    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, remake_flags(*g, s));
     nd.small_pool = true;   // not in the room the whole images leave: their blocks can empty and go back to the OS
     if (device().create_image(nd, &ni, &err) != VK_SUCCESS) return 0;
     move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -1831,7 +2155,7 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     g->views.clear();
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
-    defer_destroy([old, views]() mutable {
+    defer_destroy_vk([old, views]() mutable {
         for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
         device().destroy_image(old);
     });
@@ -1847,6 +2171,70 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     g->demoted_ms = resid_ms();
     pool_texture_remade(t);
     return before - g->est_bytes;
+}
+
+// [gfx] defrag (the defragmentation plan, #155): a texture can move to new memory when its whole content is in the image and nothing else
+// holds the image: sampled only (render targets and storage images live in their own pools, [gfx] kind_pools), alone on its storage, made
+// whole (not a demoted one, those live in the small-texture pools), 2D (arrays and cubes too), in its sampled layout, with no CPU write,
+// upload or texture preparation pending.
+bool movable(const Texture* t, const TexGpu* g) {
+    if (!g || g->failed || g->sparse || g->refs != 1 || g->depth || !g->uploaded || g->streamed || g->promoted || g->presented || g->scale != 1.0f ||
+        g->demoted_ms || g->type != VK_IMAGE_TYPE_2D || !g->create_known)
+        return false;
+    if (g->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) return false;
+    if (g->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || !(g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return false;
+    if (!t->mem || t->overflow || t->is_display || t->vpool || t->b.samples > 1 || t->destroyed.load(std::memory_order_relaxed) || t->cpu_dirty.load())
+        return false;
+    const uint32_t gen = t->prep_gen.load(std::memory_order_relaxed);
+    if (t->prep_prov.load(std::memory_order_relaxed) == (0x80000000u | gen)) return false;   // a quick stand-in waiting for its final texels
+    return true;
+}
+
+// The same image again in new memory, its content copied on the GPU (every level and layer), as tex_demote does without dropping levels:
+// the views are made again on demand, every texture pool holding it rewrites its entry (pool_texture_remade), and the old image and its
+// views go after the frames that use them. Returns the bytes moved (the estimate), 0 when it was not moved.
+uint64_t tex_move(Texture* t, TexGpu* g, Frame& f) {
+    if (!movable(t, g)) return 0;
+    Shape s = shape_of(*t);
+    Shape ns = s;
+    ns.base = g->base;
+    ns.levels = g->levels;
+    ns.layers = g->layers;
+    gfx::Image ni;
+    std::string err;
+    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, g->create_flags);
+    nd.movable = true;
+    if (device().create_image(nd, &ni, &err) != VK_SUCCESS) return 0;
+    device().set_alloc_owner(ni.allocation, g);
+    move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(f.cb, ni.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, ns.levels, 0, ns.layers);
+    std::vector<VkImageCopy> regions;
+    for (uint32_t j = 0; j < ns.levels; ++j) {
+        VkImageCopy r = {};
+        r.srcSubresource = {g->aspect, j, 0, ns.layers};
+        r.dstSubresource = {g->aspect, j, 0, ns.layers};
+        r.extent = level_extent(g->base, j);
+        r.extent.depth = 1;
+        regions.push_back(r);
+    }
+    vkCmdCopyImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()),
+                   regions.data());
+    gfx::Image old = g->img;
+    std::vector<VkImageView> views;
+    for (auto& kv : g->views) views.push_back(kv.second);
+    g->views.clear();
+    g->last_view = VK_NULL_HANDLE;
+    g->last_key = {};
+    defer_destroy_vk([old, views]() mutable {
+        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        device().destroy_image(old);
+    });
+    g->img = ni;
+    g->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    move_layout(f, *g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pool_texture_remade(t);
+    return std::max<uint64_t>(g->est_bytes, 1);
 }
 
 // Makes a demoted texture whole again: a new image, filled from the game's memory as at its first use; the small one goes after the frames
@@ -1865,12 +2253,440 @@ bool tex_promote(Texture* t, Frame& f) {
     tex_ensure_current(t, f);
     pool_texture_remade(t);
     destroy_texture_gpu(old);
+    ng->promoted_ms = std::max<uint32_t>(resid_ms(), 1);
+    return true;
+}
+
+// Remakes a transcoded BC5 image in place when its storage content no longer has a usable BC5 cache entry (#177).
+// Chooses the new format from the new content (RGBA8 entry, BC1 if active and opaque, or BC7) without BC5. Mutating
+// TexGpu in place keeps aliases (refs > 1), texture_detail / residency drops, and pool_texture_remade() consistent.
+bool tex_remake_from_bc5(Texture* t, TexGpu* g) {
+    if (!t || !g || g->failed || !g->transcoded || g->format != VK_FORMAT_BC5_UNORM_BLOCK || g->sparse || !g->fmt) return false;
+    Shape is = shape_of(*t);
+    is.base = g->base;
+    is.levels = g->levels;
+    is.layers = g->layers;
+    const VkFormat bc7_format = g->fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    const VkFormat entry = cache_entry_format(*t, astc_bc1_active_impl(), texprep::async_standin(), /*allow_bc5=*/false);
+    const VkFormat want = entry != VK_FORMAT_UNDEFINED ? entry : bc7_format;
+    const VkFormat alt = entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED;
+    VkFormat chosen = VK_FORMAT_UNDEFINED;
+    for (VkFormat c : {want, alt}) {
+        if (c == VK_FORMAT_UNDEFINED || c == VK_FORMAT_BC5_UNORM_BLOCK) continue;
+        if (device().image_supported(make_desc(is, c, VK_IMAGE_USAGE_SAMPLED_BIT, base_flags(is, c)))) {
+            chosen = c;
+            break;
+        }
+    }
+    if (chosen == VK_FORMAT_UNDEFINED) return false;
+    VkImageCreateFlags flags = base_flags(is, chosen);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    const auto add = [&](VkImageUsageFlags bit) {
+        if (device().image_supported(make_desc(is, chosen, usage | bit, flags))) usage |= bit;
+    };
+    add(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    add(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!is_block_format(chosen)) {
+        add(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        add(VK_IMAGE_USAGE_STORAGE_BIT);
+        const VkFormat unorm = is_srgb(chosen) ? srgb_partner(chosen) : VK_FORMAT_UNDEFINED;
+        if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm != VK_FORMAT_UNDEFINED && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+            device().image_supported(make_desc(is, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags)) &&
+            device().image_supported(make_desc(is, chosen, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))) {   // as above
+            flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+    }
+    gfx::ImageDesc nd = make_desc(is, chosen, usage, flags);
+    if (g->demoted_ms) nd.small_pool = true;
+    // [gfx] defrag: movable as create_texture_gpu makes it (a sampled-only 2D image), with its owner, so a pass can move the new image
+    nd.movable = !g->demoted_ms && !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT)) &&
+                 is.type == VK_IMAGE_TYPE_2D && is.samples <= 1;
+    gfx::Image ni;
+    std::string err;
+    if (device().create_image(nd, &ni, &err) != VK_SUCCESS) {
+        NXLOG_W(kTag, "texture %u: cannot remake BC5 image as VkFormat %d (%s)", t->id, static_cast<int>(chosen), err.c_str());
+        return false;
+    }
+    if (nd.movable) device().set_alloc_owner(ni.allocation, g);
+    gfx::Image old = g->img;
+    if (g->presented) device().wait_idle();
+    g->presented = false;
+    std::vector<VkImageView> views;
+    for (auto& kv : g->views) views.push_back(kv.second);
+    g->views.clear();
+    g->last_view = VK_NULL_HANDLE;
+    g->last_key = {};
+    g->sampled_formats.clear();
+    g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
+    defer_destroy([old, views]() mutable {
+        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        device().destroy_image(old);
+    });
+    g->img = ni;
+    g->format = chosen;
+    g->usage = usage;
+    g->create_flags = flags;
+    g->mutable_fmt = srgb_partner(chosen) != VK_FORMAT_UNDEFINED || bit_alias_class(chosen);
+    g->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g->uploaded = false;
+    g->gpu_written = false;
+    const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    if (is_block_format(chosen))
+        g->est_bytes = estimate_image_bytes(is.base, is.levels, is.layers, is.samples, 4, 4, bc8 ? 8 : 16);
+    else
+        g->est_bytes = estimate_image_bytes(is.base, is.levels, is.layers, is.samples, 1, 1, 4);
+    t->image_format.store(static_cast<uint32_t>(chosen), std::memory_order_release);
+    for (const Ref<Texture>& b : g->borrowers)
+        b->image_format.store(static_cast<uint32_t>(chosen), std::memory_order_release);
+    pool_texture_remade(t);
+    NXLOG_I(kTag, "texture %u: BC5 image remade as VkFormat %d (%ux%u, %u levels, %u layers): content has no BC5 cache entry",
+            t->id, static_cast<int>(chosen), is.base.width, is.base.height, is.levels, is.layers);
     return true;
 }
 }  // namespace
 
+// The figure residency acts on, in percent of the budget, and the budget (*budget_out; the test aid's when set); -1 when not known.
+// The live figure: the room free inside VMA's blocks is not pressure, the next images go there.
+// [gfx] residency_os_pressure (default off; FEFW-recomp ebdb5a1): the OS figure counts too while it is at max(residency_percent + 5, 85)% or
+// more. Freed room inside VMA's blocks keeps the live figure low while the OS (and pool_mirror_pressure_percent, which then refuses new pool
+// copy chunks) still sees the blocks as used. [memory] scale_limits makes it the default on cards with a video memory budget of 8 GiB or
+// less: there the live figure stayed at 70% while the OS counted 96% (#126), and demotion never ran.
+int resid_pressure(uint64_t* budget_out) {
+    const ResidCfg& cfg = resid_cfg();
+    static const uint64_t test_mb = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("gfx", "residency_test_budget_mb", 0)));
+    static const bool os_on = [] {
+        uint64_t b = nxrt::gfx::video_budget_bytes();
+        if (test_mb && (test_mb << 20) < b) b = test_mb << 20;   // the test aid's smaller card counts here too
+        const bool small_card = b && b <= (8ull << 30);
+        const bool v = nxrt::config_get_bool("gfx", "residency_os_pressure", nxrt::mem::limits_scaled() && small_card);
+        NXLOG_I(kTag, "residency: the OS figure %s ([gfx] residency_os_pressure; budget %.2f GiB)", v ? "counts too" : "is not used", b / 1073741824.0);
+        return v;
+    }();
+    int pct = nxrt::gfx::video_live_percent();
+    int os_pct = os_on ? nxrt::gfx::video_usage_percent() : -1;
+    uint64_t budget = nxrt::gfx::video_budget_bytes();
+    if (budget_out) *budget_out = budget;
+    if (pct < 0 || !budget) return -1;
+    if (test_mb && (test_mb << 20) < budget) {   // test aid: a smaller card's budget (the use stays this process' real one)
+        pct = static_cast<int>(budget / 100 * static_cast<uint64_t>(pct) / ((test_mb << 20) / 100));
+        if (os_pct >= 0) os_pct = static_cast<int>(budget / 100 * static_cast<uint64_t>(os_pct) / ((test_mb << 20) / 100));
+        budget = test_mb << 20;
+        if (budget_out) *budget_out = budget;
+    }
+    if (os_pct >= std::min(100, std::max(cfg.percent + 5, 85))) {
+        static bool noted = false;
+        if (!noted && pct < cfg.percent) {
+            noted = true;
+            NXLOG_I(kTag, "residency: the OS counts %d%% of the video memory budget in use (live %d%%): demoting ([gfx] residency_os_pressure)", os_pct, pct);
+        }
+        pct = std::max(pct, os_pct);
+    }
+    return pct;
+}
+int resid_pressure_percent() { return residency_on() ? resid_pressure(nullptr) : -1; }
+
+// [gfx] residency_pressure_pacing (auto: on with memory limits scaled to the PC, else off), technique from fefw-recomp #117 (metrist38):
+// - a texture made whole again is not demoted for 30 s unless video memory is at 96% or more (demote, restore, demote again in a row
+//   uploaded the same image three times);
+// - restores slow down as video memory fills: from 85% no four-fold catch-up and at most 2 textures / 4 MiB a present, from 92% 1 texture /
+//   2 MiB, from 96% none for a second (a restore that takes room makes the next demotion pass give it back).
+bool resid_pressure_pacing() {
+    static const bool on = [] {
+        const std::string v = nxrt::config_get_str("gfx", "residency_pressure_pacing", "auto");
+        const bool b = (v == "auto" || v.empty()) ? nxrt::mem::limits_scaled() : nxrt::config_get_bool("gfx", "residency_pressure_pacing", false);
+        NXLOG_I(kTag, "residency: restores paced by video memory use, no demotion for 30 s after a restore: %s ([gfx] residency_pressure_pacing%s)",
+                b ? "on" : "off", (v == "auto" || v.empty()) ? ", auto" : "");
+        return b;
+    }();
+    return on;
+}
+constexpr uint32_t kPromoteCooldownMs = 30000;
+
+bool tex_promote_for_test(Texture* t, Frame& f) { return tex_promote(t, f); }
+
 void tex_mark_seen(Texture* t) {
     if (t && t->gpu && !t->gpu->failed) t->gpu->seen_ms.store(resid_ms(), std::memory_order_relaxed);
+}
+
+// [gfx] defrag: tex_move at a defragmentation move's destination. The new image is bound to the move's temporary allocation; the texture
+// keeps its allocation handle (VMA moves it there when the pass ends). The old image and its views go once the copy's submission completed
+// (vkDestroyImage only: the allocation is not ours to free, see gfx::Device::DefragMove). False: not moved (the move is ignored).
+static bool tex_move_at(Texture* t, TexGpu* g, Frame& f, VmaAllocation dst, std::vector<VkImage>& old_images, std::vector<VkImageView>& old_views) {
+    if (!movable(t, g)) return false;
+    Shape s = shape_of(*t);
+    Shape ns = s;
+    ns.base = g->base;
+    ns.levels = g->levels;
+    ns.layers = g->layers;
+    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, g->create_flags);
+    nd.movable = true;
+    VkImage ni = VK_NULL_HANDLE;
+    if (device().create_image_at(nd, dst, &ni) != VK_SUCCESS) return false;
+    move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(f.cb, ni, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, ns.levels, 0, ns.layers);
+    std::vector<VkImageCopy> regions;
+    for (uint32_t j = 0; j < ns.levels; ++j) {
+        VkImageCopy r = {};
+        r.srcSubresource = {g->aspect, j, 0, ns.layers};
+        r.dstSubresource = {g->aspect, j, 0, ns.layers};
+        r.extent = level_extent(g->base, j);
+        r.extent.depth = 1;
+        regions.push_back(r);
+    }
+    vkCmdCopyImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()),
+                   regions.data());
+    old_images.push_back(g->img.image);
+    for (auto& kv : g->views) old_views.push_back(kv.second);
+    g->views.clear();
+    g->last_view = VK_NULL_HANDLE;
+    g->last_key = {};
+    g->img.image = ni;
+    g->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    move_layout(f, *g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pool_texture_remade(t);
+    return true;
+}
+
+// [gfx] defrag (auto: on with [gfx] kind_pools): at loading screens (the frame limiter's loading state, and [gfx] defrag_after_load_ms after
+// it, default 0: no new pass starts in play; one still open is finished in the first frames after), VMA's defragmentation of the texture
+// pools runs one pass at a time: each pass moves at most defrag_mb_per_pass MiB and defrag_moves_per_pass textures (tex_move_at), and
+// ends once the GPU finished its copies, so that whole blocks empty and go back to the driver. Textures that can't move now are left where
+// they are (the move is ignored). It only runs once what it could give back (Device::defrag_pool_bytes: blocks beyond what the
+// allocations need packed, less the empty block VMA keeps) is over defrag_high_pct % of the texture blocks and defrag_high_mb MiB, and
+// stops (until the high mark again) once that is under defrag_low_pct %; at most defrag_passes_per_load passes a loading screen (unpaced
+// stretches less than 1.5 s apart are one loading screen). One log line per loading screen that moved.
+// (The hour-long soak at every loading screen: ~0.3 GB less video memory, but 122,589 moves, slower loading-screen frames and a 4-6%
+// lower 1% low in the walk after each load from the passes after it.)
+void tex_defrag_tick(Frame& f) {
+    if (!device().defrag_enabled()) return;
+    struct State {
+        bool open = false;
+        uint64_t serial = 0;
+        std::vector<gfx::Device::DefragMove> moves;
+        std::vector<VkImage> old_images;
+        std::vector<VkImageView> old_views;
+        // a loading screen: from the first unpaced frame until kMergeMs (or defrag_after_load_ms, if longer) after the last, so a load
+        // whose pacing flips on and off between its parts is one loading screen with one pass budget, one check of the marks, one line
+        bool in_load = false, work_done = false;
+        uint32_t last_unpaced = 0, started = 0;
+        int loads = 0;
+        bool armed = false;          // reclaimable space went over the high mark; until it is under the low mark
+        uint32_t passes = 0;         // passes in this loading screen
+        uint64_t free_before = 0, block_before = 0;
+        const char* outcome = "";
+        uint32_t last_check = 0;     // the last look at the high mark while not armed
+    };
+    static State st;
+    constexpr uint32_t kMergeMs = 1500;
+    static const uint64_t max_bytes = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_mb_per_pass", 64), 1, 4096)) << 20;
+    static const uint32_t max_moves = static_cast<uint32_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_moves_per_pass", 256), 1, 65536));
+    static const uint32_t after_ms = static_cast<uint32_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_after_load_ms", 0), 0, 600000));
+    static const uint64_t high_pct = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_high_pct", 15), 0, 100));
+    static const uint64_t high_bytes = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_high_mb", 128), 0, 65536)) << 20;
+    static const uint64_t low_pct = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_low_pct", 5), 0, 100));
+    static const uint32_t max_passes = static_cast<uint32_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_passes_per_load", 4), 1, 100000));
+    auto reclaimable = [](uint64_t* block) {
+        uint64_t b = 0, r = 0;
+        device().defrag_pool_bytes(&b, &r);
+        *block = b;
+        return r;
+    };
+    auto under_low = [&](uint64_t r, uint64_t block) { return !block || r * 100 < low_pct * block || r == 0; };
+    // no more passes in this loading screen: the context ends now (between passes); the line comes when the loading screen ends
+    auto stop_work = [&](const char* why) {
+        if (device().defrag_active()) device().defrag_stop();
+        st.work_done = true;
+        st.outcome = why;
+    };
+    const uint32_t now = resid_ms();
+    const bool unpaced = nxrt::frame_limiter_unpaced();
+    if (unpaced) {
+        if (!st.in_load) {   // a new loading screen: the pass budget, the marks
+            st.in_load = true;
+            st.work_done = false;
+            st.started = now;
+            st.passes = 0;
+            st.outcome = "";
+            ++st.loads;
+            uint64_t block = 0;
+            const uint64_t r = reclaimable(&block);
+            st.free_before = r;
+            st.block_before = block;
+            if (!st.armed && block && r >= high_bytes && r * 100 >= high_pct * block) st.armed = true;
+            if (st.armed && under_low(r, block)) st.armed = false;
+            if (!st.armed) {
+                st.work_done = true;
+                st.outcome = "under the marks";
+            }
+            st.last_check = now;
+        } else if (!st.armed && now - st.last_check >= 250) {
+            // the gaps mostly appear while the load frees the old area's textures, after its first frame: look again every 250 ms
+            st.last_check = now;
+            uint64_t block = 0;
+            const uint64_t r = reclaimable(&block);
+            if (block && r >= high_bytes && r * 100 >= high_pct * block) {
+                st.armed = true;
+                st.work_done = false;
+                st.outcome = "";
+                st.free_before = r;
+                st.block_before = block;
+            }
+        }
+        st.last_unpaced = now;
+    }
+    if (st.open) {   // the open pass: once its copies are done, the old images go and VMA moves the allocations
+        if (poll_completed() < st.serial) return;
+        for (VkImageView v : st.old_views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        for (VkImage im : st.old_images) vkDestroyImage(vkdev(), im, nullptr);
+        st.old_views.clear();
+        st.old_images.clear();
+        device().defrag_end_pass(st.moves);
+        st.moves.clear();
+        st.open = false;
+        uint64_t block = 0;
+        if (!st.work_done && under_low(reclaimable(&block), block)) {   // under the low mark: done until it is over the high mark again
+            st.armed = false;
+            stop_work("under the low mark");
+        }
+    }
+    if (!st.in_load) return;
+    const uint32_t since = now - st.last_unpaced;
+    if (!unpaced && since > std::max(kMergeMs, after_ms)) {   // the loading screen is over (no pass is open here)
+        if (device().defrag_active()) device().defrag_stop();
+        const gfx::Device::DefragStats ds = device().defrag_take_stats();
+        if (ds.passes || ds.blocks_freed) {
+            uint64_t block = 0;
+            const uint64_t r = reclaimable(&block);
+            NXLOG_I(kTag, "defrag (loading screen %d): %llu textures moved (%.0f MiB) in %llu passes over %.1f s, %llu could not move; %llu blocks "
+                          "(%.0f MiB) given back to the driver; could give back %.0f of %.0f MiB of texture blocks before, %.0f of %.0f after "
+                          "(%s) ([gfx] defrag)", st.loads, static_cast<unsigned long long>(ds.moved),
+                    ds.moved_bytes / 1048576.0, static_cast<unsigned long long>(ds.passes), (now - st.started) / 1000.0,
+                    static_cast<unsigned long long>(ds.ignored), static_cast<unsigned long long>(ds.blocks_freed), ds.bytes_freed / 1048576.0,
+                    st.free_before / 1048576.0, st.block_before / 1048576.0, r / 1048576.0, block / 1048576.0,
+                    *st.outcome ? st.outcome : "the loading screen ended");
+        }
+        st.in_load = false;
+        return;
+    }
+    // passes only on loading frames, or within defrag_after_load_ms after them; never in the merge gap otherwise
+    if (st.work_done || (!unpaced && (after_ms == 0 || since > after_ms))) return;
+    if (st.passes >= max_passes) {
+        stop_work("pass cap; goes on at the next loading screen");
+        return;
+    }
+    std::vector<gfx::Device::DefragMove> moves;
+    ++st.passes;
+    if (!device().defrag_next_pass(max_bytes, max_moves, &moves)) {   // every pool done (the context is ended)
+        stop_work("nothing more to move");
+        return;
+    }
+    // owners: the live textures by their image record (a TexGpu shared by several texture objects can't move: movable() wants refs == 1)
+    std::unordered_map<const TexGpu*, Texture*> by_gpu;
+    {
+        std::unordered_set<const Texture*> reg;
+        pool_registered_textures(reg);
+        by_gpu.reserve(reg.size());
+        for (const Texture* ct : reg)
+            if (ct->gpu) by_gpu.emplace(ct->gpu, const_cast<Texture*>(ct));
+    }
+    int moved = 0;
+    for (gfx::Device::DefragMove& m : moves) {
+        TexGpu* g = static_cast<TexGpu*>(m.owner);
+        bool live = false;
+        if (g) {
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            live = g_live_set.count(g) != 0;
+        }
+        Texture* t = nullptr;
+        if (live && g->img.allocation == m.src) {
+            auto it = by_gpu.find(g);
+            if (it != by_gpu.end()) t = it->second;
+        }
+        if (!t || !tex_move_at(t, g, f, m.dst_tmp, st.old_images, st.old_views)) m.ignore = true;
+        else ++moved;
+    }
+    if (!moved) {   // nothing to copy: end the pass now
+        device().defrag_end_pass(moves);
+        return;
+    }
+    st.moves = std::move(moves);
+    st.serial = f.serial;
+    st.open = true;
+}
+
+// [nvn] load_uploads_ms (default 16; 0 = off): while a loading screen shows (the frame limiter's loading state), the first uploads of
+// registered asset textures whose background preparation is done go in, up to this much render-thread time a present, at the start of
+// the submission (no pass is open there). The load-in frame and the ones after it then find most of the area's textures ready instead of
+// uploading them between their draws (Red Tunic's RX_VK_TEX_AHEAD has the same aim: a save's textures made during its loading screen).
+// Only textures nothing has used yet (tex_early_upload_ok) and whose prepared result waits (texprep::has_result): no CPU transcode or untile
+// here. The census line `textures ... never sampled` stays small (registered textures are drawn sooner or later), so little goes in that
+// would not have anyway.
+namespace {
+std::atomic<uint64_t> g_load_uploads{0};
+const bool g_load_uploads_hitch = (nxrt::hitch_add_counter("load_uploads", []() -> uint64_t { return g_load_uploads.load(std::memory_order_relaxed); }), true);
+}  // namespace
+
+void tex_load_uploads(Frame& f) {
+    static const int64_t budget_ms = std::clamp<int64_t>(nxrt::config_get_int("nvn", "load_uploads_ms", 16), 0, 1000);
+    if (budget_ms <= 0 || !nxrt::frame_limiter_unpaced()) return;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+    std::unordered_set<const Texture*> reg;
+    pool_registered_textures(reg);
+    uint64_t n = 0;
+    for (const Texture* ct : reg) {
+        Texture* t = const_cast<Texture*>(ct);
+        if (!tex_early_upload_ok(t) || !texprep::has_result(t)) continue;
+        tex_ensure_current(t, f);
+        tex_transition(t, f, tex_sampled_layout(t));
+        ++n;
+        if ((n & 7) == 0 && std::chrono::steady_clock::now() >= until) break;
+    }
+    if (!n) return;
+    static uint64_t total = 0;
+    static uint32_t logged_at = 0;
+    total += n;
+    g_load_uploads.fetch_add(n, std::memory_order_relaxed);
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    if (now - logged_at >= 300) {
+        logged_at = now;
+        NXLOG_I(kTag, "loading screens: %llu textures uploaded ahead so far (%zu registered now; [nvn] load_uploads_ms)", static_cast<unsigned long long>(total),
+                reg.size());
+    }
+}
+
+// [gfx] defrag_test_moves (default 0, a test aid for the defragmentation plan): every present, this many textures move to new memory
+// (tex_move), taken in turn from the registered ones that can move, so that a run with screenshots shows whether a move is ever visible.
+void tex_defrag_test(Frame& f) {
+    static const int n_per = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "defrag_test_moves", 0), 0, 256));
+    if (!n_per) return;
+    static uint64_t moved = 0, bytes = 0, looks = 0;
+    static size_t cursor = 0;
+    static uint32_t logged_at = 0;
+    std::unordered_set<const Texture*> reg;
+    pool_registered_textures(reg);
+    std::vector<Texture*> cand;
+    cand.reserve(reg.size());
+    for (const Texture* ct : reg) {
+        Texture* t = const_cast<Texture*>(ct);
+        if (movable(t, t->gpu)) cand.push_back(t);
+    }
+    ++looks;
+    if (!cand.empty()) {
+        std::sort(cand.begin(), cand.end(), [](const Texture* a, const Texture* b) { return a->id < b->id; });
+        for (int i = 0; i < n_per; ++i) {
+            Texture* t = cand[(cursor++) % cand.size()];
+            const uint64_t b = tex_move(t, t->gpu, f);
+            if (b) { ++moved; bytes += b; }
+        }
+    }
+    const uint32_t now = resid_ms();
+    if (!logged_at) logged_at = now;
+    if (now - logged_at >= 10000u) {
+        logged_at = now;
+        NXLOG_I(kTag, "defrag test: %llu textures moved so far (%.0f MiB), %zu can move now, %llu presents ([gfx] defrag_test_moves = %d)",
+                static_cast<unsigned long long>(moved), bytes / 1048576.0, cand.size(), static_cast<unsigned long long>(looks), n_per);
+    }
 }
 
 void tex_residency_tick(Frame& f) {
@@ -1896,18 +2712,33 @@ void tex_residency_tick(Frame& f) {
     if (!residency_marks_complete()) return;
     // demotions: over residency_percent of the OS budget, the textures no draw used for residency_idle_s, the longest unused first, until
     // the use is 5 points under it (at most 512 MiB a look); over 92%, ten seconds unused is enough
-    int pct = nxrt::gfx::video_live_percent();   // the room free inside VMA's blocks is not pressure: the next images go there
-    uint64_t budget = nxrt::gfx::video_budget_bytes();
+    uint64_t budget = 0;
+    const int pct = resid_pressure(&budget);
     if (pct < 0 || !budget) return;
-    static const uint64_t test_mb = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("gfx", "residency_test_budget_mb", 0)));
-    if (test_mb && (test_mb << 20) < budget) {   // test aid: a smaller card's budget (the use stays this process' real one)
-        pct = static_cast<int>(budget / 100 * static_cast<uint64_t>(pct) / ((test_mb << 20) / 100));
-        budget = test_mb << 20;
+    // [gfx] residency_trim_idle_s (auto: 300 with memory limits scaled to the PC, else 0 = off): below residency_percent, textures no draw used
+    // for this long are demoted too, at most 128 MiB and 64 textures every 5 s. The game keeps the files (and textures) of the areas it
+    // visited in its cache; on the laptop 1.4-1.6 GB of our images were unused after a few minutes. Without it they stay until video memory
+    // nears the budget, by which time the driver's blocks have grown (#155, #162). A texture a draw wants again is made whole by
+    // tex_residency_restore (a few frames of its smaller levels).
+    static const uint32_t trim_ms = [] {
+        const std::string v = nxrt::config_get_str("gfx", "residency_trim_idle_s", "auto");
+        const int64_t s = (v == "auto" || v.empty()) ? (nxrt::mem::limits_scaled() ? 300 : 0) : nxrt::config_get_int("gfx", "residency_trim_idle_s", 0);
+        const uint32_t ms = static_cast<uint32_t>(std::clamp<int64_t>(s, 0, 86400) * 1000);
+        NXLOG_I(kTag, "residency: textures unused for %u s are demoted below the pressure line too ([gfx] residency_trim_idle_s%s%s)", ms / 1000u,
+                ms ? "" : ": off", nxrt::mem::limits_scaled() ? "; limits scaled" : "");
+        return ms;
+    }();
+    static uint32_t trim_at = 0;
+    const bool trim = pct < cfg.percent;
+    if (trim) {
+        if (!trim_ms || (trim_at && now - trim_at < 5000u)) return;
+        trim_at = now;
     }
-    if (pct < cfg.percent) return;
-    const bool urgent = pct >= cfg.urgent_percent;
-    const uint32_t idle_ms = static_cast<uint32_t>(urgent ? cfg.urgent_idle_s : cfg.idle_s) * 1000u;
-    const uint64_t want = std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(pct - cfg.percent + 5), 512ull << 20);
+    const bool urgent = !trim && pct >= cfg.urgent_percent;
+    const uint32_t idle_ms = trim ? trim_ms : static_cast<uint32_t>(urgent ? cfg.urgent_idle_s : cfg.idle_s) * 1000u;
+    const uint64_t want = trim ? (128ull << 20) : std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(pct - cfg.percent + 5), 512ull << 20);
+    const int max_n = trim ? 64 : 400;
+    const bool cooldown = resid_pressure_pacing() && pct < 96;
     std::unordered_set<const Texture*> reg;
     pool_registered_textures(reg);
     std::vector<std::pair<uint32_t, Texture*>> cand;
@@ -1915,6 +2746,7 @@ void tex_residency_tick(Frame& f) {
         Texture* t = const_cast<Texture*>(ct);
         const TexGpu* g = t->gpu;
         if (!demotable(t, g)) continue;
+        if (cooldown && g->promoted_ms && now - g->promoted_ms < kPromoteCooldownMs) continue;   // made whole again a moment ago
         const uint32_t age = now - g->seen_ms.load(std::memory_order_relaxed);
         if (age < idle_ms || age > 0x80000000u) continue;
         cand.emplace_back(age, t);
@@ -1923,7 +2755,7 @@ void tex_residency_tick(Frame& f) {
     uint64_t freed = 0;
     int n = 0;
     for (auto& [age, t] : cand) {
-        if (freed >= want || n >= 400) break;
+        if (freed >= want || n >= max_n) break;
         const uint64_t saved = tex_demote(t, t->gpu, f);
         if (!saved) continue;
         freed += saved;
@@ -1937,7 +2769,7 @@ void tex_residency_tick(Frame& f) {
     if (n && (logged++ < 40 || logged % 50 == 0))
         NXLOG_I(kTag, "residency: video memory at %d%% of the %.2f GiB budget: %d textures unused for %u s and more demoted (%.0f MB given back; %zu demoted "
                       "in all, %d of %zu candidates)%s", pct, static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0), n, idle_ms / 1000,
-                static_cast<double>(freed) / (1024.0 * 1024.0), g_demoted.size(), n, cand.size(), urgent ? " [urgent]" : "");
+                static_cast<double>(freed) / (1024.0 * 1024.0), g_demoted.size(), n, cand.size(), urgent ? " [urgent]" : (trim ? " [trim: residency_trim_idle_s]" : ""));
 }
 
 // Once per present: the demoted textures a draw used again (everything once the marks are incomplete) are made whole, the most recently
@@ -1978,9 +2810,20 @@ void tex_residency_restore(Frame& f) {
     size_t waiting = want.size();
     if (!want.empty() && static_cast<int32_t>(now - hold_until) >= 0) {
         std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return static_cast<int32_t>(a.first - b.first) > 0; });
-        const bool catchup = longest >= static_cast<uint32_t>(cfg.catchup_ms);
-        const int max_n = cfg.restore_max * (catchup ? 4 : 1);
-        const uint64_t max_bytes = (static_cast<uint64_t>(cfg.restore_mb) << 20) * (catchup ? 4 : 1);
+        bool catchup = longest >= static_cast<uint32_t>(cfg.catchup_ms);
+        int max_n = cfg.restore_max * (catchup ? 4 : 1);
+        uint64_t max_bytes = (static_cast<uint64_t>(cfg.restore_mb) << 20) * (catchup ? 4 : 1);
+        const int press = resid_pressure_pacing() ? resid_pressure(nullptr) : -1;
+        if (press >= 85) {      // residency_pressure_pacing: slower as video memory fills
+            catchup = false;
+            max_n = std::min(cfg.restore_max, press >= 92 ? 1 : 2);
+            max_bytes = std::min<uint64_t>(static_cast<uint64_t>(cfg.restore_mb) << 20, press >= 92 ? (2ull << 20) : (4ull << 20));
+            g_gauge_restore_paced.add(1);
+        }
+        if (press >= 96) {
+            hold_until = now + 1000;
+            max_n = 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<size_t> done;
         uint64_t bytes = 0;
@@ -2030,8 +2873,12 @@ void tex_residency_restore(Frame& f) {
 
 void tex_poll_cpu_writes() {
     if (!g_tex_ww) return;
+    // [nvn] tex_poll_scan_all (default false): the whole heap's written bitmap is scanned only when a watched page was written since the
+    // last poll (take_written_if_any); true scans it at every submission as before, for the A/B.
+    static const bool scan_all = config_get_bool("nvn", "tex_poll_scan_all", false);
     g_tex_ww_pages.clear();
-    mem::ww::take_written(g_tex_ww, g_tex_ww_pages);
+    if (scan_all) mem::ww::take_written(g_tex_ww, g_tex_ww_pages);
+    else mem::ww::take_written_if_any(g_tex_ww, g_tex_ww_pages);
     if (g_tex_ww_pages.empty()) return;
     std::sort(g_tex_ww_pages.begin(), g_tex_ww_pages.end());
     const uint64_t base = mem::ww::region_base(g_tex_ww);
@@ -2059,12 +2906,14 @@ struct Untiler {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     static constexpr uint32_t kRing = 16;
-    struct Entry { VkDescriptorSet set = VK_NULL_HANDLE; gfx::Buffer scratch; uint64_t serial = 0; };
+    struct Entry { VkDescriptorSet set = VK_NULL_HANDLE; gfx::Buffer scratch; uint64_t serial = 0, used_at = 0; };   // used_at: presents
     Entry ring[kRing];
     uint32_t next = 0;
     VkDeviceSize ssbo_align = 256;
 };
 Untiler g_untile;
+std::atomic<uint64_t> g_untile_scratch_bytes{0};
+
 
 bool untiler_init() {
     Untiler& u = g_untile;
@@ -2117,12 +2966,12 @@ bool untiler_init() {
 }
 
 // A pitch-linear texture whose rows are whole texels: the copy to the image reads the pool directly (no CPU copy, no staging).
-bool gpu_pitch_copy(Texture* t, TexGpu& g, Frame& f, const TexLayout& L) {
+bool gpu_pitch_copy(Texture* t, TexGpu& g, Frame& f, const TexLayout& L, bool may_import) {
     const uint32_t bpb = L.fmt->bytes;
     if (!bpb || L.pitch % bpb || L.fmt->block_w != 1 || L.fmt->block_h != 1 || g.base.depth != 1) return false;
     const uint64_t bytes = L.pitch * g.base.height;
     if (bytes > t->storage_size) return false;
-    const BufRef br = resolve_buffer(reinterpret_cast<uint64_t>(t->mem), bytes);
+    const BufRef br = may_import ? resolve_buffer(reinterpret_cast<uint64_t>(t->mem), bytes) : resolve_buffer_imported(reinterpret_cast<uint64_t>(t->mem), bytes);
     if (!br.ok || br.offset % std::max<uint32_t>(4, bpb)) return false;
     memory_barrier(f.cb);                          // earlier GPU writes to the storage
     VkBufferImageCopy r = {};
@@ -2136,10 +2985,14 @@ bool gpu_pitch_copy(Texture* t, TexGpu& g, Frame& f, const TexLayout& L) {
 }
 
 // True when the image now gets the storage's content from a GPU untile (or pitch copy) recorded into f.
-bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why);
-bool gpu_untile(Texture* t, TexGpu& g, Frame& f) {
+bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why, bool may_import);
+// may_import: the pool part holding the storage may be imported for it now (a streamed texture, read by the GPU every frame). Otherwise only
+// an import that already exists is used ([nvn] untile_import = false, default): a first upload untiled on the CPU costs well under a
+// millisecond, the import of the 64 MiB chunk around it 16 to 90 ms on the render thread (s1-stutter1, a 246 ms frame).
+bool gpu_untile(Texture* t, TexGpu& g, Frame& f, bool may_import = true) {
+    static const bool untile_import = nxrt::config_get_bool("nvn", "untile_import", false);
     const char* why = "";
-    if (gpu_untile_impl(t, g, f, &why)) return true;
+    if (gpu_untile_impl(t, g, f, &why, may_import || untile_import)) return true;
     static int logged = 0;
     if (t->storage_size >= (1u << 20) && logged < 12) {
         ++logged;
@@ -2148,7 +3001,7 @@ bool gpu_untile(Texture* t, TexGpu& g, Frame& f) {
     return false;
 }
 
-bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
+bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why, bool may_import) {
     static const bool on = nxrt::config_get_bool("nvn", "gpu_untile", true);
     if (!on) return *why = "off", false;
     if (!t->mem || t->vpool || t->levels != 1 || t->layers != 1 || t->storage_size < (64u << 10)) return *why = "storage, levels or layers", false;
@@ -2156,7 +3009,7 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
         return *why = "image format or usage", false;
     const TexLayout L = compute_texture_layout(t->b);
     if (!L.valid || !L.fmt || L.fmt->astc || L.levels != 1 || L.layers != 1) return *why = "layout", false;
-    if (!L.block_linear) return gpu_pitch_copy(t, g, f, L) || (*why = "pitch", false);
+    if (!L.block_linear) return gpu_pitch_copy(t, g, f, L, may_import) || (*why = "pitch", false);
     if (!t->block_linear || L.layout.levels.size() != 1) return *why = "layout levels", false;
     const tegra::LevelLayout& lv = L.layout.levels[0];
     const uint64_t row_bytes = static_cast<uint64_t>(lv.blocks_x) * L.desc.bytes_per_block;
@@ -2170,8 +3023,8 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
     // the GOBs of every block row, whole blocks: what the shader may read
     const uint64_t tiled = static_cast<uint64_t>((lv.blocks_y + 8 * lv.gob_blocks_y - 1) / (8 * lv.gob_blocks_y)) * gobs_x * lv.gob_blocks_y * 512;
     if (tiled > t->storage_size) return *why = "storage size", false;
-    const BufRef br = resolve_buffer(reinterpret_cast<uint64_t>(t->mem), tiled);
-    if (!br.ok) return *why = "not in a pool", false;
+    const BufRef br = may_import ? resolve_buffer(reinterpret_cast<uint64_t>(t->mem), tiled) : resolve_buffer_imported(reinterpret_cast<uint64_t>(t->mem), tiled);
+    if (!br.ok) return *why = may_import ? "not in a pool" : "pool part not imported", false;
     if (!untiler_init()) return false;
     Untiler& u = g_untile;
     const VkDeviceSize boff = br.offset & ~(u.ssbo_align - 1);
@@ -2183,7 +3036,7 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
     if (!e.scratch || e.scratch.size < lin) {
         if (e.scratch) {
             gfx::Buffer old = e.scratch;
-            defer_destroy([old]() mutable { device().destroy_buffer(old); });
+            defer_destroy_vk([old]() mutable { device().destroy_buffer(old); });
             e.scratch = gfx::Buffer{};
         }
         if (device().create_buffer(lin, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::GpuOnly, &e.scratch, "nvn untile") != VK_SUCCESS) {
@@ -2217,17 +3070,62 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
     r.imageExtent = {g.base.width, g.base.height, 1};
     copy_regions_to_image(f, g, e.scratch.buffer, {r});
     e.serial = f.serial;
+    e.used_at = counters().presents.load(std::memory_order_relaxed);
     return true;
 }
 }  // namespace
+
+// [nvn] untile_scratch_idle (default on): a ring entry's scratch buffer grows to the largest level it untiled and was kept for the whole
+// session, so the 16 entries trended to 16 x the largest texture of video memory. Now one is released once its GPU work is done when it is
+// over 64 MiB, or after 600 presents without an untile. Render thread, start of a submission.
+void untile_scratch_tick(uint64_t presents) {
+    static const bool on = config_get_bool("nvn", "untile_scratch_idle", true);
+    static const bool gauged = (nxrt::gauge_register("nvn.untile.scratch_mb", [] { return static_cast<int64_t>(g_untile_scratch_bytes.load(std::memory_order_relaxed) >> 20); }), true);
+    (void)gauged;
+    Untiler& u = g_untile;
+    if (!u.ok) return;
+    uint64_t live = 0;
+    for (Untiler::Entry& e : u.ring) {
+        if (!e.scratch) continue;
+        const bool done = !e.serial || completed_serial() >= e.serial;
+        if (on && done && (e.scratch.size > (64ull << 20) || presents - e.used_at > 600)) {
+            gfx::Buffer old = e.scratch;
+            defer_destroy_vk([old]() mutable { device().destroy_buffer(old); });
+            e.scratch = gfx::Buffer{};
+            continue;
+        }
+        live += e.scratch.size;
+    }
+    g_untile_scratch_bytes.store(live, std::memory_order_relaxed);
+}
+
+// The caller copies or clears the image, so it needs the real content now: a stand-in would end up in the copy ([nvn] tex_async).
+void tex_ensure_exact(Texture* t, Frame& f) {
+    const bool was = texprep::set_exact_thread(true);
+    // the image holds a stand-in of the current content: the real data goes in first (not over what the GPU rendered into it since)
+    if (TexGpu* g = tex_or_null(t)) {
+        if (g->uploaded && !g->gpu_written && t->prep_prov.load(std::memory_order_acquire) == (t->prep_gen.load(std::memory_order_acquire) | 0x80000000u))
+            t->cpu_dirty.store(true);
+    }
+    tex_ensure_current(t, f);
+    texprep::set_exact_thread(was);
+}
 
 void tex_ensure_current(Texture* t, Frame& f) {
     NXFT_MIN("tex.ensure", 30000);
     TexGpu* g = tex_or_null(t);
     if (!g || g->depth) return;
+    // Keep image_format in sync if another live alias sharing this TexGpu remade the image in place.
+    if (t->image_format.load(std::memory_order_relaxed) != static_cast<uint32_t>(g->format))
+        t->image_format.store(static_cast<uint32_t>(g->format), std::memory_order_release);
     if (t->b.samples > 1 || target_is_multisample(t->b.target)) return;   // multisampled images are only ever rendered
     if (t->overflow) {   // host-backed storage (nvn_core.h): no bytes in the game's memory; the image starts cleared, then only the GPU writes it
         t->cpu_dirty.store(false);
+        if (!g->uploaded && !g->gpu_written) fill_zero(f, *g);
+        g->uploaded = true;
+        return;
+    }
+    if (t->cpu_no_access && !t->cpu_dirty.load()) {   // in a pool the CPU cannot access and never written through the runtime: no bytes to upload
         if (!g->uploaded && !g->gpu_written) fill_zero(f, *g);
         g->uploaded = true;
         return;
@@ -2302,7 +3200,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
     // the untile reads the pool when the GPU runs it: hashed now, armed after (only when the untile can take it: the image in the storage's format)
     if (arm_later && t->levels == 1 && t->layers == 1 && t->storage_size >= (64u << 10) && !g->transcoded && g->fmt && g->format == g->fmt->vk)
         have_hash = texprep::hash_storage(*t, content_hash);
-    if (gpu_untile(t, *g, f)) {
+    if (gpu_untile(t, *g, f, false)) {
+        g_rt_gpu_untiles.fetch_add(1, std::memory_order_relaxed);
         if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
         g->untiled = true;
         ft::mark("tex.untile", t->id);
@@ -2311,6 +3210,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         g->gpu_written = false;
         texprep::note_uploaded(t);
         counters().texture_uploads.fetch_add(1);
+        ++g->write_gen;
         return;
     }
 
@@ -2327,22 +3227,48 @@ void tex_ensure_current(Texture* t, Frame& f) {
         caps.upgrade = astc_gpu_upgrade();
         caps.skip_entries = astc_gpu_skip_entries();   // [gfx] astc_gpu_cache_read: a fast GPU transcodes again rather than read BC7 / BC1 entries
     }
-    PreparedTexture prep;
+    // Reused from upload to upload (render thread): prepare_texture writes into the data buffer it already has, so a first visit's hundreds
+    // of megabytes of untiles and stand-ins stop paging in fresh memory per texture (page faults and zeroing on the render thread). A buffer
+    // grown past 64 MiB is given back. Every other field starts fresh (reset_prep), so nothing of the last upload (a GPU transcode's
+    // fields, a compact stand-in's rows) carries over.
+    static thread_local PreparedTexture tl_prep;
+    PreparedTexture& prep = tl_prep;
+    auto reset_prep = [&prep] {
+        std::vector<uint8_t> keep = std::move(prep.data);
+        if (keep.capacity() > (64ull << 20)) std::vector<uint8_t>().swap(keep);
+        prep = PreparedTexture();
+        prep.data = std::move(keep);
+    };
+    reset_prep();
     bool ok = false;
     bool from_job = false;
     const uint64_t t_prep0 = ft::now_ns();
     gfx::Buffer staged;                        // a big background result comes with its upload buffer already filled
     uint64_t take_hash = 0;
-    if (texprep::take(t, prep, &staged, &take_hash)) {     // prepared in the background from the current storage content (nvn_texprep.h)
+    bool took = false;
+    {
+        nxrt::HitchTimer ht_take(nxrt::kHpRenderTexTake);
+        took = texprep::take(t, prep, &staged, &take_hash);
+    }
+    if (took) {     // prepared in the background from the current storage content (nvn_texprep.h)
         if (prep.format == g->format) {
             content_hash = take_hash;
             have_hash = true;
             ok = from_job = true;
         } else {                               // another image format than the one it was made for (a fallback format): prepare it again
-            prep = PreparedTexture();
+            reset_prep();
             if (staged) device().destroy_buffer(staged);
             staged = gfx::Buffer{};
         }
+    }
+    // The image already holds a stand-in of this content and its job has no result yet (still queued or running, or its result was lost): the
+    // stand-in stays and the job goes (again) to the front of the queue; its end marks the texture dirty. Before, this prepared the texture here
+    // (a cache read or a transcode on the render thread, 3.4 s of them in one frame of a 4K first visit). Not for a copy or a clear (exact).
+    // [nvn] standin_keep = false: prepared here as before.
+    static const bool standin_keep = nxrt::config_get_bool("nvn", "standin_keep", true);
+    if (!ok && standin_keep && g->uploaded && !g->gpu_written && !texprep::exact_thread() && texprep::standin_on_screen(t)) {
+        texprep::standin_kept(t);
+        return;
     }
     if (!ok) {
         static const uint16_t zid = ft::zone_id("tex.prepare");
@@ -2350,7 +3276,39 @@ void tex_ensure_current(Texture* t, Frame& f) {
         if (arm_later && !have_hash) have_hash = texprep::hash_storage(*t, content_hash);   // before the read the upload uses
         // ASTC without a cache entry, needed now: a quick stand-in (preset 0) instead of the full transcode; the background job makes the real data
         caps.provisional = texprep::wants_provisional(t);
+        // [nvn] tex_async = standin: no cache read or transcode here, also when an entry exists (on a hard disk each read stalled the frame for
+        // 30 ms to over a second, thousands of them on a first visit). Not for a copy or a clear, which would keep the stand-in's pixels.
+        // A sparse texture written tile by tile is only given one at its first upload: later uploads follow its writes and would flicker.
+        caps.standin_first = caps.provisional && !texprep::exact_thread() && (!t->vpool || !g->uploaded) && texprep::async_standin();
+        // [nvn] standin_rows (default on): the stand-in's big solid levels come as their distinct block rows, copied into the image row by row
+        static const bool standin_rows = nxrt::config_get_bool("nvn", "standin_rows", true);
+        caps.compact_standin = caps.standin_first && standin_rows && !g->sparse;
+        nxrt::HitchTimer ht_prep(nxrt::kHpRenderTexPrep);
         ok = prepare_texture(*t, caps, prep);
+        g_rt_prep_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        if (prep.provisional) g_rt_standin_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        else if (ok && !prep.transcoded) g_rt_untile_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);   // BCn / uncompressed: a CPU untile
+    }
+    // A BC5 image whose storage was rewritten with content that has no readable BC5 cache entry (#177): remake the image in a format
+    // chosen from the new content (BC7, BC1, or an RGBA8 entry) and prepare again, rather than clearing the texture to zero.
+    if (g->transcoded && g->format == VK_FORMAT_BC5_UNORM_BLOCK && ((!ok && prep.bc5_unavailable) || (ok && prep.format != g->format))) {
+        if (tex_remake_from_bc5(t, g)) {
+            if (staged) {
+                device().destroy_buffer(staged);
+                staged = gfx::Buffer{};
+            }
+            reset_prep();
+            from_job = false;
+            caps.image_format = g->format;
+            caps.provisional = texprep::wants_provisional(t);
+            caps.standin_first = caps.provisional && !texprep::exact_thread() && (!t->vpool || !g->uploaded) && texprep::async_standin();
+            static const bool standin_rows = nxrt::config_get_bool("nvn", "standin_rows", true);
+            caps.compact_standin = caps.standin_first && standin_rows && !g->sparse;
+            nxrt::HitchTimer ht_prep(nxrt::kHpRenderTexPrep);
+            ok = prepare_texture(*t, caps, prep);
+            g_rt_prep_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+            if (prep.provisional) g_rt_standin_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        }
     }
     // [gfx] astc_gpu (nvn_astc_gpu.h): the texture came as its ASTC blocks. The GPU decodes and encodes them in this submission, or, when the
     // present's budget is used up, in a later one: the image then shows the CPU's quick stand-in until its turn, or what it showed before.
@@ -2377,7 +3335,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         }
         // queued and nothing to show yet: the stand-in. Failed: the CPU path, as with [gfx] astc_gpu = off.
         gpu_queued = r == AstcGpu::Deferred;
-        prep = PreparedTexture();
+        reset_prep();
         from_job = false;
         caps.gpu_astc = false;
         caps.skip_entries = caps.skip_entries && gpu_queued;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
@@ -2409,16 +3367,31 @@ void tex_ensure_current(Texture* t, Frame& f) {
         tev(t, "upload", w0, dirty ? 1 : 0);
     }
     const uint64_t bytes = staged ? staged.size : prep.data.size();
+    const uint64_t t_stage0 = nxrt::hitch_ticks();
     UploadAlloc st = staged ? f.adopt_staging(staged) : f.staging(bytes);
     if (!st) {
         t->cpu_dirty.store(true);                // try again next time
         return;
     }
     if (!staged) std::memcpy(st.ptr, prep.data.data(), static_cast<size_t>(bytes));
+    nxrt::hitch_phase_add(nxrt::kHpRenderTexStaging, nxrt::hitch_ticks() - t_stage0);
     std::vector<VkBufferImageCopy> regions;
     regions.reserve(prep.level.size());
     for (uint32_t i = g->drop; i < prep.level.size() && i - g->drop < g->levels; ++i) {   // the levels the image has ([gfx] texture_detail)
         const PreparedLevel& pl = prep.level[i];
+        if (!pl.rows.empty()) {                  // a compact stand-in level: each block row from its (shared) row of blocks
+            const uint32_t bh = (pl.height + 3) / 4;
+            for (uint32_t layer = 0; layer < g->layers && static_cast<size_t>(layer + 1) * bh <= pl.rows.size(); ++layer)
+                for (uint32_t by = 0; by < bh; ++by) {
+                    VkBufferImageCopy r = {};
+                    r.bufferOffset = st.offset + pl.rows[static_cast<size_t>(layer) * bh + by];
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, layer, 1};
+                    r.imageOffset = {0, static_cast<int32_t>(by * 4), 0};
+                    r.imageExtent = {pl.width, std::min<uint32_t>(4, pl.height - by * 4), 1};
+                    regions.push_back(r);
+                }
+            continue;
+        }
         VkBufferImageCopy r = {};
         r.bufferOffset = st.offset + pl.offset;
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, 0, g->layers};
@@ -2432,6 +3405,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     texprep::note_uploaded(t);
     if (prep.provisional && !gpu_queued) texprep::provisional_uploaded(t);   // (queued for the GPU transcode: no background job is needed)
     else if (!prep.provisional) texprep::final_uploaded(t);
+    ++g->write_gen;
     counters().texture_uploads.fetch_add(1);
     counters().texture_upload_bytes.fetch_add(bytes);
     if (prep.transcoded) counters().bc7_transcodes.fetch_add(1);
@@ -2461,9 +3435,22 @@ void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level) {
     if (g && g->sparse) sparse_bind_for_copy(t, *g, layer, level);
 }
 
+// [nvn] compute_memo (nvn_replay.cpp): every write to an image bumps its write generation, except the writes of the memoised dispatches
+// themselves (g_tex_write_quiet while one is recorded), so a memoised dispatch can tell that nothing else changed its inputs or outputs.
+bool g_tex_write_quiet = false;
+void tex_note_write(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    if (g && !g_tex_write_quiet) ++g->write_gen;
+}
+uint64_t tex_write_gen(Texture* t) {
+    const TexGpu* g = t ? t->gpu : nullptr;
+    return (g && !g->failed) ? g->write_gen : ~0ull;
+}
+
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
+    if (!g_tex_write_quiet) ++g->write_gen;
     g->gpu_written = true;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
 }
@@ -2490,6 +3477,35 @@ uint32_t tex_levels(Texture* t) { return t->levels; }
 uint32_t tex_layers(Texture* t) { return t->layers; }
 
 bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor; }
+
+bool tex_first_upload_deferrable(Texture* t) {
+    if (!t || !t->fmt || !(t->fmt->astc || t->fmt->bc) || !(t->mem || t->vpool) || !t->cpu_dirty.load(std::memory_order_relaxed)) return false;
+    const TexGpu* g = t->gpu;
+    if (!g) {
+        // no image yet ([nvn] pool_image_lazy): it is made when the upload's turn comes, not at the pool scan (a load-in made 3093 images in one
+        // frame, 151 ms). Not when another texture's image over the same storage would be shared, and not for a texture already finalized.
+        static const bool lazy = nxrt::config_get_bool("nvn", "pool_image_lazy", true);
+        return lazy && active() && !t->destroyed.load(std::memory_order_relaxed) && t->fmt->aspect == kAspectColor && t->b.samples <= 1 && !texture_registry_find_alias(t);
+    }
+    return !g->failed && !g->uploaded && !g->gpu_written && !g->depth && !g->promoted && g->scale == 1.0f;
+}
+
+bool tex_early_upload_ok(Texture* t) {
+    if (!tex_first_upload_deferrable(t) || !t->mem || t->vpool) return false;
+    const TexGpu* g = t->gpu;
+    return !g || (!g->sparse && g->layout == VK_IMAGE_LAYOUT_UNDEFINED);
+}
+
+bool tex_first_upload_uncompressed_deferrable(Texture* t) {
+    if (!t || !t->fmt || t->fmt->astc || t->fmt->bc || t->fmt->compressed || !t->mem || t->is_display || !t->cpu_dirty.load(std::memory_order_relaxed)) return false;
+    const TexGpu* g = t->gpu;
+    return g && !g->failed && !g->uploaded && !g->gpu_written && !g->depth && !g->promoted && g->scale == 1.0f;
+}
+
+bool tex_standin_swap_pending(Texture* t) {
+    const TexGpu* g = t ? t->gpu : nullptr;
+    return g && !g->failed && g->uploaded && !g->gpu_written && t->cpu_dirty.load(std::memory_order_relaxed) && texprep::standin_on_screen(t);
+}
 
 bool tex_pool_preparation_pending(Texture* t) {
     const TexGpu* g = t ? t->gpu : nullptr;
@@ -2566,7 +3582,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     // Check the actual alias format, rather than only the image's original format. view_for
     // can restrict inherited usages, but a descriptor must still have sampled-image usage.
     // Cache per image/device; this is also called for every pool descriptor refresh.
-    static const bool lean = nxrt::config_get_bool("nvn", "lean_draws", true);   // the last format's answer without the map (a property of the format)
+    static const bool lean = nxrt::config_get_bool("nvn", "lean_draws", !nxrt::gfx::gpu_quirks().intel_compat);   // the last format's answer without the map (a property of the format)
     if (!lean || g->last_sampled_fmt != fmt) {
         auto [feature, inserted] = g->sampled_formats.try_emplace(fmt, false);
         if (inserted) {
@@ -2710,6 +3726,23 @@ VkSampler dummy_sampler() {
     return g_sh.dummy_sampler;
 }
 
+// Sampler id 0 is in the driver's reserved range ([nvn] device info: 256 reserved sampler descriptors), so the game never registers it. Its
+// texel-fetch handles (nvnDeviceGetTexelFetchHandle: sampler id 0) are still sampled with filtering by some shaders: Fortune's Weave's sky
+// samples its cloud texture through one. On the console that read uses the driver's descriptor 0 and the clouds are smooth; the nearest
+// dummy drew them as blocks of 7 to 9 pixels. This is the dummy with linear filtering (one level, clamped: what was tested).
+VkSampler reserved_sampler() {
+    if (g_sh.reserved_sampler == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        ci.magFilter = ci.minFilter = VK_FILTER_LINEAR;
+        ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ci.addressModeU = ci.addressModeV = ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        if (vkCreateSampler(vkdev(), &ci, nullptr, &g_sh.reserved_sampler) != VK_SUCCESS) g_sh.reserved_sampler = VK_NULL_HANDLE;
+        else vk_gauge_samplers().add(1);
+    }
+    return g_sh.reserved_sampler ? g_sh.reserved_sampler : dummy_sampler();
+}
+
 // The sampler as the display settings want it (nxrt/gfx_tuning.h): more anisotropy on filtering samplers, a LOD bias on every sampler
 // that samples colour. Nearest-filtered samplers, shadow comparison samplers and clamped single-level samplers are left as the game set them.
 SamplerInfo tuned_sampler(const SamplerInfo& in) {
@@ -2761,6 +3794,32 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     return v;
 }
 
+static std::atomic<uint64_t> g_borrows_ended{0};   // finalized textures whose borrowed image went with its last owner (tex_release)
+
+void tex_release(Texture* t) {
+    t->released = true;
+    TexGpu* img = t->gpu;
+    if (!img) return;
+    t->gpu = nullptr;
+    pool_texture_remade(t);
+    destroy_texture_gpu(img);
+    if (--img->owners > 0) return;
+    // No live texture holds the image any more. A finalized one still drawn through it (a pool entry the game has not registered again)
+    // lets go too, or the image would stay for as long as that entry does: in fefw-recomp #174 sets of 8192 x 8192 shadow maps piled up
+    // until video memory ran out. Its entry then reads the dummy, or the image of the next live texture on the storage.
+    std::vector<Ref<Texture>> borrowers;
+    borrowers.swap(img->borrowers);
+    for (const Ref<Texture>& b : borrowers) {
+        if (b->gpu != img) continue;   // took another image meanwhile
+        b->gpu = nullptr;
+        pool_texture_remade(b.get());
+        destroy_texture_gpu(img);
+        const uint64_t n = g_borrows_ended.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || (n & (n - 1)) == 0) NXLOG_I(kTag, "texture %u: borrowed image given back with its last owner's (%llu so far)", b->id,
+                                                  static_cast<unsigned long long>(n));
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -2769,16 +3828,23 @@ void tex_destroy(TexGpu* g) {
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
     g_gauge_textures_live.sub(1);
+    for (const Ref<Texture>& b : g->borrowers)
+        if (b->gpu == g) b->gpu = nullptr;   // still listed only at shutdown
+    g->borrowers.clear();
     if (g->presented) device().wait_idle();
-    for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
-    g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);
-    device().destroy_image(g->img);
-    if (g->sparse) {
-        for (VkDeviceMemory m : g->sparse->chunks) vkFreeMemory(vkdev(), m, nullptr);
-        delete g->sparse;
-    }
-    delete g;
+    // The record is out of every table now; what is left are Vulkan objects the GPU is done with (tex_destroy runs from retire(), or at
+    // shutdown after the device is idle). With [nvn] reaper they go on the reaper thread: vmaDestroyImage and vkFreeMemory are the slow part.
+    reap_vk([g] {
+        for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
+        g->views.clear();
+        device().destroy_image(g->img);
+        if (g->sparse) {
+            for (VkDeviceMemory m : g->sparse->chunks) vkFreeMemory(vkdev(), m, nullptr);
+            delete g->sparse;
+        }
+        delete g;
+    });
 }
 
 // Per-load census ([diag] load_census; render thread): the images of the live textures by kind and by when a draw last sampled them, with the
@@ -2792,7 +3858,7 @@ void log_texture_census(const char* why) {
                                               "storage reused by a newer texture", "orphan images", "shared images", "in no texture pool",
                                               "of those CPU-filled, not rendered", "pooled, not registered again for 60 s",
                                               "pooled, registered before the previous census", "duplicate copies (same shape and bytes)"};
-    static const bool hash_on = nxrt::config_get_int("diag", "load_census", 1) >= 2;
+    static const bool hash_on = nxrt::config_get_int("diag", "load_census", 0) >= 2;
     std::unordered_map<uint64_t, int> copies;   // shape and content hash -> textures seen
     static uint32_t prev_census_ms = 0;
     const uint32_t now_ms = texture_clock_ms();
@@ -2906,6 +3972,7 @@ void tex_shutdown() {
     g_sh.samplers.clear();
     for (SamplerLast& l : g_sampler_last) l = SamplerLast();
     if (g_sh.dummy_sampler != VK_NULL_HANDLE) { vkDestroySampler(vkdev(), g_sh.dummy_sampler, nullptr); vk_gauge_samplers().sub(1); }
+    if (g_sh.reserved_sampler != VK_NULL_HANDLE) { vkDestroySampler(vkdev(), g_sh.reserved_sampler, nullptr); vk_gauge_samplers().sub(1); }
     for (auto& kv : g_sh.storage) {
         if (kv.second.view != VK_NULL_HANDLE) { vkDestroyImageView(vkdev(), kv.second.view, nullptr); vk_gauge_image_views().sub(1); }
         device().destroy_image(kv.second.img);
@@ -3274,6 +4341,11 @@ bool buffer_format_ok(VkFormat f, bool storage) {
 }  // namespace
 
 VkBufferView make_buffer_view(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range, VkFormat format) {
+    static const bool gauged = (nxrt::gauge_register("nvn.bufviews", [] {   // buffer views cached (dropped with their buffer only)
+        std::lock_guard<std::mutex> g(g_bufview_mu);
+        return static_cast<int64_t>(g_bufviews.size());
+    }), true);
+    (void)gauged;
     std::lock_guard<std::mutex> lk(g_bufview_mu);
     const BufViewKey key{buffer, offset, range, format};
     if (auto it = g_bufviews.find(key); it != g_bufviews.end()) return it->second;
@@ -3298,7 +4370,7 @@ void forget_buffer_views(VkBuffer buffer) {
         }
     }
     if (!gone.empty())
-        defer_destroy([gone]() { for (VkBufferView v : gone) vkDestroyBufferView(vkdev(), v, nullptr); });
+        defer_destroy_vk([gone]() { for (VkBufferView v : gone) vkDestroyBufferView(vkdev(), v, nullptr); });
 }
 
 VkBufferView tex_buffer_view(Texture* t, const TextureViewInfo* view, int component, VkFormat shader_format, bool storage,
@@ -3361,6 +4433,200 @@ void buffer_views_forget(VkBuffer buffer) {
 }
 
 }  // namespace gpu
+
+// QueryWorkingSetEx in batches. One call over the whole list holds the process' working-set lock for all of it, and every thread of the process
+// that takes a page fault meanwhile waits: a call over a long session's 250,000 addresses stopped the game thread for 200-470 ms at every
+// loading screen and cutscene change (2026-11-22, 2.3 h on the desktop). Batches of 2048 let the faults through between them; `pause`
+// (off the render thread) also sleeps 1 ms between batches. False when a batch fails.
+static bool query_working_set_batched(PSAPI_WORKING_SET_EX_INFORMATION* q, size_t n, bool pause) {
+    constexpr size_t kBatch = 2048;
+    for (size_t i = 0; i < n; i += kBatch) {
+        const size_t k = std::min(kBatch, n - i);
+        if (!QueryWorkingSetEx(GetCurrentProcess(), q + i, static_cast<DWORD>(k * sizeof q[0]))) return false;
+        if (pause) Sleep(1);
+        else SwitchToThread();
+    }
+    return true;
+}
+
+// The working set outside the game's heap by kind of memory, the largest private allocations, and the process heaps (the C++ allocator's).
+// One VirtualQuery walk of the address space and a residency sample every 64 KiB of what is committed.
+void log_ram_outside_heap(const char* why, uint64_t hb, uint64_t hs) {
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr uint64_t kStep = 64ull << 10;
+    enum { kGuest, kImage, kMapped, kPrivate, kRegionKinds };
+    uint64_t commit[kRegionKinds] = {}, ram[kRegionKinds] = {};
+    struct Alloc { uint64_t base = 0, commit = 0, ram = 0, reserve = 0; };
+    std::vector<Alloc> priv;                        // private allocations (by allocation base), in address order
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
+    std::vector<uint32_t> qi;                       // kind << 28 | index in priv + 1 (0: not private)
+    q.reserve(1 << 18);
+    uint8_t* a = nullptr;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (VirtualQuery(a, &mbi, sizeof mbi) == sizeof mbi) {
+        const uint64_t lo = reinterpret_cast<uint64_t>(mbi.BaseAddress), sz = mbi.RegionSize;
+        if (mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE && !(lo >= 0x7000000000ull && lo < 0x8000000000ull)) {
+            const uint64_t ab = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+            if (priv.empty() || priv.back().base != ab) priv.push_back({ab, 0, 0, 0});
+            priv.back().reserve += sz;
+        }
+        if (mbi.State == MEM_COMMIT && !(lo >= hb && lo < hb + hs)) {
+            const int k = (lo >= 0x7000000000ull && lo < 0x8000000000ull) ? kGuest : mbi.Type == MEM_IMAGE ? kImage : mbi.Type == MEM_MAPPED ? kMapped : kPrivate;
+            commit[k] += sz;
+            uint32_t pi = 0;
+            if (k == kPrivate) {
+                const uint64_t ab = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+                if (priv.empty() || priv.back().base != ab) priv.push_back({ab, 0, 0, 0});
+                priv.back().commit += sz;
+                priv.back().reserve += sz;
+                pi = static_cast<uint32_t>(priv.size());
+            }
+            for (uint64_t o = 0; o < sz; o += kStep) {
+                PSAPI_WORKING_SET_EX_INFORMATION e{};
+                e.VirtualAddress = reinterpret_cast<void*>(lo + o);
+                q.push_back(e);
+                qi.push_back(static_cast<uint32_t>(k) << 28 | pi);
+            }
+        }
+        if (lo + sz < lo || lo + sz >= 0x800000000000ull) break;
+        a = reinterpret_cast<uint8_t*>(lo + sz);
+    }
+    if (!q.empty() && query_working_set_batched(q.data(), q.size(), true))
+        for (size_t i = 0; i < q.size(); ++i) {
+            if (!q[i].VirtualAttributes.Valid) continue;
+            ram[qi[i] >> 28] += kStep;
+            if (const uint32_t pi = qi[i] & 0x0fffffffu) priv[pi - 1].ram += kStep;
+        }
+    // the process heaps (malloc / new of the runtime, the driver's own heaps). HeapSummary walks a heap under its lock, and every new / malloc
+    // of another thread on that heap waits for it: only with [diag] census_heaps = true (measurement).
+    static const bool heaps_on = nxrt::config_get_bool("diag", "census_heaps", false);
+    uint64_t heap_commit = 0, heap_alloc = 0;
+    DWORD nh = 0;
+    if (heaps_on) {
+        nh = GetProcessHeaps(0, nullptr);
+        std::vector<HANDLE> heaps(nh + 8);
+        nh = GetProcessHeaps(static_cast<DWORD>(heaps.size()), heaps.data());
+        for (DWORD i = 0; i < nh && i < heaps.size(); ++i) {
+            HEAP_SUMMARY hsum{};
+            hsum.cb = sizeof hsum;
+            if (HeapSummary(heaps[i], 0, &hsum)) { heap_commit += hsum.cbCommitted; heap_alloc += hsum.cbAllocated; }
+        }
+    }
+    std::sort(priv.begin(), priv.end(), [](const Alloc& x, const Alloc& y) { return x.ram > y.ram; });
+    const double mib = 1048576.0;
+    std::string top;
+    char buf[128];
+    uint64_t small_ram = 0, small_n = 0;
+    for (size_t i = 0; i < priv.size(); ++i) {
+        if (i < 10 && priv[i].ram >= (16ull << 20)) {
+            std::snprintf(buf, sizeof buf, "%s%.0f/%.0f of %.0f at %llx", top.empty() ? "" : ", ", priv[i].ram / mib, priv[i].commit / mib,
+                          priv[i].reserve / mib, (unsigned long long)priv[i].base);
+            top += buf;
+        } else if (priv[i].commit < (1ull << 20)) {
+            small_ram += priv[i].ram;
+            ++small_n;
+        }
+    }
+    NXLOG_I("nvn.census",
+            "%s: RAM outside the heap, in RAM / committed, MiB (sampled every 64 KiB): other guest memory (modules, stacks) %.0f / %.0f, "
+            "images (the exe, DLLs) %.0f / %.0f, mapped sections (the heap's views for pool imports among them) %.0f / %.0f, private %.0f / %.0f "
+            "in %zu allocations (the largest in RAM, in RAM/committed of reserved at base: %s; under 1 MiB each: %llu, %.0f in RAM); process heaps %s; "
+            "%zu addresses sampled in %.0f ms",
+            why, ram[kGuest] / mib, commit[kGuest] / mib, ram[kImage] / mib, commit[kImage] / mib, ram[kMapped] / mib, commit[kMapped] / mib,
+            ram[kPrivate] / mib, commit[kPrivate] / mib, priv.size(), top.empty() ? "none of 16 MiB" : top.c_str(), (unsigned long long)small_n,
+            small_ram / mib,
+            heaps_on ? (std::to_string(nh) + ": " + std::to_string(static_cast<long long>(heap_commit / mib)) + " MiB committed, " +
+                        std::to_string(static_cast<long long>(heap_alloc / mib)) + " MiB allocated").c_str()
+                     : "not counted ([diag] census_heaps)",
+            q.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// The RAM census. The memory line's footprint is private commit, and the game's heap is a pagefile-backed section, so it is not in it: the
+// heap pages the game has touched are RAM the log never showed (#126: 0.1 GB free of 7.9 GB with a 3.1 GB footprint). One QueryWorkingSetEx
+// over the heap, one address every 64 KiB, says which parts of it are in RAM; the game's pools and the texture storage are counted against it.
+void log_ram_census(const char* why) {
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr uint64_t kStep = 64ull << 10;
+    struct Map {
+        uint64_t hb, hs;
+        size_t n;
+        std::vector<uint8_t> in, owner;   // owner: 0 none, else 1 + pool kind (first claim wins)
+        uint64_t kind_size[4] = {}, outside = 0;
+        bool span(uint64_t lo, uint64_t hi, size_t* a, size_t* b) const {
+            if (hi <= hb || lo >= hb + hs || lo >= hi) return false;
+            lo = std::max(lo, hb);
+            hi = std::min(hi, hb + hs);
+            *a = static_cast<size_t>((lo - hb) / kStep);
+            *b = std::min(n, static_cast<size_t>((hi - hb + kStep - 1) / kStep));
+            return true;
+        }
+    } m;
+    m.hb = mem::kHeapBase;
+    m.hs = mem::heap_reserved();
+    m.n = static_cast<size_t>(m.hs / kStep);
+    m.in.assign(m.n, 0);
+    m.owner.assign(m.n, 0);
+    bool sampled = false;
+    if (m.n) {
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> v(m.n);
+        for (size_t i = 0; i < m.n; ++i) v[i].VirtualAddress = reinterpret_cast<void*>(m.hb + i * kStep);
+        if (query_working_set_batched(v.data(), m.n, false)) {
+            sampled = true;
+            for (size_t i = 0; i < m.n; ++i) m.in[i] = v[i].VirtualAttributes.Valid ? 1 : 0;
+        }
+    }
+    for_each_pool_range([](uint64_t lo, uint64_t size, int kind, void* u) {
+        Map& mm = *static_cast<Map*>(u);
+        mm.kind_size[kind] += size;
+        size_t a, b;
+        if (!mm.span(lo, lo + size, &a, &b)) { mm.outside += size; return; }
+        for (size_t i = a; i < b; ++i) if (!mm.owner[i]) mm.owner[i] = static_cast<uint8_t>(1 + kind);
+    }, &m);
+    // texture storage: 1 any texture, 2 a texture whose image holds an upload of it (the RAM copy is then the source the image can be made from again)
+    std::vector<uint8_t> tex(m.n, 0);
+    uint64_t tex_size = 0;
+    for (const Ref<Texture>& r : texture_registry_all()) {
+        const Texture* t = r.get();
+        if (!t->mem || !t->storage_size) continue;
+        tex_size += t->storage_size;
+        size_t a, b;
+        const uint64_t lo = reinterpret_cast<uint64_t>(t->mem);
+        if (!m.span(lo, lo + t->storage_size, &a, &b)) continue;
+        const TexGpu* g = t->gpu;
+        const uint8_t mark = (g && !g->failed && g->img && g->uploaded) ? 2 : 1;
+        for (size_t i = a; i < b; ++i) tex[i] = std::max(tex[i], mark);
+    }
+    uint64_t heap_ram = 0, pooled = 0, kind_ram[4] = {}, tex_ram = 0, tex_up = 0;
+    for (size_t i = 0; i < m.n; ++i) {
+        if (!m.in[i]) continue;
+        heap_ram += kStep;
+        if (m.owner[i]) { kind_ram[m.owner[i] - 1] += kStep; pooled += kStep; }
+        if (tex[i]) { tex_ram += kStep; if (tex[i] == 2) tex_up += kStep; }
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof pmc;
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
+    static const char* const names[4] = {"gpu only", "cpu cached", "cpu uncached", "shader code"};
+    const double mib = 1048576.0;
+    std::string kinds;
+    char buf[160];
+    for (int k = 0; k < 4; ++k) {
+        std::snprintf(buf, sizeof buf, "%s%s %.0f of %.0f", k ? ", " : "", names[k], kind_ram[k] / mib, m.kind_size[k] / mib);
+        kinds += buf;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    NXLOG_I("nvn.census",
+            "%s: RAM: process working set %.0f MiB, private %.0f MiB; game heap %.0f MiB committed, %s%.0f MiB in RAM; of it under the game's GPU "
+            "pools %.0f MiB (in RAM / pool size, MiB: %s; pools outside the heap %.0f), texture storage %.0f MiB (of %.0f; of textures whose image "
+            "is uploaded %.0f), the rest of the heap %.0f MiB; ours: texture preparation %.0f MiB, staging ring %.0f MiB, staging past the ring so "
+            "far %.0f MiB; %.1f ms",
+            why, pmc.WorkingSetSize / mib, memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage) / mib, mem::heap_committed() / mib, sampled ? "" : "(not sampled) ", heap_ram / mib,
+            pooled / mib, kinds.c_str(), m.outside / mib, tex_ram / mib, tex_size / mib, tex_up / mib, (heap_ram - pooled) / mib,
+            texprep::held_bytes() / mib, gpu::staging_ring_size() / mib, gpu::staging_fallback_bytes() / mib, ms);
+    // the rest of the working set: a walk of the whole address space (about 0.2 s), on a thread of its own so the render thread does not wait
+    std::string w = why;
+    std::thread([w, hb = m.hb, hs = m.hs] { log_ram_outside_heap(w.c_str(), hb, hs); }).detach();
+}
 
 bool astc_bc1_active() { return gpu::astc_bc1_active_impl(); }
 }  // namespace nxrt::nvn::be

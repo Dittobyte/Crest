@@ -7,11 +7,13 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -232,6 +234,79 @@ NXTEST(heap_commit_counts_each_page_once) {
     CHECK_EQ(mem::heap_committed(), 4 * kPg);
     mem::shutdown();
     CHECK(!mem::heap_exists());
+}
+
+// [memory] heap_lazy_commit: heap_commit only reserves; the first touch commits the page's 2 MiB granule; heap_touch, views and
+// heap_rw_pages commit what they cover; a decommitted page still faults.
+NXTEST(heap_lazy_commit_on_first_use) {
+    mem::shutdown();
+    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");   // the test process turns it off in the environment (test_main.cpp)
+    CHECK(mem::init());
+    CHECK(mem::heap_create(kHeapSmall));
+    constexpr uint64_t kGran = 2ull << 20;
+    CHECK(mem::heap_commit(0, 16 * kGran));
+    if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off (no section heap there)
+        nxtest::skip("heap_lazy_commit is off on this host");
+        mem::shutdown();
+        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        return;
+    }
+    CHECK(mem::is_mapped(mem::kHeapBase, kPg));                  // but answers as mapped
+    CHECK(touch(mem::kHeapBase + 3 * kPg, true));                // first use: its granule is committed
+    CHECK_EQ(mem::heap_committed(), kGran);
+    word_at(mem::kHeapBase + 5 * kPg)[0] = 0xCAFE0003u;           // the rest of the granule needs no fault
+    CHECK_EQ(word_at(mem::kHeapBase + 5 * kPg)[0], 0xCAFE0003u);
+    CHECK(mem::heap_touch(mem::kHeapBase + kGran, kPg));         // heap_touch commits exactly what it covers
+    CHECK_EQ(mem::heap_committed(), kGran + kPg);
+    CHECK_EQ(mem::heap_rw_pages(mem::kHeapBase + 2 * kGran, kGr), 1);   // committed for the caller
+    CHECK_EQ(mem::heap_committed(), kGran + kPg + kGr);
+    void* v = mem::heap_private_view(4 * kGran, kGr);            // a view of section pages commits them first
+    CHECK(v != nullptr);
+    if (v) {
+        static_cast<volatile uint32_t*>(v)[0] = 0xCAFE0004u;
+        CHECK_EQ(word_at(mem::kHeapBase + 4 * kGran)[0], 0xCAFE0004u);
+        CHECK(mem::heap_private_view_unmap(v));
+    }
+    CHECK(mem::heap_decommit(0, kPg));
+    CHECK(!touch(mem::kHeapBase, false));                         // a decommitted page faults, it is not committed again
+    CHECK(mem::heap_decommit(8 * kGran, kGran));                  // never committed: back to reserved
+    CHECK(!touch(mem::kHeapBase + 8 * kGran, false));
+    CHECK(!touch(mem::kHeapBase + 16 * kGran, false));            // past what heap_commit asked for
+    mem::shutdown();
+    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+}
+
+// [memory] heap_lazy_commit with several threads touching the same 2 MiB granules at once and no write-tracker handler installed (as at
+// boot): the threads that lose the race find their page committed by another and must run their access again, not reach the crash handler
+// (a boot crash on the laptop, 2026-11-23). touch() catches what the vectored handlers pass on, so a lost access shows as a failure here.
+NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
+    mem::shutdown();
+    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");
+    CHECK(mem::init());
+    CHECK(mem::heap_create(kHeapSmall));
+    constexpr uint64_t kGran = 2ull << 20, kGrans = 48;
+    CHECK(mem::heap_commit(0, kGrans * kGran));
+    if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off
+        nxtest::skip("heap_lazy_commit is off on this host");
+        mem::shutdown();
+        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        return;
+    }
+    constexpr int kThreads = 8;
+    std::atomic<int> ready{0}, lost{0};
+    std::vector<std::thread> th;
+    for (int t = 0; t < kThreads; ++t)
+        th.emplace_back([&, t] {
+            ready.fetch_add(1);
+            while (ready.load() < kThreads) {}
+            for (uint64_t g = 0; g < kGrans; ++g)      // every thread a different page of the same granule at the same time
+                if (!touch(mem::kHeapBase + g * kGran + static_cast<uint64_t>(t) * 7 * kPg, (t & 1) != 0)) lost.fetch_add(1);
+        });
+    for (auto& x : th) x.join();
+    CHECK_EQ(lost.load(), 0);
+    CHECK_EQ(mem::heap_committed(), kGrans * kGran);
+    mem::shutdown();
+    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
 }
 
 NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
@@ -598,4 +673,116 @@ NXTEST(heap_protect_cycle_is_fast_with_full_heap) {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     CHECK_MSG(ms < 2000, "50 protect cycles on a 256 MiB committed heap took " + std::to_string(ms) + " ms");
     mem::shutdown();
+}
+
+
+// [memory] unmapped_access points a lifted read of the null page area (or of a host reservation) at a zero block for one instruction:
+// the decoder must find the operand's base register, and refuse what it can't redirect.
+NXTEST(unmapped_accesses_find_the_base_register_of_the_faulting_instruction) {
+    struct Case { std::vector<uint8_t> code; int base; };
+    const Case cases[] = {
+        {{0x48, 0x8b, 0x41, 0x08}, 1},                 // mov rax, [rcx+8]
+        {{0x41, 0x0f, 0xb6, 0x01}, 9},                 // movzx eax, byte [r9]
+        {{0xc5, 0xf8, 0x10, 0x42, 0x10}, 2},           // vmovups xmm0, [rdx+0x10]
+        {{0xc4, 0xc1, 0x7e, 0x6f, 0x00}, 8},           // vmovdqu ymm0, [r8]
+        {{0x48, 0x8b, 0x04, 0xc8}, 0},                 // mov rax, [rax+rcx*8]
+        {{0x41, 0x80, 0x7d, 0x00, 0x00}, 13},          // cmp byte [r13+0], 0
+        {{0x66, 0x0f, 0x6f, 0x46, 0x20}, 6},           // movdqa xmm0, [rsi+0x20]
+        {{0x48, 0x8b, 0x05, 0, 0, 0, 0}, -1},          // mov rax, [rip+0]: refused
+        {{0x48, 0x8b, 0x04, 0x25, 8, 0, 0, 0}, -1},    // mov rax, [8] (no base): refused
+        {{0x48, 0x8b, 0x04, 0x00}, -1},                // mov rax, [rax+rax]: refused
+        {{0x65, 0x48, 0x8b, 0x00}, -1},                // mov rax, gs:[rax]: refused
+        {{0x48, 0x89, 0xc8}, -1},                      // mov rax, rcx (no memory operand): refused
+        {{0x48, 0x8b, 0x40, 0x08}, 0},                 // mov rax, [rax+8]: the load replaces the base: allowed
+        {{0x48, 0x3b, 0x00}, -1},                      // cmp rax, [rax]: the base read as a value: refused
+        {{0x48, 0x03, 0x40, 0x08}, -1},                // add rax, [rax+8]: refused
+        {{0x8a, 0x40, 0x08}, -1},                      // mov al, [rax+8]: a partial write of the base: refused
+        {{0x8a, 0x61, 0x08}, 1},                       // mov ah, [rcx+8]: ah is part of rax, not of the base rcx: allowed
+        {{0x8a, 0x60, 0x08}, -1},                      // mov ah, [rax+8]: a partial write of the base: refused
+        {{0x41, 0x8b, 0x04, 0x24}, 12},                // mov eax, [r12]
+        {{0x41, 0x8b, 0x45, 0x00}, 13},                // mov eax, [r13+0]
+        {{0x41, 0x8b, 0x04, 0x25, 8, 0, 0, 0}, -1},    // SIB base 5, mod 0, REX.B: no base: refused
+        {{0x4a, 0x8b, 0x04, 0xc0}, 0},                 // mov rax, [rax+r8*8]
+        {{0x66, 0x41, 0x0f, 0x6f, 0x00}, 8},           // movdqa xmm0, [r8]
+        {{0x62, 0xf1, 0x7c, 0x48, 0x10, 0x02}, 2},     // vmovups zmm0, [rdx]
+        {{0x66, 0x0f, 0x38, 0x00, 0x01}, 1},           // pshufb xmm0, [rcx]
+        {{0xc4, 0xe2, 0xf9, 0xf7, 0x01}, -1},          // shlx rax, [rcx], rax (BMI): refused
+        {{0xc5, 0x7a, 0x2c, 0x00}, 0},                 // vcvttss2si r8d, [rax]: VEX.R makes the destination r8, not rax: allowed
+        {{0xc4, 0x41, 0x7a, 0x2c, 0x00}, 8},           // vcvttss2si r8d, [r8]: the load replaces the base: allowed
+        {{0xc4, 0x41, 0x7a, 0x2c, 0x40, 0x08}, 8},     // vcvttss2si r8d, [r8+8]
+        {{0x0f, 0x2c, 0x00}, -1},                      // cvttps2pi mm0, [rax] (MMX destination): refused
+        {{0x66, 0x0f, 0x3a, 0x63, 0x01, 0x00}, -1},    // pcmpistri xmm0, [rcx], 0 (writes ecx): refused
+        {{0x48, 0x89, 0x48, 0x18}, 0},                 // mov [rax+0x18], rcx: a store, dropped
+        {{0x48, 0x89, 0x40, 0x18}, 0},                 // mov [rax+0x18], rax: the stored value doesn't matter: allowed
+        {{0x48, 0xc7, 0x40, 0x18, 1, 0, 0, 0}, 0},     // mov qword [rax+0x18], 1
+        {{0xc6, 0x41, 0x08, 0x01}, 1},                 // mov byte [rcx+8], 1
+        {{0x48, 0x01, 0x01}, 1},                       // add [rcx], rax: a read-modify-write, dropped
+        {{0x48, 0x01, 0x00}, -1},                      // add [rax], rax: the base read as a value: refused
+        {{0xf0, 0xff, 0x40, 0x08}, 0},                 // lock inc dword [rax+8]
+        {{0xf0, 0x48, 0x0f, 0xc1, 0x08}, 0},           // lock xadd [rax], rcx: rcx gets the old 0
+        {{0xf0, 0x48, 0x0f, 0xb1, 0x0a}, 2},           // lock cmpxchg [rdx], rcx
+        {{0xf0, 0x48, 0x0f, 0xb1, 0x08}, -1},          // lock cmpxchg [rax], rcx: rax is used implicitly: refused
+        {{0xf0, 0x48, 0x8b, 0x00}, -1},                // lock on a load: refused
+        {{0xd3, 0x21}, -1},                            // shl dword [rcx], cl: refused
+        {{0xd3, 0x20}, 0},                             // shl dword [rax], cl
+        {{0x0f, 0x94, 0x40, 0x08}, 0},                 // sete [rax+8]
+        {{0xc5, 0xf8, 0x11, 0x40, 0x10}, 0},           // vmovups [rax+0x10], xmm0
+        {{0x66, 0x0f, 0xd6, 0x47, 0x08}, 7},           // movq [rdi+8], xmm0
+        {{0x48, 0x87, 0x01}, 1},                       // xchg [rcx], rax: rax gets the 0
+        {{0x48, 0x87, 0x00}, 0},                       // xchg [rax], rax: the register gets the 0, kept
+        {{0xff, 0x50, 0x08}, -1},                      // call [rax+8]: refused
+        {{0x8f, 0x00}, -1},                            // pop [rax]: refused
+        {{0x62, 0xf2, 0x7d, 0x49, 0xa0, 0x04, 0x88}, -1},   // vpscatterdd: refused
+        {{0xc4, 0xe2, 0x69, 0x90, 0x04, 0x88}, -1},    // vpgatherdd xmm0, [rax+xmm1*4], xmm2: refused
+        {{0xd9, 0x28}, -1},                            // fldcw [rax]: refused
+        {{0xd9, 0x38}, 0},                             // fnstcw [rax]
+        {{0xf0, 0x49, 0x0f, 0xc7, 0x08}, 8},           // lock cmpxchg16b [r8] (128-bit STXP)
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x0e}, 6},           // lock cmpxchg16b [rsi]
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x0a}, -1},          // lock cmpxchg16b [rdx]: rdx is used implicitly: refused
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x0b}, -1},          // lock cmpxchg16b [rbx]: refused
+        {{0xf0, 0x48, 0x0f, 0xc7, 0x09}, -1},          // lock cmpxchg16b [rcx]: refused
+    };
+    for (const Case& t : cases) {
+        std::vector<uint8_t> code = t.code;
+        code.resize(16, 0x90);
+        CHECK(mem::unmapped_base_register_for_test(code.data()) == t.base);
+    }
+    // Which redirects keep what the instruction left in the base register: only a load into it (and xchg / xadd, which load).
+    struct Keep { std::vector<uint8_t> code; bool keep; };
+    const Keep keeps[] = {
+        {{0x48, 0x8b, 0x40, 0x08}, true},          // mov rax, [rax+8]
+        {{0x48, 0x87, 0x00}, true},                // xchg [rax], rax
+        {{0x48, 0x89, 0x40, 0x08}, false},         // mov [rax+8], rax: rax is put back
+        {{0x88, 0x20}, false},                     // mov [rax], ah
+        {{0x48, 0x0f, 0xc3, 0x12}, false},         // movnti [rdx], rdx
+        {{0x48, 0x8b, 0x41, 0x08}, false},         // mov rax, [rcx+8]: base rcx not written
+    };
+    for (const Keep& t : keeps) {
+        std::vector<uint8_t> code = t.code;
+        code.resize(16, 0x90);
+        CHECK(mem::unmapped_keeps_base_for_test(code.data()) == t.keep);
+    }
+    // The effective address ([memory] unmapped_eden works it out for a #GP, which reports no address).
+    struct Ea { std::vector<uint8_t> code; bool ok; uint64_t ea; };
+    uint64_t regs[16];
+    for (int r = 0; r < 16; ++r) regs[r] = 0x1000ull * (r + 1);   // rax 0x1000, rcx 0x2000, ..., r8 0x9000
+    const Ea eas[] = {
+        {{0x48, 0x8b, 0x00}, true, 0x1000},                            // mov rax, [rax]
+        {{0x48, 0x8b, 0x41, 0x08}, true, 0x2008},                      // mov rax, [rcx+8]
+        {{0x48, 0x8b, 0x41, 0xf8}, true, 0x1ff8},                      // mov rax, [rcx-8]
+        {{0x48, 0x8b, 0x81, 0x00, 0x01, 0x00, 0x00}, true, 0x2100},    // mov rax, [rcx+0x100]
+        {{0x4a, 0x8b, 0x04, 0xc0}, true, 0x1000 + 0x9000 * 8},         // mov rax, [rax+r8*8]
+        {{0x4a, 0x8b, 0x44, 0x81, 0x10}, true, 0x2000 + 0x9000 * 4 + 0x10},   // mov rax, [rcx+r8*4+0x10]
+        {{0x41, 0x8b, 0x45, 0x00}, true, 0xe000},                      // mov eax, [r13+0]
+        {{0x62, 0xf1, 0x7c, 0x48, 0x10, 0x42, 0x01}, false, 0},        // vmovups zmm0, [rdx+disp8*64]: not worked out
+        {{0x48, 0x8b, 0x05, 0, 0, 0, 0}, false, 0},                    // RIP-relative: not ours
+    };
+    for (const Ea& t : eas) {
+        std::vector<uint8_t> code = t.code;
+        code.resize(16, 0x90);
+        uint64_t ea = 0;
+        const bool ok = mem::unmapped_effective_address_for_test(code.data(), regs, &ea);
+        CHECK(ok == t.ok);
+        if (ok) CHECK(ea == t.ea);
+    }
 }

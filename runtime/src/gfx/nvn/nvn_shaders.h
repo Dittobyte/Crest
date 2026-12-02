@@ -145,6 +145,9 @@ struct DescriptorBinding {
     // Storage buffers: some instruction stores to the buffer or applies an atomic to it (through access chains from the variable; a
     // pointer passed to a function counts). A graphics shader's buffer that is never written stays valid in the device-local pool copies.
     bool written = false;
+    // Storage buffers: some atomic instruction (or a call) uses the buffer. Compute shadows keep small atomic buffers
+    // (histograms, counters) shadowed under [nvn] compute_shadow_min_bytes.
+    bool atomic = false;
 };
 
 struct ShaderIo {
@@ -341,11 +344,26 @@ private:
         uint32_t csize, usize;
     };
     void pack_open();                                                  // open(), lock_ held
-    bool pack_read(const std::string& hash, std::string& out);         // any thread, no lock
-    bool read_spv(const std::string& hash, std::string& out);          // the pack, else <dir>/<hash>.spv
+    bool pack_read(const std::string& hash, std::string& out, bool* from_mem = nullptr);   // any thread, no lock
+    bool read_spv(const std::string& hash, std::string& out, int* source = nullptr);       // the pack, else <dir>/<hash>.spv; source 1 pack in memory, 2 pack file, 3 .spv file
     void pack_prefetch();                                              // own thread
     void preload_done();                                               // the last preload worker as it ends
     void pack_build(size_t missing);                                   // own thread
+    void order_writer();                                               // own thread: appends new order-file lines every few seconds
+    void note_load(int source, int64_t us);                            // load(): counters and the periodic line
+    // [nvn] shader_pack_all: the pack holds every shader of results.tsv that has SPIR-V, the order file's first (pack_list_), so a shader the
+    // game sets for the first time is never a separate file read on the game thread. [nvn] shader_pack_resident: the pack's data stays in memory
+    // (pack_mem_, filled front to back by pack_prefetch; pack_mem_end_ = bytes valid), so such a load costs no disk access at all.
+    std::vector<std::string> pack_list_;                               // what pack_build writes, in order (set in start_preload)
+    std::unique_ptr<char[]> pack_mem_;
+    std::atomic<uint64_t> pack_mem_end_{0};
+    int spv_bytes_col_ = -1;                                           // column index of "spv_bytes" (-1: none; every line counts as packable)
+    std::thread order_thread_;
+    std::condition_variable order_cv_;
+    std::atomic<bool> order_stop_{false};                              // no lock: the destructor may run after the writer was killed
+    // what the game's own loads (find -> load) cost, by source (preloaded words / the pack / separate .spv files)
+    std::atomic<uint64_t> ld_count_{0}, ld_pre_{0}, ld_pack_{0}, ld_pack_mem_{0}, ld_files_{0}, ld_us_{0}, ld_worst_us_{0}, ld_files_us_{0};
+    std::atomic<uint64_t> ld_logged_ms_{0}, ld_logged_count_{0};
     void* pack_file_ = nullptr;                                        // HANDLE of preload.pack; set in open(), then read-only
     uint64_t pack_data_end_ = 0;
     std::unordered_map<std::string, PackEntry> pack_;                  // the usable entries; set in open(), then read-only
@@ -372,6 +390,10 @@ private:
 
     mutable std::mutex lock_;
     std::string dir_;
+    std::string edited_dir_;                                                // [nvn] edited_shaders: the folder of edited modules (open)
+    std::unordered_set<std::string> edited_;                                // hashes that have <edited_dir_>/<hash>.spv (set in open, then read only)
+    bool edited_always_ = false;                                            // [nvn] edited_shaders = true (auto: NVIDIA only, edited_wanted)
+    bool edited_wanted();
     bool open_ = false;
     std::string results_;                                                   // results.tsv, read once
     int resources_col_ = -1;                                                // column index of "resources"
@@ -386,5 +408,9 @@ private:
 // if that is empty, the first of ./shader_cache/spirv and <executable folder>/shader_cache/spirv that has a
 // results.tsv. A failed open is logged once and every find returns null.
 ShaderCache& shader_cache();
+
+// The GPU's PCI vendor id (0x10de NVIDIA), set when the device is brought up: [nvn] edited_shaders = auto uses the edited modules on
+// NVIDIA only, the one vendor they were measured on.
+void shaders_set_gpu_vendor(uint32_t vendor);
 
 }  // namespace nxrt::nvn::be

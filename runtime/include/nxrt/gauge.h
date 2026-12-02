@@ -85,6 +85,10 @@ enum HitchPhase : int {
     kHpGameSvc,             // the game's presenting thread: inside system calls (the rest of its time between presents is guest code)
     kHpGameIpc,             //   of it: IPC requests (service calls, file reads)
     kHpGameWait,            //   of it: waits (SleepThread, WaitSynchronization, ArbitrateLock, WaitProcessWideKeyAtomic, WaitForAddress)
+    kHpRenderTexTake,       // render thread, of the uploads: texprep::take (finding a background result, waits for a running job included)
+    kHpRenderTexPrep,       // render thread, of the uploads: prepare_texture run there (stand-ins, CPU untile, cache reads, transcodes)
+    kHpRenderTexStaging,    // render thread, of the uploads: the upload buffer (allocation and the copy of the prepared data into it)
+    kHpRenderImage,         // render thread: image creation (create_texture_gpu: format checks, vmaCreateImage), inside or outside the uploads
     kHpCount
 };
 uint64_t hitch_ticks();                                  // QueryPerformanceCounter
@@ -110,5 +114,45 @@ std::string frame_times_summary(double window_s = 30.0);
 size_t frame_times_recent(float* ms, size_t n);
 // A phase timer's running total (HitchPhase), in ms since start: the difference of two reads is the time spent in it between them.
 double hitch_phase_total_ms(int phase);
+// Frames presented so far and the ms since the last one (the frame in progress is number *frames + 1, as the hitch line counts). Lock-free.
+// False before the first frame.
+bool hitch_frame_age(uint64_t* frames, double* age_ms);
+// Loading screens, as the NVN replay sees them (presented frames with almost no draws while the game stalls: nvn_replay.cpp
+// note_frame_for_pacing, [display] unpaced_loading). The replay reports each change; a scripted run's `@loaded` waits on it. Times are
+// GetTickCount64 ms (0 = never). Any thread, lock-free.
+struct LoadInfo {
+    bool loading = false;
+    uint64_t starts = 0;            // loads seen so far
+    uint64_t last_start_ms = 0;
+    uint64_t last_end_ms = 0;
+    uint32_t last_draws = 0;        // draws of the last presented frame (a loading tip or menu has a few dozen, an area hundreds)
+};
+void note_loading(bool loading);
+// Every presented frame, from the same place, before note_loading, for the load breakdown ([diag] load_log): `low` = a frame with few
+// draws (a loading screen or a menu), `stalled` = it came over 100 ms after the previous present. Render thread.
+void note_load_frame(bool low, bool stalled);
+// Logs the load breakdown line of a load that is still open (the process is ending).
+void load_log_flush();
+// [diag] fault_watch (default off): page faults split by address and by faulting code into pf_* hitch counters (src/diag/fault_watch.cpp).
+void fault_watch_start();
+// The draws of each presented frame, from the same place (for `@loaded draws=<n>`). Any thread, lock-free.
+void note_frame_draws(uint32_t draws);
+LoadInfo load_info();
+// A measurement window ("scene") over the presented frames: begin notes where it starts, end logs one line for exactly the frames between
+// (hitch: scene '<label>': frames, seconds, mean fps, 1% low, worst, frames over 25 and 50 ms, over 2x the median; render thread ms per
+// frame: replay, present, idle), for A/B runs (tools/perf/perf_report.py, docs/PERF_ROUTES.md). A scripted run's `@log SCENE start <name>` /
+// `@log SCENE end <name>` call it; a second begin restarts the window. Any thread.
+void hitch_scene(const char* label, bool begin);
+// Extra lines for a scene (the GPU code's barrier and pass-end callers): `begin` runs at the scene's begin, `end` at its end with the scene's
+// label and frame count. One hook; set once at start-up. Both run on the thread that marks the scene.
+using SceneHookBegin = void (*)();
+using SceneHookEnd = void (*)(const char* label, double frames);
+void set_scene_hook(SceneHookBegin begin, SceneHookEnd end);
+// The whole session's frame times (FR2, Road to 0.4.0): every presented frame since start goes into a 0.25 ms histogram (to 1 s; longer frames
+// are counted apart with the longest kept), so a run of hours still counts each frame. One line: frames, seconds, mean fps, 1% and 0.1% lows
+// (the fps of the 99th / 99.9th percentile frame time), the longest frame and the frames over 100 ms. The hitch monitor logs it every
+// `[diag] session_s` (default 300, 0 = off) as "session so far"; play mode's exit and svcExitProcess log it "at exit". Any thread.
+std::string session_summary();
+void session_log(const char* when);
 
 }  // namespace nxrt

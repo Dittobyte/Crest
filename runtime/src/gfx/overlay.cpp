@@ -30,6 +30,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/menu_i18n.h"
+#include "nxrt/mod_panels.h"
 #include "nxrt/nvn.h"
 #include "nxrt/platform.h"
 #include "nxrt/services_api.h"
@@ -167,6 +168,67 @@ constexpr uint64_t kKbDirBits[4] = {
     hid::btn(hid::kBtnLeft) | hid::btn(hid::kBtnStickLLeft), hid::btn(hid::kBtnRight) | hid::btn(hid::kBtnStickLRight)};
 constexpr double kKbRepeatDelay = 0.40, kKbRepeatEvery = 0.07;   // seconds: a held direction or B repeats
 
+// ---- the code mods' widgets (mod API version 5, NxModUi; EmblemWeave's version 4): thin wrappers over ImGui, called from a panel ------
+// The same widgets and behaviour as EmblemWeave's (its #71, by Mi-Kel), so a panel looks and works the same in both runtimes.
+const char* ui_label(const char* s) { return s && *s ? s : "##unnamed"; }
+void ui_text(const char* t) { ImGui::TextUnformatted(t ? t : ""); }
+void ui_text_disabled(const char* t) { ImGui::TextDisabled("%s", t ? t : ""); }
+void ui_text_colored(uint32_t rgba, const char* t) {
+    const ImVec4 c(static_cast<float>((rgba >> 24) & 0xFF) / 255.f, static_cast<float>((rgba >> 16) & 0xFF) / 255.f,
+                   static_cast<float>((rgba >> 8) & 0xFF) / 255.f, static_cast<float>(rgba & 0xFF) / 255.f);
+    ImGui::TextColored(c, "%s", t ? t : "");
+}
+int ui_checkbox(const char* label, int* v) {
+    if (!v) return 0;
+    bool b = *v != 0;
+    if (!ImGui::Checkbox(ui_label(label), &b)) return 0;
+    *v = b ? 1 : 0;
+    return 1;
+}
+int ui_slider_float(const char* label, float* v, float lo, float hi, const char* fmt) {
+    return v && ImGui::SliderFloat(ui_label(label), v, lo, hi, fmt ? fmt : "%.2f") ? 1 : 0;
+}
+int ui_slider_int(const char* label, int* v, int lo, int hi, const char* fmt) {
+    return v && ImGui::SliderInt(ui_label(label), v, lo, hi, fmt ? fmt : "%d") ? 1 : 0;
+}
+int ui_button(const char* label) { return ImGui::Button(ui_label(label)) ? 1 : 0; }
+void ui_same_line() { ImGui::SameLine(); }
+void ui_separator(const char* label) {
+    if (label && *label) ImGui::SeparatorText(label);
+    else ImGui::Separator();
+}
+// A begin_disabled or tree_node a panel did not close again is closed after it (draw_mod_panels), so a slip in one mod cannot break
+// the window or the menu: these count what is open.
+int g_ui_disabled = 0, g_ui_trees = 0;
+void ui_begin_disabled(int d) {
+    ImGui::BeginDisabled(d != 0);
+    ++g_ui_disabled;
+}
+void ui_end_disabled() {
+    if (g_ui_disabled <= 0) return;
+    ImGui::EndDisabled();
+    --g_ui_disabled;
+}
+int ui_tree_node(const char* label, int default_open) {
+    if (default_open) ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+    if (!ImGui::TreeNode(ui_label(label))) return 0;
+    ++g_ui_trees;
+    return 1;
+}
+void ui_tree_pop() {
+    if (g_ui_trees <= 0) return;
+    ImGui::TreePop();
+    --g_ui_trees;
+}
+void ui_tooltip(const char* t) {
+    if (t && *t) ImGui::SetItemTooltip("%s", t);
+}
+const NxModUi kModUi = {sizeof(NxModUi), &ui_text,           &ui_text_disabled, &ui_text_colored, &ui_checkbox,
+                        &ui_slider_float, &ui_slider_int,    &ui_button,        &ui_same_line,    &ui_separator,
+                        &ui_begin_disabled, &ui_end_disabled, &ui_tree_node,    &ui_tree_pop,     &ui_tooltip};
+
+bool g_panels_drawn = false;   // a panel was drawn in the ImGui frame being built (api->panel_visible)
+
 // Drops pressed keys and mouse buttons so nothing stays latched in ImGui (the caller holds the context's mutex).
 void clear_imgui_input(ImGuiContext* ctx) {
     ImGuiContext* prev = ImGui::GetCurrentContext();
@@ -177,6 +239,36 @@ void clear_imgui_input(ImGuiContext* ctx) {
     ImGui::SetCurrentContext(prev);
 }
 }  // namespace
+
+bool has_mod_panels() { return services::modapi::has_panels(); }
+
+// Every code mod's panel (mod API add_panel) as a section that folds open, into the current ImGui window: the Mods window, or the
+// menu's Mods tab, which is how a controller reaches them.
+void draw_mod_panels() {
+    const std::vector<services::modapi::PanelInfo> list = services::modapi::panels();
+    if (list.empty()) {
+        ImGui::TextDisabled("No code mod has a panel here (mods add one with add_panel, mod API version 5).");
+        return;
+    }
+    g_panels_drawn = true;
+    for (size_t i = 0; i < list.size(); ++i) {
+        const services::modapi::PanelInfo& p = list[i];
+        ImGui::PushID(static_cast<int>(i));
+        const bool shown = ImGui::CollapsingHeader(p.title.c_str(), ImGuiTreeNodeFlags_DefaultOpen);
+        if (!p.mod.empty()) ImGui::SetItemTooltip("%s", p.mod.c_str());
+        if (shown) {
+            g_ui_disabled = g_ui_trees = 0;
+            ImGui::Indent();
+            ImGui::PushID("##contents");   // the header pushes no ID: a widget labelled like the panel's title must not clash with it
+            p.fn(&kModUi, p.user);
+            while (g_ui_trees > 0) ui_tree_pop();
+            while (g_ui_disabled > 0) ui_end_disabled();
+            ImGui::PopID();
+            ImGui::Unindent();
+        }
+        ImGui::PopID();
+    }
+}
 
 namespace {
 std::atomic<int> g_shader_backlog{0};
@@ -193,6 +285,8 @@ struct Overlay::Impl {
     std::atomic<bool> visible{false};
     std::mutex mu;                    // guards the ImGui context: events arrive on the game's main thread, drawing happens on the presenting thread
     int toggle_sc = SDL_SCANCODE_F1;
+    int mods_sc = SDL_SCANCODE_F8;        // [gfx] mods_key: shows the Mods window (the code mods' panels) instead of the menu
+    std::atomic<bool> mods_mode{false};   // the overlay shows the Mods window, not the menu
     bool restore_relative = false;
     std::chrono::steady_clock::time_point last_frame = std::chrono::steady_clock::now();
     uint64_t drawn = 0;
@@ -207,6 +301,7 @@ struct Overlay::Impl {
     uint64_t menu_prev = 0;               // the buttons at the last poll
     uint64_t menu_mask = 0;               // held back from the game until released (the press that opened or closed the menu)
     std::atomic<bool> hold_on_hide{false};   // the overlay was hidden: what is held at the next poll stays away from the game
+    std::atomic<float> menu_rx{0.f}, menu_ry{0.f};   // the right stick at the last poll (menu_right_stick)
     uint64_t menu_stick = 0;              // d-pad bits the left stick pressed at the last poll
 
     // menu state applied by apply_pending()
@@ -239,6 +334,8 @@ struct Overlay::Impl {
     int counter_n = 0;
 
     void build_ui();
+    void build_ui_inner();
+    void draw_mods_window();
     void update_scale(const VkExtent2D& extent);
     void refresh_counter_text(double now_s);
     void draw_counter(const FrameInfo& f, double now_s);
@@ -248,6 +345,12 @@ struct Overlay::Impl {
     double note_since_s = -1.0, note_empty_s = -1.0;
     int note_peak = 0;
     bool note_visible(double now_s);
+    // code mods' note (services::modapi::notice(): a mod whose hook sites this build lacks), shown for kModsNoteSeconds from the
+    // first frame it is seen, re-read once a second
+    std::string mods_text;
+    double mods_since_s = -1.0, mods_read_s = -1e9;
+    bool mods_note_visible(double now_s);
+    void draw_mods_note(const FrameInfo& f);
     void draw_note(const FrameInfo& f);
 
     // The on-screen keyboard (services_api.h swkbdui). kb_mu guards the question and its text: key events edit it on the game's main thread,
@@ -276,7 +379,37 @@ struct Overlay::Impl {
     void draw_keyboard(double now_s);     // mu held, inside an ImGui frame
 };
 
+// The Mods window: every code mod's panel (mod API add_panel) as a section that folds open. Drawn in place of the menu while the overlay
+// was opened with [gfx] mods_key.
+void Overlay::Impl::draw_mods_window() {
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    const float k = ui_scale > 0.f ? ui_scale : 1.f;
+    // below the corner frame-rate counter; the window fits its contents (up to the frame's height, then it scrolls)
+    ImGui::SetNextWindowPos(ImVec2(16.f * k, 72.f * k), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(320.f * k, 0.f), ImVec2(std::max(320.f * k, disp.x - 32.f * k), std::max(200.f, disp.y - 88.f * k)));
+    bool open = true;
+    if (ImGui::Begin("Mods", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushItemWidth(260.f * k);   // sliders keep one width (an auto-sized window cannot size them by its own width)
+        draw_mod_panels();
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s closes this window", SDL_GetScancodeName(static_cast<SDL_Scancode>(mods_sc)));
+        ImGui::PopItemWidth();
+    }
+    ImGui::End();
+    if (!open) want_hide.store(true);
+}
+
 void Overlay::Impl::build_ui() {
+    g_panels_drawn = false;   // set by draw_mod_panels: whether a mod's panel is on screen this frame (api->panel_visible)
+    build_ui_inner();
+    services::modapi::set_panel_visible(g_panels_drawn);
+}
+
+void Overlay::Impl::build_ui_inner() {
+    if (mods_mode.load()) {
+        draw_mods_window();
+        return;
+    }
     if (menu) {
         menu();
         return;
@@ -416,6 +549,13 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
     const std::string key = config_get_str("gfx", "overlay_key", "F1");
     if (const SDL_Scancode sc = SDL_GetScancodeFromName(key.c_str()); sc != SDL_SCANCODE_UNKNOWN) s.toggle_sc = sc;
     else NXLOG_W(kTag, "unknown [gfx] overlay_key '%s': using F1", key.c_str());
+    {   // [gfx] mods_key: the Mods window (the code mods' panels); "none" or empty = no key
+        const std::string mk = config_get_str("gfx", "mods_key", "F8");
+        if (mk.empty() || mk == "none") s.mods_sc = SDL_SCANCODE_UNKNOWN;
+        else if (const SDL_Scancode sc = SDL_GetScancodeFromName(mk.c_str()); sc != SDL_SCANCODE_UNKNOWN) s.mods_sc = sc;
+        else NXLOG_W(kTag, "unknown [gfx] mods_key '%s': using F8", mk.c_str());
+        if (s.mods_sc == s.toggle_sc) s.mods_sc = SDL_SCANCODE_UNKNOWN;   // the menu's key wins
+    }
     {   // [gfx] overlay_pad: Switch buttons joined by '+' (after the player's mapping), "none" = no chord
         std::string chord = config_get_str("gfx", "overlay_pad", "minus+plus");
         for (char& c : chord) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -481,7 +621,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             }
             if (chosen.empty()) {
                 static const char* const kSystem[] = {
-                    "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\simhei.ttf", "C:\\Windows\\Fonts\\Deng.ttf",
+                    "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\msyh.ttf", "C:\\Windows\\Fonts\\simhei.ttf", "C:\\Windows\\Fonts\\Deng.ttf",
                 };
                 for (const char* c : kSystem)
                     if (exists(c)) { chosen = c; break; }
@@ -553,6 +693,8 @@ void Overlay::set_visible(bool v) {
         if (s.restore_relative && platform::has_window()) platform::set_relative_mouse(true);
         s.restore_relative = false;
         std::lock_guard<std::mutex> lk(s.mu);
+        // after the lock: a UI build already running would otherwise set it again once it ends, and nothing would clear it
+        services::modapi::set_panel_visible(false);
         ImGuiContext* prev = ImGui::GetCurrentContext();
         ImGui::SetCurrentContext(s.imgui);
         ImGuiIO& io = ImGui::GetIO();   // drop pressed keys and buttons so nothing stays latched
@@ -566,6 +708,7 @@ void Overlay::set_visible(bool v) {
 bool Overlay::visible() const { return impl_->visible; }
 void Overlay::toggle() { set_visible(!impl_->visible); }
 int Overlay::toggle_scancode() const { return impl_->toggle_sc; }
+int Overlay::mods_scancode() const { return impl_->mods_sc; }
 void Overlay::set_toggle_scancode(int sc) { impl_->toggle_sc = sc; }
 uint64_t Overlay::frames_drawn() const { return impl_->drawn; }
 
@@ -893,7 +1036,14 @@ void Overlay::set_menu(std::function<void()> fn) { impl_->menu = std::move(fn); 
 void Overlay::request_hide() { impl_->want_hide.store(true); }
 const Overlay::Context& Overlay::context() const { return impl_->ctx; }
 
-uint64_t Overlay::set_menu_pad(uint64_t b, int lx, int ly) {
+void Overlay::menu_right_stick(float* x, float* y) const {
+    *x = impl_->visible ? impl_->menu_rx.load(std::memory_order_relaxed) : 0.f;
+    *y = impl_->visible ? impl_->menu_ry.load(std::memory_order_relaxed) : 0.f;
+}
+
+uint64_t Overlay::set_menu_pad(uint64_t b, int lx, int ly, int rx, int ry) {
+    impl_->menu_rx.store(static_cast<float>(rx) / 32767.f, std::memory_order_relaxed);
+    impl_->menu_ry.store(static_cast<float>(ry) / 32767.f, std::memory_order_relaxed);
     Impl& s = *impl_;
     if (s.kb_poll()) {               // the on-screen keyboard has the pad (set_keyboard_pad)
         s.menu_prev = b;
@@ -902,6 +1052,7 @@ uint64_t Overlay::set_menu_pad(uint64_t b, int lx, int ly) {
     if (s.hold_on_hide.exchange(false)) s.menu_mask |= b;   // closed (B, F1, the chord): what is still held stays away from the game
     const uint64_t fresh = b & ~s.menu_prev;
     if (s.menu_chord && (b & s.menu_chord) == s.menu_chord && (fresh & s.menu_chord)) {
+        if (!s.visible) s.mods_mode = false;   // the chord opens the menu
         toggle();
         s.menu_mask |= b;
         NXLOG_I(kTag, "overlay %s by the pad chord", s.visible ? "opened" : "closed");
@@ -951,8 +1102,26 @@ bool Overlay::handle_event(const input::Event& e) {
     Impl& s = *impl_;
     using input::EventType;
     if ((e.type == EventType::KeyDown || e.type == EventType::KeyUp) && e.u.key.scancode == s.toggle_sc) {
-        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) toggle();
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) {
+            const bool to_menu = s.visible && s.mods_mode.load();   // the Mods window is up: switch to the menu
+            s.mods_mode = false;
+            if (!to_menu) toggle();
+        }
         return true;   // the toggle key never reaches the game (press, repeat and release)
+    }
+    // The Mods key is taken only while a code mod has a panel (or the Mods window is up): otherwise it goes to the game as before, so a
+    // mod that watches the same key itself (the F8 Appearance Editor polls F8 with GetAsyncKeyState) is not answered twice.
+    if (s.mods_sc != SDL_SCANCODE_UNKNOWN && (e.type == EventType::KeyDown || e.type == EventType::KeyUp) && e.u.key.scancode == s.mods_sc &&
+        (has_mod_panels() || (s.visible && s.mods_mode.load()))) {
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) {
+            if (s.visible && s.mods_mode.load()) {
+                set_visible(false);
+            } else {
+                s.mods_mode = true;   // the menu was up: switch to the Mods window
+                if (!s.visible) set_visible(true);
+            }
+        }
+        return true;   // like the menu's key, the Mods key never reaches the game
     }
     const bool kb = s.kb_poll();
     if (kb && (e.type == EventType::KeyDown || e.type == EventType::KeyUp || e.type == EventType::Text)) return s.kb_key_event(e);
@@ -1065,7 +1234,7 @@ void Overlay::Impl::draw_counter(const FrameInfo& f, double now_s) {
     const float gap = size * 0.15f;
     const float margin = size * 0.8f;
     const int n = counter_n;
-    float lines_w[4] = {};
+    float lines_w[5] = {};   // one per counter_lines entry: the detailed view with frame generation fills all five (EmblemWeave 4904f0b: [4] was written past)
     float line_h = 0, text_w = 0;
     for (int i = 0; i < n; ++i) {
         const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, counter_lines[i].c_str());
@@ -1110,6 +1279,29 @@ bool Overlay::Impl::note_visible(double now_s) {
     return now_s - note_since_s >= 1.5;
 }
 
+constexpr double kModsNoteSeconds = 20.0;
+bool Overlay::Impl::mods_note_visible(double now_s) {
+    if (now_s - mods_read_s >= 1.0) {
+        mods_read_s = now_s;
+        mods_text = services::modapi::notice();
+    }
+    if (mods_text.empty()) return false;
+    if (mods_since_s < 0) mods_since_s = now_s;
+    return now_s - mods_since_s < kModsNoteSeconds;
+}
+
+void Overlay::Impl::draw_mods_note(const FrameInfo& f) {
+    ImFont* font = ImGui::GetFont();
+    const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 50.f), 13.f, 32.f);
+    const float pad = size * 0.5f;
+    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, mods_text.c_str());
+    const float W = static_cast<float>(f.extent.width);
+    const float x0 = (W - sz.x) * 0.5f - pad, y0 = size;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + sz.x + 2.f * pad, y0 + sz.y + 2.f * pad), IM_COL32(0, 0, 0, 170), size * 0.3f);
+    dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 200, 80, 255), mods_text.c_str());
+}
+
 void Overlay::Impl::draw_note(const FrameInfo& f) {
     char text[96];
     const int pending = shader_backlog();
@@ -1133,9 +1325,10 @@ void Overlay::draw(const FrameInfo& f) {
     const auto now = std::chrono::steady_clock::now();
     const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
     const bool note_on = s.note_visible(now_s) && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
+    const bool mods_on = s.mods_note_visible(now_s) && !s.ctx.renderer->capture_pending();
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
-    if (!s.visible && !counter_on && !note_on && !ptr_on && !kb_on) {
+    if (!s.visible && !counter_on && !note_on && !mods_on && !ptr_on && !kb_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -1158,7 +1351,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !show_counter && !note_on && !ptr_on && !kb_on) {
+    if (!s.visible && !show_counter && !note_on && !mods_on && !ptr_on && !kb_on) {
         s.last_frame = now;
         return;
     }
@@ -1180,6 +1373,7 @@ void Overlay::draw(const FrameInfo& f) {
     if (kb_on) s.draw_keyboard(now_s);
     if (show_counter) s.draw_counter(f, now_s);
     if (note_on) s.draw_note(f);
+    if (mods_on) s.draw_mods_note(f);
     if (ptr_on) {   // a plain arrow, white with a dark outline, sized with the frame height
         const float k = std::max(1.f, static_cast<float>(f.extent.height) / 720.f);
         const float x = s.ptr_x.load(std::memory_order_relaxed), y = s.ptr_y.load(std::memory_order_relaxed);

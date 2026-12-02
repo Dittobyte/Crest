@@ -7,10 +7,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "nxrt/config.h"
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 #include "test_framework.h"
@@ -69,6 +71,52 @@ NXTEST(arm_then_write_releases_the_page) {
     CHECK_EQ(prot_of(mem::kHeapBase + 4 * kPg), static_cast<DWORD>(PAGE_READONLY));
     CHECK(ww::arm(r, 2, 4));                                  // re-arming a mix of armed and released pages
     CHECK(ww::all_valid(r, 2, 4));
+    teardown(r);
+}
+
+// [memory] write_watch_coalesce: the third write in a row on neighbouring pages releases the next 8 pages with its own; they count as
+// written, a page outside the region and a guarded page stop a run, and with the setting off every page faults.
+NXTEST(sequential_writes_release_pages_ahead) {
+    _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "1");
+    ww::Region* r = setup();
+    _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
+    REQUIRE(r != nullptr);
+    CHECK(ww::arm(r, 0, kPages));
+    const uint64_t f0 = ww::faults(), c0 = ww::coalesced_pages();
+    auto put = [](uint64_t page) { *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + page * kPg + 16) = static_cast<uint32_t>(page); };
+    put(10);
+    put(11);                                                  // two in a row: nothing ahead yet
+    CHECK_EQ(ww::coalesced_pages(), c0);
+    CHECK_EQ(prot_of(mem::kHeapBase + 12 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    put(12);                                                  // the third: pages 13..20 go with it
+    CHECK_EQ(ww::coalesced_pages(), c0 + 8);
+    CHECK_EQ(prot_of(mem::kHeapBase + 20 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK_EQ(prot_of(mem::kHeapBase + 21 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    for (uint64_t p = 13; p <= 20; ++p) put(p);               // no fault for them
+    CHECK_EQ(ww::faults(), f0 + 3);
+    std::vector<uint64_t> w;
+    ww::take_written(r, w);
+    CHECK_EQ(w.size(), static_cast<size_t>(11));               // 10..20: released ahead counts as written
+    CHECK(!ww::page_valid(r, 20) && ww::page_valid(r, 21));
+    // a guarded page ends the run before it
+    CHECK(ww::arm(r, 0, kPages));
+    CHECK(ww::guard(r, 34, 1));
+    put(30); put(31); put(32);
+    CHECK_EQ(prot_of(mem::kHeapBase + 33 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK_EQ(prot_of(mem::kHeapBase + 34 * kPg), static_cast<DWORD>(PAGE_NOACCESS));
+    ww::unguard(r, 34, 1);
+    // the end of the region ends it too
+    CHECK(ww::arm(r, 0, kPages));
+    put(kPages - 4); put(kPages - 3); put(kPages - 2);
+    CHECK_EQ(prot_of(mem::kHeapBase + (kPages - 1) * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    teardown(r);
+    // off: every page faults
+    r = setup();
+    REQUIRE(r != nullptr);
+    CHECK(ww::arm(r, 0, kPages));
+    const uint64_t f1 = ww::faults();
+    for (uint64_t p = 0; p < 12; ++p) put(p);
+    CHECK_EQ(ww::faults(), f1 + 12);
     teardown(r);
 }
 
@@ -414,15 +462,22 @@ NXTEST(guarded_pages_boundaries_and_mapping_changes) {
 
 // ImportFreeze (issue 97): while a range is frozen for a Vulkan import, a CPU write to it waits and lands after the freeze (the driver
 // rewrites each imported page and would have lost it); pages the tracker armed stay armed, and arm() leaves the range alone meanwhile.
+// Both ways of finding the read-write runs: the heap's page table with the tracker's bits ([memory] freeze_table, default) and the
+// VirtualQuery walk.
 NXTEST(import_freeze_holds_writes_until_it_ends) {
+  for (const char* table : {"1", "0"}) {
+    nxrt::config_set("memory", "freeze_table", table);
+    std::printf("    [memory] freeze_table = %s\n", table);
     ww::Region* r = setup();
     REQUIRE(r != nullptr);
     CHECK(ww::arm(r, 6, 1));                                   // an armed page inside the frozen range
+    const uint64_t hits0 = ww::freeze_table_hits();
     std::atomic<bool> wrote{false};
     std::thread writer;
     {
         const ww::ImportFreeze fz(reinterpret_cast<void*>(mem::kHeapBase + 4 * kPg), 4 * kPg);
         CHECK_EQ(prot_of(mem::kHeapBase + 4 * kPg), static_cast<DWORD>(PAGE_READONLY));
+        CHECK_EQ(prot_of(mem::kHeapBase + 6 * kPg), static_cast<DWORD>(PAGE_READONLY));    // armed, left to the tracker
         CHECK_EQ(prot_of(mem::kHeapBase + 8 * kPg), static_cast<DWORD>(PAGE_READWRITE));   // outside the range
         CHECK(!ww::arm(r, 5, 1));                              // no arming while frozen
         writer = std::thread([&] {
@@ -435,6 +490,7 @@ NXTEST(import_freeze_holds_writes_until_it_ends) {
         CHECK_EQ(*reinterpret_cast<volatile uint8_t*>(mem::kHeapBase + 5 * kPg), 0u);   // reads go on
     }
     writer.join();
+    CHECK_EQ(ww::freeze_table_hits() - hits0, std::string(table) == "1" ? 1ull : 0ull);   // the way under test was taken
     CHECK(wrote.load());
     CHECK_EQ(*reinterpret_cast<volatile uint8_t*>(mem::kHeapBase + 5 * kPg), 0x5au);
     CHECK_EQ(*reinterpret_cast<volatile uint8_t*>(mem::kHeapBase + 6 * kPg), 0x6bu);
@@ -443,5 +499,35 @@ NXTEST(import_freeze_holds_writes_until_it_ends) {
     ww::take_written(r, w);
     CHECK(std::find(w.begin(), w.end(), 6u) != w.end());      // the armed page's write was tracked as usual
     CHECK(ww::arm(r, 5, 1));                                   // the freeze ended
+    teardown(r);
+  }
+  nxrt::config_set("memory", "freeze_table", "1");
+}
+
+// Lock order (review item 12): a heap commit over a range an import has frozen waits for the freeze without holding the heap's lock, so the
+// freeze's own reads of the heap's page table (heap_rw_pages) and every other thread's go on meanwhile. Before, heap_commit held the lock
+// while its OsWriteScope waited for the freeze, and a freeze that then read the page table never ended.
+NXTEST(heap_commit_waits_for_an_import_freeze_without_the_heap_lock) {
+    ww::Region* r = setup();
+    REQUIRE(r != nullptr);
+    std::atomic<bool> committed{false};
+    std::thread committer;
+    bool table_answered = false;
+    std::future<int> f;   // outside the freeze's scope: with the old lock order it can only finish once the freeze ends
+    {
+        const ww::ImportFreeze fz(reinterpret_cast<void*>(mem::kHeapBase + 4 * kPg), 4 * kPg);
+        committer = std::thread([&] {
+            committed.store(mem::heap_commit(0, 16 * kPg));   // committed pages: the MEM_COMMIT path, with its OsWriteScope
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(!committed.load());                              // waits for the freeze
+        f = std::async(std::launch::async, [] { return mem::heap_rw_pages(mem::kHeapBase + 4 * kPg, 4 * kPg); });
+        table_answered = f.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        CHECK_MSG(table_answered, "the page table was locked while the commit waited for the freeze");
+    }   // the freeze ends
+    committer.join();
+    f.wait();
+    CHECK(committed.load());
+    CHECK(mem::is_mapped(mem::kHeapBase, 16 * kPg));
     teardown(r);
 }
