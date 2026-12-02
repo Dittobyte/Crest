@@ -13,6 +13,7 @@
 #include "nxrt/extras.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/play.h"
+#include "nxrt/vblank_lock.h"
 
 #include <windows.h>
 
@@ -391,6 +392,7 @@ void apply_frame_cap(const Settings& s) {
         if (cap <= 0 || (hz > 0 && cap >= hz)) cap = (vsync_cap && hz > 0) ? static_cast<double>(hz) * 0.9995 : 0;
     }
     st.limiter.set_target_fps(cap);
+    vblank_lock_configure(&st.limiter, present_mode_for(s.display) == gfx::PresentMode::Fifo, cap_refresh_hz(st.window));   // [latency] vblank_lock
     extras::lowlat_note_cap(cap);     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later)
 }
 

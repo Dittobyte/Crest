@@ -16,6 +16,7 @@
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
 #include "extras/framegen.h"
+#include "nxrt/vblank_lock.h"
 
 namespace nxrt::gfx {
 namespace {
@@ -118,7 +119,9 @@ struct PresentLog::Impl {
                     r = vkWaitForPresentKHR(dev, it.sc, it.id, kWaitNs);
                 }
                 if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-                    record(it, now_ns());
+                    const int64_t shown = now_ns();
+                    record(it, shown);
+                    vblank_lock_shown(static_cast<uint64_t>(it.queued_ns), static_cast<uint64_t>(shown));   // [latency] vblank_lock
                     done = true;
                     break;
                 }
@@ -132,7 +135,12 @@ struct PresentLog::Impl {
 };
 
 std::unique_ptr<PresentLog> PresentLog::create(Device& dev) {
-    if (!dev.features().present_wait || !config_get_bool("gfx", "present_log", true)) return nullptr;
+    if (!dev.features().present_wait || !config_get_bool("gfx", "present_log", true)) {
+        vblank_lock_no_waiter(!config_get_bool("gfx", "present_log", true) ? "needs [gfx] present_log = true"
+                              : extras::framegen_requested()                ? "frame generation is on"
+                                                                            : "the driver has no VK_KHR_present_wait");
+        return nullptr;
+    }
     return std::unique_ptr<PresentLog>(new PresentLog(dev));
 }
 
@@ -197,6 +205,7 @@ void PresentLog::swapchain_going(VkSwapchainKHR sc) {
     }
     std::lock_guard<std::mutex> wl(s.wait_mu);   // the waiter is out of any wait on it
     s.last_id = 0;                               // a new swapchain starts its ids again
+    vblank_lock_reset();
     s.last_sc = VK_NULL_HANDLE;
 }
 
