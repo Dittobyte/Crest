@@ -33,6 +33,19 @@ inline int nx_os_strnicmp(const char* a, const char* b, size_t n) { return strnc
 inline int nx_os_wcsicmp(const wchar_t* a, const wchar_t* b) { return wcscasecmp(a, b); }
 #endif
 
+#if defined(_WIN32)
+inline bool nx_os_is_regular_file(const char* path) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    return GetFileAttributesExA(path, GetFileExInfoStandard, &a) && !(a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+#else
+bool nx_os_is_regular_file(const char* path);
+// Sample the page at each stride in a mapped range. Returns false if the range could not be sampled.
+bool nx_os_sample_resident_pages(uintptr_t base, size_t stride, size_t count, uint8_t* resident);
+// Sum RSS for mappings wholly outside the given range.
+bool nx_os_rss_outside_range(uintptr_t base, size_t size, uint64_t& rss_bytes);
+#endif
+
 // ---- single-consumer address wait (the NVN recording queue) -------------------------------------------------------------------------
 // Publish before waking. Wait may return early, so the caller rechecks the full value and its stop flag on return.
 #if defined(_WIN32)

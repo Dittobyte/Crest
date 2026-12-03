@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Vulkan device layer: GPU choice (default discrete, override honoured), image-format checks before creation, validation as an
 // oracle (it really reports), buffers and one-shot submits, leak-free create/destroy.
+#if !defined(_WIN32)
+#include "test_platform.h"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -36,8 +40,13 @@ bool has_type(const Device& d, int type) {
 
 struct EnvOverride {
     std::string name;
+#if defined(_WIN32)
     EnvOverride(const char* n, const char* v) : name(n) { _putenv_s(n, v); }
     ~EnvOverride() { _putenv_s(name.c_str(), ""); }
+#else
+    EnvOverride(const char* n, const char* v) : name(n) { NXTEST_SETENV(n, v); }
+    ~EnvOverride() { NXTEST_SETENV(name.c_str(), ""); }
+#endif
 };
 
 }  // namespace

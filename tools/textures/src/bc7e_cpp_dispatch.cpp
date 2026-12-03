@@ -7,13 +7,18 @@
 #endif
 #include "bc7e_cpp.h"
 
+#if defined(_WIN32)
 #include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
 #include <stdlib.h>
 
 namespace bc7e_cpp {
 namespace {
 
 bool cpu_has_avx2_fma() {
+#if defined(_WIN32)
     int r[4];
     __cpuid(r, 0);
     if (r[0] < 7) return false;
@@ -22,6 +27,17 @@ bool cpu_has_avx2_fma() {
     if (!(fma && osxsave && avx) || (_xgetbv(0) & 6) != 6) return false;   // the OS saves the YMM state
     __cpuidex(r, 7, 0);
     return (r[1] >> 5) & 1;
+#else
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid_count(1, 0, &eax, &ebx, &ecx, &edx)) return false;
+    constexpr unsigned required = bit_FMA | bit_OSXSAVE | bit_AVX;
+    if ((ecx & required) != required) return false;
+    unsigned xcr0_lo, xcr0_hi;
+    // XGETBV is safe after the OSXSAVE check. Keep the dispatcher itself at baseline x86-64.
+    __asm__ volatile ("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 6) != 6) return false;   // the OS saves the XMM and YMM state
+    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_AVX2);
+#endif
 }
 
 bool use_avx2() {

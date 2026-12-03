@@ -185,6 +185,9 @@ Gameplay frame rate, the frame limiter, low latency and how frames are queued.
 
 The window, the swapchain, the overlay, HDR and the colour controls. Several of these sections are written to `controls.ini` by the menus.
 
+On native Linux, `[hdr] mode = auto` uses SDL's window HDR properties (with Wayland colour management). If SDL does not report HDR,
+such as on X11, automatic output stays in SDR.
+
 | Section | Key | Kind | Default | Environment variable | Read by | Meaning |
 |---|---|---|---|---|---|---|
 | `boot` | `gfx` | Setting | `window` (`headless` when `[gfx] headless` is set) | `NXRT_BOOT_GFX` | `game-build/src/mpr_main.cpp` | `window`, `headless` or `none`. |
@@ -216,6 +219,10 @@ The window, the swapchain, the overlay, HDR and the colour controls. Several of 
 ## Upscaling and frame generation
 
 DLSS, FSR, XeSS and the built-in TAAU, and frame generation.
+
+On native Linux, `[dlss] upscaler = dlss`, `xess`, `fsr3` or `auto` falls back to `taau`. The built-in `bilinear`, FSR 1 and NIS
+are unchanged. Vendor temporal `[upscale] mode` values fall back to `off`. Vendor upscalers and `[dlss] frame_gen` are not available
+until L11.
 
 | Section | Key | Kind | Default | Environment variable | Read by | Meaning |
 |---|---|---|---|---|---|---|
@@ -575,6 +582,8 @@ While a sink is active, a line `sink <name>: queue avg A ms (min..max ms), under
 ## Input and play mode
 
 Mouse, Joy-Con 2 mouse emulation and the play-mode window.
+
+On native Linux, RenHDrum haptics are not available (L11). Controllers use the existing SDL rumble path when `[pad] rumble` is on.
 
 | Section | Key | Kind | Default | Environment variable | Read by | Meaning |
 |---|---|---|---|---|---|---|

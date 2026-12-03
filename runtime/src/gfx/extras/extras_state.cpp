@@ -26,6 +26,16 @@ bool temporal_mode(UpscaleMode m) { return m == UpscaleMode::Fsr3 || m == Upscal
 // The mode that runs: a game that upscales its own scene (game::Info::own_upscaler) takes no temporal [upscale] mode on top of it (the
 // settings keep the word, so the file is written back unchanged). Logged once per mode.
 UpscaleMode effective_mode(UpscaleMode m) {
+#if !defined(_WIN32)
+    if (temporal_mode(m)) {
+        static const bool logged = [] {
+            NXLOG_W("extras", "Temporal [upscale] modes not available on Linux (L11); leaving the game's scene unmodified");
+            return true;
+        }();
+        (void)logged;
+        return UpscaleMode::Off;
+    }
+#endif
     if (!temporal_mode(m) || !game::info().own_upscaler) return m;
     static std::atomic<int> logged{-1};
     if (logged.exchange(static_cast<int>(m)) != static_cast<int>(m))

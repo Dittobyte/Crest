@@ -30,8 +30,10 @@
 // deadlocking against a worker that is inside send_packet(): the wait happens with g_host_mu released.
 #include "nxrt/haptic.h"
 
+#if defined(_WIN32)
 // Before SDL, the way the rest of the runtime does it: SDL's Windows headers otherwise pull in their own view of the API.
 #include <windows.h>
+#endif
 
 #include <SDL3/SDL.h>
 
@@ -52,9 +54,11 @@ namespace {
 
 constexpr const char* kTag = "haptic";
 
+#if defined(_WIN32)
 // The library's own constants (renhdrum.h v0.3.0). The header is not vendored: these are the ABI-stable parts we call, and
 // renhdrum_version() is checked against kExpectedVersion before anything is created.
 constexpr uint32_t kExpectedVersion = 0x000300;
+#endif
 constexpr int64_t kStaleUs = 250000;                 // silence watchdog: no new value for this long -> neutral sample
 constexpr uint64_t kEnumPeriodNs = 2000000000ull;    // the DualSense audio endpoint takes 1-2 s to appear after the cable
 constexpr int kSendFailuresBeforeFallback = 3;       // SDL refusing the packets this many times drops back to the rumble
@@ -84,10 +88,14 @@ struct RenEngine;
 struct RenDsDsp;
 
 struct Api {
+#if defined(_WIN32)
     bool tried = false;
+#endif
     bool ok = false;
+#if defined(_WIN32)
     HMODULE dll = nullptr;
     uint32_t (*version)() = nullptr;
+#endif
     int32_t (*settings_default)(RenSettings*) = nullptr;
     RenEngine* (*engine_create)(bool, bool) = nullptr;
     void (*engine_destroy)(RenEngine*) = nullptr;
@@ -106,6 +114,7 @@ Api& api() {
     return a;
 }
 
+#if defined(_WIN32)
 template <typename T>
 bool bind(HMODULE dll, const char* name, T* out) {
     *out = reinterpret_cast<T>(GetProcAddress(dll, name));
@@ -195,6 +204,15 @@ bool load_api() {
     a.ok = ok;
     return ok;
 }
+#else
+bool load_api() {
+    static const bool unavailable = [] {
+        NXLOG_I(kTag, "RenHDrum haptics not available on Linux (L11); using standard SDL rumble");
+        return false;
+    }();
+    return unavailable;
+}
+#endif
 
 // ---- state ---------------------------------------------------------------------------------------------------------------------------
 

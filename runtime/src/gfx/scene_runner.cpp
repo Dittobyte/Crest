@@ -15,6 +15,10 @@
 
 namespace nxrt::gfx {
 
+#if !defined(_WIN32)
+void wait_screenshot_writes();
+#endif
+
 SceneRunResult run_scene(const SceneRunDesc& desc) {
     // Environment switches for automated runs (also ini keys): [gfx] headless / NXRT_GFX_HEADLESS=1 runs offscreen without a
     // window; [gfx] screenshot / NXRT_GFX_SCREENSHOT=<file.png> captures [gfx] screenshot_frame (default 60).
@@ -157,6 +161,10 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         res.input_to_submit_max_ms = lat_max;
         res.pacing = limiter.stats();
         res.renderer = rend->stats();
+#if !defined(_WIN32)
+        // The demo and scene tests read the PNG or exit as soon as run_scene returns.
+        if (res.renderer.screenshots && !d.screenshot_path.empty()) wait_screenshot_writes();
+#endif
         res.validation = dev->validation_stats();
         res.wall_seconds = static_cast<double>(t1 - t0) * 1e-9;
         overlay.reset();

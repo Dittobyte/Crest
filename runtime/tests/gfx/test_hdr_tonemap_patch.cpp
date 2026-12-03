@@ -13,6 +13,9 @@
 
 #include "test_framework.h"
 #include "project_root.h"
+#if !defined(_WIN32)
+#include "spirv_test_tool.h"
+#endif
 
 #include "extras/hdr_tonemap_patch.h"
 
@@ -25,7 +28,11 @@ namespace hdr = nxrt::extras;
 
 const fs::path kSpvDir = nxtest::project_path("work/shader_cache/spirv");
 const fs::path kTonemapPath = kSpvDir / "e728113b14f3564a.spv";
+#if defined(_WIN32)
 const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+const std::string kSpirvVal = nxtest::find_spirv_val();
+#endif
 
 constexpr uint32_t kOpExtInst = 12, kOpFMul = 133, kOpStore = 62, kOpImageSampleImplicitLod = 87;
 constexpr uint32_t kGlslFMax = 40;
@@ -170,12 +177,20 @@ NXTEST(spirv_val_accepts_patched_output) {
         CHECK(false);
         return;
     }
+#if defined(_WIN32)
     const char* temp = std::getenv("TEMP");
     const fs::path tmp = std::string(temp ? temp : ".") + "\\nxrt_hdr_tm.spv";
+#else
+    const fs::path tmp = "nxrt_hdr_tm.spv";
+#endif
     CHECK(write_words(tmp, out));
+#if defined(_WIN32)
     // cmd.exe strips the outermost pair of quotes when the line starts with one, so the whole line is wrapped in an extra pair.
     const std::string cmd = std::string("\"\"") + kSpirvVal + "\" --target-env vulkan1.3 \"" + tmp.string() + "\"\"";
     const int rc = std::system(cmd.c_str());
+#else
+    const int rc = nxtest::run_spirv_val(kSpirvVal, tmp.string());
+#endif
     printf("hdr_tonemap_patch: spirv-val exit code %d\n", rc);
     CHECK_EQ(rc, 0);
     fs::remove(tmp, ec);

@@ -12,6 +12,9 @@
 #include <vector>
 
 #include "nvn_tess_gen.h"
+#if !defined(_WIN32)
+#include "spirv_test_tool.h"
+#endif
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_tess_gen)
 
@@ -21,8 +24,12 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string spirv_val() {
+#if defined(_WIN32)
     if (const char* e = std::getenv("NXRT_SPIRV_VAL"); e && *e) return e;
     return "spirv-val";   // from PATH (Vulkan SDK)
+#else
+    return nxtest::find_spirv_val();
+#endif
 }
 
 int run_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
@@ -32,8 +39,12 @@ int run_val(const std::vector<uint32_t>& w, const std::string& tag, std::string&
         f.write(reinterpret_cast<const char*>(w.data()), std::streamsize(w.size() * 4));
         if (!f) return -1;
     }
+#if defined(_WIN32)
     const std::string cmd = "\"\"" + spirv_val() + "\" --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1\"";
     const int rc = std::system(cmd.c_str());
+#else
+    const int rc = nxtest::run_spirv_val(spirv_val(), spv, txt.c_str());
+#endif
     std::ifstream f(txt);
     log.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     if (log.size() > 600) log.resize(600);

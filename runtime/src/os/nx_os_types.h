@@ -76,7 +76,7 @@ typedef uint16_t ATOM;
 typedef uint32_t COLORREF;
 typedef uint32_t LCID;
 typedef uint16_t LANGID;
-#define SUBLANGID(id) ((WORD)(id))
+#define SUBLANGID(id) ((WORD)(id) >> 10)   // Win32: the high 6 bits (the imported shim returned the whole id)
 #define MAKELANGID(p, s) ((WORD)(((WORD)(s) << 10) | (WORD)(p)))
 typedef int BOOL;
 typedef BOOL* PBOOL;

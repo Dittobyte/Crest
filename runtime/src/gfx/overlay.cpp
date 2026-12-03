@@ -3,6 +3,11 @@
 #include "nxrt/overlay.h"
 
 #include <windows.h>
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#include <iterator>
+#include <string_view>
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -599,7 +604,11 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         std::string lang = config_get_str("gfx", "ui_language", "auto");
         const bool wants_cjk = !(lang.empty() || lang == "auto" || lang == "en" || lang == "en-US") || !font.empty();
         std::string chosen;
+#if !defined(_WIN32)
+        ImFontConfig font_config;
+#endif
         if (wants_cjk) {
+#if defined(_WIN32)
             const auto exists = [](const std::string& p) {
                 WIN32_FILE_ATTRIBUTE_DATA a;
                 return p.size() < MAX_PATH && GetFileAttributesExA(p.c_str(), GetFileExInfoStandard, &a) &&
@@ -626,8 +635,47 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
                 for (const char* c : kSystem)
                     if (exists(c)) { chosen = c; break; }
             }
+#else
+            if (!font.empty() && nx_os_is_regular_file(font.c_str())) chosen = font;
+            if (chosen.empty()) {
+                std::error_code ec;
+                const auto exe = nx_os_executable_path(ec);
+                if (!ec) {
+                    for (const char* c : {"fonts/ui.ttf", "fonts/font.ttf"}) {
+                        const auto path = exe.parent_path() / c;
+                        if (nx_os_is_regular_file(path.c_str())) { chosen = path.string(); break; }
+                    }
+                }
+            }
+            if (chosen.empty()) {
+                const char* face = "SC";
+                if (lang.starts_with("ja")) face = "JP";
+                else if (lang.starts_with("ko")) face = "KR";
+                else if (lang.starts_with("zh-TW") || lang.starts_with("zh-Hant")) face = "TC";
+                else if (lang.starts_with("zh-HK")) face = "HK";
+                for (const char* dir : {"/usr/share/fonts/noto-cjk/", "/usr/share/fonts/opentype/noto/", "/usr/share/fonts/google-noto-cjk/"}) {
+                    for (const char* ext : {".otf", ".ttf", ".ttc"}) {
+                        const std::string path = std::string(dir) + "NotoSansCJK" + face + "-Regular" + ext;
+                        if (nx_os_is_regular_file(path.c_str())) { chosen = path; break; }
+                    }
+                    if (!chosen.empty()) break;
+                    const std::string collection = std::string(dir) + "NotoSansCJK-Regular.ttc";
+                    if (nx_os_is_regular_file(collection.c_str())) {
+                        // The collection lists the proportional faces in this order before the mono faces.
+                        const std::string_view faces[] = {"JP", "KR", "SC", "TC", "HK"};
+                        font_config.FontNo = static_cast<ImU32>(std::find(std::begin(faces), std::end(faces), face) - std::begin(faces));
+                        chosen = collection;
+                        break;
+                    }
+                }
+            }
+#endif
         }
+#if defined(_WIN32)
         if (!chosen.empty() && io.Fonts->AddFontFromFileTTF(chosen.c_str(), 0.0f))
+#else
+        if (!chosen.empty() && io.Fonts->AddFontFromFileTTF(chosen.c_str(), 0.0f, &font_config))
+#endif
             NXLOG_I(kTag, "UI font: %s ([gfx] ui_language %s)", chosen.c_str(), lang.c_str());
         else {
             if (wants_cjk) NXLOG_W(kTag, "no CJK font found ([gfx] ui_font '%s'): using the built-in default", font.c_str());

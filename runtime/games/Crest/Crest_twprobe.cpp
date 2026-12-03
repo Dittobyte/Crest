@@ -60,6 +60,7 @@ struct Obj {
 };
 
 
+#if defined(_WIN32)
 // Watch mode ([fefw] tw_probe_watch = 1): the TextBox whose display-string buffer ([TextBox+0x148]) changes its character count
 // (+0x98, what the text draw's instance count is) most often is the dialogue line; then its page is made read-only every 30 ms and each
 // write to the count is recorded by a vectored handler: the host instruction, the guest function being run (ctx->fn) and x30.
@@ -224,6 +225,8 @@ void watch_from_draw(double at_s) {
     NXLOG_I(kTag, "watch: %d writes", g_nhits.load());
 }
 
+#endif
+
 void probe(uint64_t base, double at_s, double dur_ms, std::vector<uint64_t> kVtables) {
     const double t0 = now_ms();
     while (now_ms() - t0 < at_s * 1000.0) Sleep(20);
@@ -253,12 +256,14 @@ void probe(uint64_t base, double at_s, double dur_ms, std::vector<uint64_t> kVta
     NXLOG_I(kTag, "heap scanned (%.0f MiB in %.0f ms): %zu objects", static_cast<double>(scanned) / 1048576.0, now_ms() - t0 - at_s * 1000.0,
             objs.size());
     if (objs.size() > 4000) objs.resize(4000);
+#if defined(_WIN32)
     if (config_get_int("fefw", "tw_probe_watch", 0) == 1) {
         std::vector<uint64_t> boxes;
         for (const Obj& o : objs) if (o.vt == 0x1fc9990) boxes.push_back(o.addr);
         watch(base, boxes);
         return;
     }
+#endif
     std::set<uint64_t> seen;
     const size_t parents = objs.size();
     for (size_t k = 0; k < parents; ++k) {   // one level down: what the objects point to in the heap (0x100 bytes each)
@@ -266,7 +271,11 @@ void probe(uint64_t base, double at_s, double dur_ms, std::vector<uint64_t> kVta
         for (size_t i = 1; i < kObjBytes / 8; ++i) {
             const uint64_t v = q[i];
             if (v < lo || v >= hi || (v & 7) || !seen.insert(v).second) continue;
+#if defined(_WIN32)
             auto it = std::upper_bound(regions.begin(), regions.end(), std::make_pair(v, ~0ull));
+#else
+            auto it = std::upper_bound(regions.begin(), regions.end(), std::pair<uint64_t, uint64_t>{v, UINT64_MAX});
+#endif
             if (it == regions.begin() || v + 0x400 > std::prev(it)->second || v < std::prev(it)->first) continue;
             objs.push_back({v, objs[k].addr + i * 8, 0x400 / 4, k, {}, {}, {}, {}, {}, {}, {}});
         }
@@ -463,6 +472,18 @@ void twprobe_start(uint64_t base) {
     }
     const double at = config_get_double("fefw", "tw_probe", 0.0);
     if (!(at > 0)) return;
+#if !defined(_WIN32)
+    // L11: the page watch needs trap-flag write-back and single-step delivery.
+    const int64_t watch_mode = config_get_int("fefw", "tw_probe_watch", 0);
+    if (watch_mode == 1 || watch_mode == 2) {
+        static const bool noted = [] {
+            NXLOG_W(kTag, "typewriter write watch is not available on Linux (L11)");
+            return true;
+        }();
+        (void)noted;
+        return;
+    }
+#endif
     const double ms = config_get_double("fefw", "tw_probe_ms", 4000.0);
     std::vector<uint64_t> vts;
     const std::string list = config_get_str("fefw", "tw_probe_vt", "0x1fc9990,0x213d4f8");   // nn::ui2d::TextBox, ui::control::TextBoxEx
@@ -472,8 +493,12 @@ void twprobe_start(uint64_t base) {
         vts.push_back(std::strtoull(list.substr(i, j - i).c_str(), nullptr, 16));
         i = j + 1;
     }
+#if defined(_WIN32)
     if (config_get_int("fefw", "tw_probe_watch", 0) == 2) std::thread(watch_from_draw, at).detach();
     else std::thread(probe, base, at, ms, vts).detach();
+#else
+    std::thread(probe, base, at, ms, vts).detach();
+#endif
     NXLOG_I(kTag, "typewriter probe at %.1f s for %.0f ms", at, ms);
 }
 

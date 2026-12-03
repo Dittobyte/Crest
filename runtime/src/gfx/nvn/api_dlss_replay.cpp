@@ -443,6 +443,9 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
                                   : u == Upscaler::Xess ? extras::temporal_xess(&device())
                                                         : extras::temporal_dlss(&device(), e.net->method == 2);
     extras::Taau* t = extras::Taau::get(device());
+#if !defined(_WIN32)
+    if (!be && why) *why = "Vendor upscaling is not available on Linux (L11)";
+#endif
     if (!be || !t) return false;
     if (!ensure(n.sdk[0], in, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss sdk colour") || !ensure(n.sdk[1], in, VK_FORMAT_R32_SFLOAT, "dlss sdk depth") ||
         !ensure(n.sdk[2], in, VK_FORMAT_R16G16_SFLOAT, "dlss sdk motion") || !ensure(n.sdk[3], out, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss sdk output"))
@@ -560,6 +563,15 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
           : extras::temporal_xess_ready()   ? Upscaler::Xess
           : extras::temporal_ffx_available() ? Upscaler::Fsr3
                                             : Upscaler::Taau;
+#if !defined(_WIN32)
+    if (chosen == Upscaler::Auto && u == Upscaler::Taau) {
+        static const bool logged = [] {
+            NXLOG_W(kTag, "[dlss] upscaler = auto: vendor upscalers not available on Linux (L11); using taau");
+            return true;
+        }();
+        (void)logged;
+    }
+#endif
     if (!n.logged) {
         n.logged = true;
         log_first(*e, c, ro, u);
@@ -666,6 +678,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             feed_framegen(f, n, prep, in_img, out_img, tf.jitter, sdk_reset, tf.depth_inverted, true);   // FSR 3, DLSS, XeSS: out_img is the evaluated picture
             return;
         }
+#if defined(_WIN32)
         static bool told[6] = {};   // once per upscaler: a menu can switch to another one that cannot run either
         if (!told[static_cast<int>(u)] && !(why && why[0])) {   // a per-frame failure is logged by the backend, with its retry
             told[static_cast<int>(u)] = true;
@@ -679,6 +692,9 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             else std::snprintf(msg, sizeof(msg), "%s could not run (its DLLs, or Streamline not started)", upscaler_name(u));
             render_status::set_fallback(true, msg);
         }
+#else
+        render_status::set_fallback(true, why);
+#endif
         u = Upscaler::Taau;   // what runs from here on, for the log lines below
     }
 

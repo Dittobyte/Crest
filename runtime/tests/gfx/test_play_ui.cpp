@@ -4,6 +4,12 @@
 #include "test_framework.h"
 
 #include <windows.h>
+#if !defined(_WIN32)
+#include <cerrno>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -188,6 +194,7 @@ NXTEST_CHILD(play_ui_300_bindings) {
 }
 
 NXTEST(bindings_empty_and_300_each_in_fresh_process) {
+#if defined(_WIN32)
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     const char* kids[] = {"play_ui_empty_bindings", "play_ui_300_bindings"};
@@ -197,6 +204,25 @@ NXTEST(bindings_empty_and_300_each_in_fresh_process) {
         const int rc = std::system(cmd.c_str());
         CHECK_MSG(rc == 0, std::string("child ") + k + " returned " + std::to_string(rc));
     }
+#else
+    char exe[] = "/proc/self/exe";
+    char child[] = "--child";
+    char kids[][32] = {"play_ui_empty_bindings", "play_ui_300_bindings"};
+    for (auto& k : kids) {
+        char* argv[] = {exe, child, k, nullptr};
+        pid_t pid;
+        const int rc = posix_spawn(&pid, exe, nullptr, nullptr, argv, environ);
+        CHECK_MSG(rc == 0, std::string("could not spawn ") + k + ": " + std::strerror(rc));
+        if (rc != 0) continue;
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        CHECK_MSG(waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  std::string("child ") + k + " status " + std::to_string(status));
+    }
+#endif
 }
 
 NXTEST(status_values_draw) {

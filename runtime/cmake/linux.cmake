@@ -24,8 +24,16 @@ set(NXRT_LINUX_EXCLUDES
     "src/services/audio_xaudio2.cpp"        # XAudio2 sink; Linux: the SDL3 sink (L7)
     "tests/test_svc_xaudio2.cpp"             # tests the Windows XAudio2 implementation directly
     "src/services/audio_devices.cpp"        # WASAPI device list; Linux: SDL3 (L7)
+    "src/gfx/extras/win_display.cpp"         # DXGI display query; Linux: SDL3 window HDR properties
     # until a step brings it back
     "src/mem/unmapped.cpp"                  # needs an x86-64 CONTEXT with write-back and single step (L3: stays out, unmapped_access = crash)
+    "src/gfx/extras/temporal_dlss.cpp"       # vendor DLLs; Linux: not available (L11)
+    "src/gfx/extras/temporal_xess.cpp"       # vendor DLLs; Linux: not available (L11)
+    "src/gfx/extras/temporal_ffx.cpp"        # vendor DLLs; Linux: not available (L11)
+    "src/gfx/extras/ffx_files.cpp"           # vendor DLLs; Linux: not available (L11)
+    "src/gfx/extras/framegen.cpp"            # vendor DLLs; Linux: not available (L11)
+    "src/gfx/extras/framegen_ffx.cpp"        # vendor DLLs; Linux: not available (L11)
+    "src/gfx/nvn/nvn_framegen.cpp"           # vendor DLLs; Linux: not available (L11)
 )
 
 # Removes the excluded sources from the list variable `var`.
@@ -72,12 +80,21 @@ endfunction()
 set(NXRT_LINUX_PENDING_TESTS
     memory              # L3 (heap commit and protection on the shim)
     svc_memory          # L3 (MapPhysicalMemory alias range)
-    svc_common          # L4 (needs the Crest game module registered; core-only configure has none)
     kernel_starvation   # L6 (affinity and priority on Linux)
 )
 cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}" CALL nxrt_linux_label_pending)
 function(nxrt_linux_label_pending)
-    foreach(t ${NXRT_LINUX_PENDING_TESTS})
+    # The language tests (svc_am, svc_settings, svc_common) expect an en-US host, as the Windows runners are; the host locale decides
+    # the console language (os_posix_process.cpp GetUserDefaultUILanguage), so every test group runs with a fixed C locale.
+    get_property(_all DIRECTORY "${PROJECT_SOURCE_DIR}" PROPERTY TESTS)
+    foreach(t ${_all})
+        set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT "LC_ALL=C.UTF-8")
+    endforeach()
+    set(_pending ${NXRT_LINUX_PENDING_TESTS})
+    if(NOT NXRT_TEST_GAME)
+        list(APPEND _pending svc_common)   # needs a registered game module (title language mask); the core-only configure has none
+    endif()
+    foreach(t ${_pending})
         if(TEST ${t})
             set_tests_properties(${t} PROPERTIES LABELS linux_pending)
         endif()

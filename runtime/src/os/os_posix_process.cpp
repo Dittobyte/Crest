@@ -156,24 +156,43 @@ BOOL ShellExecuteExA(SHELLEXECUTEINFOA* info) {
 }
 
 LANGID GetUserDefaultUILanguage(void) {
-    // Derive the UI language from the process locale.
+    // The UI language from the process locale (LC_ALL, then LC_MESSAGES, then LANG, as Wine reads them), with the region as the
+    // Windows sublanguage: Crest picks American or British English, Canadian French, Latin American Spanish and so on from it
+    // (services/common.cpp windows_language). "C" / "POSIX" / unset is Windows' default, en-US.
     const char* lang = getenv("LC_ALL");
     if (!lang || !*lang) lang = getenv("LC_MESSAGES");
     if (!lang || !*lang) lang = getenv("LANG");
-    if (!lang) return MAKELANGID(LANG_ENGLISH, 0);
-    const auto starts = [&](const char* p) { return std::strncmp(lang, p, std::strlen(p)) == 0; };
-    if (starts("ja")) return MAKELANGID(LANG_JAPANESE, 0);
-    if (starts("fr")) return MAKELANGID(LANG_FRENCH, 0);
-    if (starts("de")) return MAKELANGID(LANG_GERMAN, 0);
-    if (starts("it")) return MAKELANGID(LANG_ITALIAN, 0);
-    if (starts("es")) return MAKELANGID(LANG_SPANISH, 0);
-    if (starts("ko")) return MAKELANGID(LANG_KOREAN, 0);
-    if (starts("zh")) return MAKELANGID(LANG_CHINESE, 0);
-    if (starts("pt")) return MAKELANGID(LANG_PORTUGUESE, 0);
-    if (starts("ru")) return MAKELANGID(LANG_RUSSIAN, 0);
-    if (starts("nl")) return MAKELANGID(LANG_DUTCH, 0);
-    if (starts("pl")) return MAKELANGID(LANG_POLISH, 0);
-    return MAKELANGID(LANG_ENGLISH, 0);
+    if (!lang || !*lang || std::strcmp(lang, "C") == 0 || std::strncmp(lang, "C.", 2) == 0 || std::strcmp(lang, "POSIX") == 0)
+        return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    char ll[3] = {}, cc[3] = {};   // language and territory of ll[_CC][.charset][@modifier]
+    for (int i = 0; i < 2 && lang[i] && lang[i] != '_' && lang[i] != '.' && lang[i] != '@'; i++) ll[i] = lang[i];
+    if (const char* u = std::strchr(lang, '_')) {
+        for (int i = 0; i < 2 && u[1 + i] && u[1 + i] != '.' && u[1 + i] != '@'; i++) cc[i] = u[1 + i];
+    }
+    const auto is = [](const char* a, const char* b) { return std::strcmp(a, b) == 0; };
+    if (is(ll, "en")) {
+        if (is(cc, "GB") || is(cc, "IE")) return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_UK);
+        if (is(cc, "AU") || is(cc, "NZ")) return MAKELANGID(LANG_ENGLISH, 0x03);   // SUBLANG_ENGLISH_AUS
+        if (is(cc, "CA")) return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_CAN);
+        return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    }
+    if (is(ll, "ja")) return MAKELANGID(LANG_JAPANESE, 0x01);
+    if (is(ll, "fr")) return MAKELANGID(LANG_FRENCH, is(cc, "CA") ? SUBLANG_FRENCH_CANADIAN : 0x01);
+    if (is(ll, "de")) return MAKELANGID(LANG_GERMAN, 0x01);
+    if (is(ll, "it")) return MAKELANGID(LANG_ITALIAN, 0x01);
+    if (is(ll, "es")) return MAKELANGID(LANG_SPANISH, is(cc, "ES") || !*cc ? SUBLANG_SPANISH_MODERN : SUBLANG_SPANISH_MEXICAN);
+    if (is(ll, "ko")) return MAKELANGID(LANG_KOREAN, 0x01);
+    if (is(ll, "zh")) {
+        if (is(cc, "TW")) return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL);
+        if (is(cc, "HK")) return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_HONGKONG);
+        if (is(cc, "MO")) return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_MACAU);
+        return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED);
+    }
+    if (is(ll, "pt")) return MAKELANGID(LANG_PORTUGUESE, is(cc, "BR") ? SUBLANG_PORTUGUESE_BRAZILIAN : 0x02);   // 0x02: SUBLANG_PORTUGUESE
+    if (is(ll, "ru")) return MAKELANGID(LANG_RUSSIAN, 0x01);
+    if (is(ll, "nl")) return MAKELANGID(LANG_DUTCH, 0x01);
+    if (is(ll, "pl")) return MAKELANGID(LANG_POLISH, 0x01);
+    return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
 }
 
 LANGID GetUserDefaultLangID(void) { return GetUserDefaultUILanguage(); }
