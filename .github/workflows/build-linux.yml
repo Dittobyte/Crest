@@ -1,0 +1,34 @@
+# Native Linux build of the runtime (docs/LINUX_NATIVE_PLAN.md): configure with NXRT_LINUX_NATIVE, build, run the test groups the
+# Linux build has so far. Opt-in work in progress: the Windows build (build-runtime.yml) is what players get.
+name: Build runtime (native Linux)
+
+on:
+  push:
+    branches: ['claude/**', 'master']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Clang 18, lld, Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 ninja-build
+          clang++-18 --version
+
+      - name: Configure (core runtime, no graphics, no game module)
+        run: >
+          cmake -S runtime -B build/linux-core -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_LINKER_TYPE=LLD
+          -DNXRT_LINUX_NATIVE=ON -DNXRT_BUILD_GFX=OFF -DNXRT_BUILD_GAMES=OFF
+
+      - name: Build
+        run: cmake --build build/linux-core -j 4
+
+      - name: Tests
+        run: ctest --test-dir build/linux-core --output-on-failure -j 2 -LE linux_pending

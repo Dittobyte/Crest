@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The native x86-64 Linux build (option NXRT_LINUX_NATIVE, docs/LINUX_NATIVE_PLAN.md). Included by CMakeLists.txt on Linux only; the
+# Windows configure never reads this file.
+# The platform branch, the POSIX defines, the shim's include path and TLS model follow Recompia's runtime/CMakeLists.txt (Dittobyte/Recompia
+# at cc422cb3, GPL-3.0-or-later; its Linux port by mishap, a2f42a19).
+
+# The POSIX shim (src/os/nx_os.h) stands in for the Win32 API. -Wno-deprecated-declarations covers the shim's deliberate use of
+# pthread_* primitives. glibc hides POSIX and BSD declarations behind feature-test macros, and -std=c++20 with extensions off defines
+# __STRICT_ANSI__, which turns them off: _GNU_SOURCE turns them on for the whole tree.
+add_compile_options(-Wno-unused-parameter -Wno-missing-field-initializers -Wno-deprecated-declarations)
+add_compile_definitions(NXRT_POSIX=1 NXRT_LINUX_NATIVE=1 _GNU_SOURCE=1)
+# lld: the Windows sources name their import libraries with #pragma comment(lib, ...), which clang turns into ELF .deplibs entries that
+# only lld reads; --no-dependent-libraries (below) makes it ignore them.
+set(CMAKE_LINKER_TYPE LLD)
+
+# Sources the Linux build leaves out (runtime/... paths relative to this folder). The list only shrinks: each entry names the step of
+# docs/LINUX_NATIVE_PLAN.md section 6 that takes it off, or why it stays off.
+set(NXRT_LINUX_EXCLUDES
+    # Windows-only by design
+    "src/os/sync.cpp"                       # unused guest-address sync table (plan 2.3); Windows keeps it
+    "tests/test_sync.cpp"                   # its test group
+    "src/media/movie_mf.cpp"                # Media Foundation; the AV1 path (movie_vdec) plays the movies
+    "tests/test_movie_mf.cpp"
+    "src/services/audio_xaudio2.cpp"        # XAudio2 sink; Linux: the SDL3 sink (L7)
+    "src/services/audio_devices.cpp"        # WASAPI device list; Linux: SDL3 (L7)
+)
+
+# Removes the excluded sources from the list variable `var`.
+function(nxrt_linux_filter var)
+    set(out "")
+    foreach(f ${${var}})
+        file(RELATIVE_PATH rel "${PROJECT_SOURCE_DIR}" "${f}")
+        if(NOT rel IN_LIST NXRT_LINUX_EXCLUDES)
+            list(APPEND out "${f}")
+        endif()
+    endforeach()
+    set(${var} "${out}" PARENT_SCOPE)
+endfunction()
+
+# The runtime library's Linux settings.
+function(nxrt_linux_target tgt)
+    # `<windows.h>` and the other Win32 SDK headers resolve to src/os/compat/, which forward to the shim. Only on this target, so the
+    # Windows build keeps the real SDK headers.
+    target_include_directories(${tgt} PUBLIC "${PROJECT_SOURCE_DIR}/src/os" "${PROJECT_SOURCE_DIR}/src/os/compat")
+    # The signal handler's thread-locals must be a plain thread-pointer access: the default global-dynamic model calls __tls_get_addr,
+    # which is not async-signal-safe. initial-exec is allowed in a shared object and resolves before main.
+    file(GLOB _shim_tls "${PROJECT_SOURCE_DIR}/src/os/os_posix.cpp" "${PROJECT_SOURCE_DIR}/src/os/os_posix_thread.cpp"
+                        "${PROJECT_SOURCE_DIR}/src/os/os_posix_seh.cpp")
+    set_source_files_properties(${_shim_tls} PROPERTIES COMPILE_OPTIONS "-ftls-model=initial-exec")
+    # dlopen/dlsym and pthreads: in libc on a current glibc; naming them keeps older ones working.
+    target_link_libraries(${tgt} PUBLIC ${CMAKE_DL_LIBS} pthread)
+    target_link_options(${tgt} PUBLIC "-Wl,--no-dependent-libraries")
+endfunction()
+
+# dav1d's build is Windows-only so far (win32 thread source, MSVC flags, NASM -f win64): off until step L5 gives it a POSIX C build.
+if(NOT DEFINED NXRT_DAV1D)
+    set(NXRT_DAV1D OFF CACHE BOOL "Build dav1d for AV1 movies (Linux: off until docs/LINUX_NATIVE_PLAN.md step L5)")
+endif()
