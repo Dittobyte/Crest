@@ -33,16 +33,20 @@ struct Image {
     uint64_t bias, base;
     std::string path, name;
     std::vector<Range> ranges;
-    std::vector<Entry> entries;
+    std::shared_ptr<const std::vector<Entry>> entries;
 };
 
 struct Snapshot {
     std::vector<Image> images;
     std::string path;
     size_t count = 0;
+    uint64_t adds = 0, subs = 0;
+    bool with_symbols = false;
+    const Snapshot* previous = nullptr;
 };
 
 std::atomic<const Snapshot*> g_snapshot{nullptr};
+static_assert(decltype(g_snapshot)::is_always_lock_free);
 
 std::string exe_name() {
     char path[4096];
@@ -57,6 +61,9 @@ std::string exe_name() {
 Snapshot snapshot_images() {
     Snapshot snap;
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* arg) {
+        auto& snap = *static_cast<Snapshot*>(arg);
+        snap.adds = info->dlpi_adds;
+        snap.subs = info->dlpi_subs;
         const bool main = !info->dlpi_name || !*info->dlpi_name;
         Image img{};
         img.bias = info->dlpi_addr;
@@ -70,7 +77,7 @@ Snapshot snapshot_images() {
             img.base = std::min(img.base, addr);
             img.ranges.push_back({addr, addr + ph.p_memsz, (ph.p_flags & PF_X) != 0});
         }
-        if (!img.ranges.empty()) static_cast<Snapshot*>(arg)->images.push_back(std::move(img));
+        if (!img.ranges.empty()) snap.images.push_back(std::move(img));
         return 0;
     }, &snap);
     return snap;
@@ -122,6 +129,7 @@ void read_symbols(Image& img, bool include_static) {
     if (count > UINT32_MAX || !file.contains(eh.e_shoff, count * sizeof(Elf64_Shdr))) return;
     std::vector<Elf64_Shdr> sections(count);
     if (!file.read(eh.e_shoff, sections.data(), sections.size() * sizeof(Elf64_Shdr))) return;
+    std::vector<Entry> found;
     for (const auto& tab : sections) {
         if ((tab.sh_type != SHT_DYNSYM && !(include_static && tab.sh_type == SHT_SYMTAB)) ||
             tab.sh_entsize != sizeof(Elf64_Sym) || tab.sh_size % sizeof(Elf64_Sym) || tab.sh_link >= sections.size() ||
@@ -141,16 +149,17 @@ void read_symbols(Image& img, bool include_static) {
                 continue;
             const char* name = names.data() + sym.st_name;
             const auto* end = static_cast<const char*>(std::memchr(name, 0, names.size() - sym.st_name));
-            if (end && end != name) img.entries.push_back({sym.st_value, sym.st_size, std::string(name, end)});
+            if (end && end != name) found.push_back({sym.st_value, sym.st_size, std::string(name, end)});
         }
     }
-    std::sort(img.entries.begin(), img.entries.end(), [](const Entry& a, const Entry& b) {
+    std::sort(found.begin(), found.end(), [](const Entry& a, const Entry& b) {
         if (a.value != b.value) return a.value < b.value;
         if (a.size != b.size) return a.size > b.size;
         return a.name < b.name;
     });
-    img.entries.erase(std::unique(img.entries.begin(), img.entries.end(),
-                      [](const Entry& a, const Entry& b) { return a.value == b.value; }), img.entries.end());
+    found.erase(std::unique(found.begin(), found.end(),
+                 [](const Entry& a, const Entry& b) { return a.value == b.value; }), found.end());
+    if (!found.empty()) img.entries = std::make_shared<const std::vector<Entry>>(std::move(found));
 }
 
 std::string display_name(const std::string& raw) {
@@ -159,34 +168,59 @@ std::string display_name(const std::string& raw) {
     return pretty ? std::string(pretty.get()) : raw;
 }
 
-Snapshot load_symbols() {
-    Snapshot snap = snapshot_images();
+void load_symbols(Snapshot& snap, const Snapshot* prior) {
     for (Image& img : snap.images) {
         // The executable's private symbols are the counterpart to its Windows linker map.
         // Shared libraries need only their dynamic symbols.
         const bool main = img.path == "/proc/self/exe";
-        read_symbols(img, main);
-        snap.count += img.entries.size();
-        if (main && !img.entries.empty()) snap.path = img.path;
+        if (main && prior && prior->with_symbols) {
+            for (const Image& old : prior->images)
+                if (old.path == img.path) img.entries = old.entries;   // the main executable cannot unload
+        } else {
+            read_symbols(img, main);
+        }
+        if (img.entries) {
+            snap.count += img.entries->size();
+            if (main) snap.path = img.path;
+        }
     }
-    return snap;
+    snap.with_symbols = true;
+}
+
+size_t refresh_symbols(bool full) {
+    for (;;) {
+        auto next = std::make_unique<Snapshot>(snapshot_images());
+        const Snapshot* prior = g_snapshot.load(std::memory_order_acquire);
+        for (;;) {
+            if (prior) {
+                // A concurrent refresh may already have published a newer loader state.
+                if (prior->adds > next->adds || prior->subs > next->subs) {
+                    if (full && !prior->with_symbols) break;   // retry the full load against that image list
+                    return prior->count;
+                }
+                if (prior->adds == next->adds && prior->subs == next->subs && (prior->with_symbols || !full))
+                    return prior->count;
+            }
+            if (!next->with_symbols && (full || (prior && prior->with_symbols))) load_symbols(*next, prior);
+            next->previous = prior;
+            if (g_snapshot.compare_exchange_weak(prior, next.get(), std::memory_order_acq_rel)) return next.release()->count;
+        }
+    }
 }
 
 }  // namespace
 
 void nx_os_symbols_snapshot() {
     if (g_snapshot.load(std::memory_order_acquire)) return;
-    // Keep published snapshots alive even during process shutdown, when the crash filter can still run.
-    static const auto* modules = new const Snapshot(snapshot_images());
-    const Snapshot* empty = nullptr;
-    g_snapshot.compare_exchange_strong(empty, modules, std::memory_order_release, std::memory_order_relaxed);
+    refresh_symbols(false);
 }
 
-size_t nx_os_symbols_load() {
-    static const auto* symbols = new const Snapshot(load_symbols());
-    g_snapshot.store(symbols, std::memory_order_release);
-    return symbols->count;
+// Only normal callers refresh. Published snapshots stay alive for lock-free lookups, including during shutdown.
+void nx_os_symbols_refresh() {
+    if (g_snapshot.load(std::memory_order_acquire)) refresh_symbols(false);
 }
+
+size_t nx_os_symbols_load() { return refresh_symbols(true); }
 
 size_t nx_os_symbols_count() {
     const auto* snap = g_snapshot.load(std::memory_order_acquire);
@@ -206,12 +240,13 @@ nxrt::SymbolInfo nx_os_symbols_lookup(uint64_t host_addr) {
             nxrt::SymbolInfo info;
             info.module = img.name;
             info.offset = host_addr - img.base;
-            if (!range.executable) return info;
+            if (!range.executable || !img.entries) return info;
 
             const uint64_t pc = host_addr - img.bias;
-            auto next = std::upper_bound(img.entries.begin(), img.entries.end(), pc,
+            const auto& entries = *img.entries;
+            auto next = std::upper_bound(entries.begin(), entries.end(), pc,
                                          [](uint64_t addr, const Entry& ent) { return addr < ent.value; });
-            if (next == img.entries.begin()) return info;
+            if (next == entries.begin()) return info;
             const Entry& ent = *--next;
             if (ent.value < range.begin - img.bias || pc - ent.value >= std::max(uint64_t{1}, ent.size)) return info;
             info.symbol = display_name(ent.name);

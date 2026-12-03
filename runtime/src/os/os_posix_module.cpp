@@ -26,8 +26,15 @@ ModuleObj* main_module() {
     pthread_mutex_lock(&g_mod_mu);
     if (!g_main_module) {
         g_main_module = new ModuleObj();
-        Dl_info info{};
-        if (dladdr(reinterpret_cast<void*>(&main_module), &info) && info.dli_fname) g_main_module->path = info.dli_fname;
+        // dladdr can return the relative invocation path, which stops working after chdir.
+        char path[4096];
+        const ssize_t len = readlink("/proc/self/exe", path, sizeof path);
+        if (len > 0 && static_cast<size_t>(len) < sizeof path) {
+            g_main_module->path.assign(path, static_cast<size_t>(len));
+        } else {
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<void*>(&main_module), &info) && info.dli_fname) g_main_module->path = info.dli_fname;
+        }
     }
     pthread_mutex_unlock(&g_mod_mu);
     return g_main_module;

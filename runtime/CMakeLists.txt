@@ -120,6 +120,13 @@ if(NXRT_BUILD_TESTS)
     # nxrt calls into the graphics shell (switch2.cpp: HDR metadata, tt_core.cpp: screenshot writes), so the tests link it when it is built
     target_link_libraries(nxrt_tests PRIVATE nxrt $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)
     target_compile_definitions(nxrt_tests PRIVATE NXRT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
+    if(NXRT_LINUX)
+        add_library(nxrt_test_mod_dep SHARED tests/fixture/linux_mods/dependency.c)
+        add_library(nxrt_test_mod SHARED tests/fixture/linux_mods/mod.c)
+        target_link_libraries(nxrt_test_mod PRIVATE nxrt_test_mod_dep)
+        add_dependencies(nxrt_tests nxrt_test_mod)
+        target_compile_definitions(nxrt_tests PRIVATE NXRT_TEST_LINUX_MOD="$<TARGET_FILE:nxrt_test_mod>")
+    endif()
     # A linker map next to the exe: the crash handler and the watchdog name host code from it. Keep host allocations low
     # (HIGHENTROPYVA:NO) so the guest ranges at 0x71_0000_0000 and up are free; a 64 MiB main stack.
     if(NOT NXRT_LINUX)

@@ -10,13 +10,12 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <time.h>
 
 #include <algorithm>
 #include <atomic>
-#include <string>
-#include <utility>
-#include <vector>
+
 
 using namespace nxos;
 
@@ -64,19 +63,175 @@ void DeleteCriticalSection(PCRITICAL_SECTION) {}
 // ==================================================================================================================
 namespace {
 
+// The shared mutex covers the first acquisition. Recursion and the mapping reference are local to the owner.
+struct NamedMutexObj final : MutexObj {
+    NamedMutexState* shared = nullptr;
+    NamedMutexObj* next_name = nullptr;
+    NamedMutexObj* next_owned = nullptr;
+
+    ~NamedMutexObj() override {
+        if (shared) munmap(shared, sizeof *shared);
+    }
+};
+
+pthread_mutex_t g_named_mu = PTHREAD_MUTEX_INITIALIZER;
+NamedMutexObj* g_named_mutexes = nullptr;
+
+NamedMutexObj* as_named(Obj* o) {
+    if (o->kind != Kind::Mutex || static_cast<MutexObj*>(o)->name.empty()) return nullptr;
+    return static_cast<NamedMutexObj*>(o);
+}
+
+struct OwnedNames {
+    pid_t pid = getpid();
+    NamedMutexObj* head = nullptr;
+
+    // A forked child can wait on an inherited handle, but does not inherit thread ownership.
+    void check_fork() {
+        const pid_t now = getpid();
+        if (pid == now) return;
+        pid = now;
+        while (head) {
+            NamedMutexObj* m = head;
+            head = m->next_owned;
+            release(m);   // only the child's copy of the mapping reference
+        }
+    }
+
+    ~OwnedNames() {
+        check_fork();
+        while (head) drop(&head, true);
+    }
+
+    void add(NamedMutexObj* m) {
+        retain(m);   // keep the robust futex mapped until the owner unlocks it
+        m->depth = 1;
+        m->next_owned = head;
+        head = m;
+    }
+
+    NamedMutexObj** find(NamedMutexObj* m) {
+        auto** slot = &head;
+        while (*slot && *slot != m) slot = &(*slot)->next_owned;
+        return slot;
+    }
+
+    void drop(NamedMutexObj** slot, bool abandoned) {
+        NamedMutexObj* m = *slot;
+        *slot = m->next_owned;
+        m->shared->abandoned = abandoned;
+        pthread_mutex_unlock(&m->shared->mutex);
+        release(m);
+    }
+};
+
+OwnedNames& owned_names() {
+    thread_local OwnedNames owned;
+    owned.check_fork();
+    return owned;
+}
+
+timespec named_deadline(DWORD ms) {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    t.tv_sec += ms / 1000;
+    t.tv_nsec += static_cast<long>(ms % 1000) * 1000000L;
+    if (t.tv_nsec >= 1000000000L) {
+        ++t.tv_sec;
+        t.tv_nsec -= 1000000000L;
+    }
+    return t;
+}
+
+DWORD take_named(NamedMutexObj* m, DWORD ms, const timespec& deadline) {
+    auto& owned = owned_names();
+    if (*owned.find(m)) {
+        ++m->depth;
+        return WAIT_OBJECT_0;
+    }
+    auto* mutex = &m->shared->mutex;
+    const int err = ms == 0 ? pthread_mutex_trylock(mutex) :
+                    ms == INFINITE ? pthread_mutex_lock(mutex) :
+                    pthread_mutex_clocklock(mutex, CLOCK_MONOTONIC, &deadline);
+    if (err == EBUSY || err == ETIMEDOUT) return WAIT_TIMEOUT;
+    if (err != 0 && err != EOWNERDEAD) {
+        SetLastError(ERROR_GEN_FAILURE);
+        return WAIT_FAILED;
+    }
+    if (err == EOWNERDEAD) pthread_mutex_consistent(mutex);
+    const bool abandoned = err == EOWNERDEAD || m->shared->abandoned;
+    m->shared->abandoned = false;
+    owned.add(m);
+    return abandoned ? WAIT_ABANDONED : WAIT_OBJECT_0;
+}
+
+bool release_named(NamedMutexObj* m, bool abandoned) {
+    auto& owned = owned_names();
+    auto** slot = owned.find(m);
+    if (!*slot) return false;
+    if (--m->depth == 0) owned.drop(slot, abandoned);
+    return true;
+}
+
+DWORD wait_with_named(Obj* const* objs, DWORD count, BOOL all, DWORD ms) {
+    const timespec deadline = ms != INFINITE ? named_deadline(ms) : timespec{};
+    if (count == 1) return take_named(as_named(objs[0]), ms, deadline);
+
+    // POSIX has no wait on several robust mutexes. Probe without blocking, undoing tentative ownership on wait-all.
+    for (;;) {
+        DWORD acquired[MAXIMUM_WAIT_OBJECTS]{};
+        DWORD first_abandoned = count;
+        DWORD i = 0;
+        for (; i < count; ++i) {
+            auto* m = as_named(objs[i]);
+            const DWORD r = m ? take_named(m, 0, deadline) : signaled_of(objs[i]) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+            if (r == WAIT_FAILED || (all && r == WAIT_TIMEOUT)) {
+                if (all) while (i != 0) {
+                    --i;
+                    if (auto* taken = as_named(objs[i])) release_named(taken, acquired[i] == WAIT_ABANDONED);
+                }
+                if (r == WAIT_FAILED) return r;
+                break;
+            }
+            if (!all && r != WAIT_TIMEOUT) {
+                if (!m) consume(objs[i]);
+                return r + i;
+            }
+            acquired[i] = r;
+            if (r == WAIT_ABANDONED && first_abandoned == count) first_abandoned = i;
+        }
+        if (all && i == count) {
+            for (DWORD j = 0; j < count; ++j)
+                if (!as_named(objs[j])) consume(objs[j]);
+            return first_abandoned == count ? WAIT_OBJECT_0 : WAIT_ABANDONED_0 + first_abandoned;
+        }
+        if (ms == 0) return WAIT_TIMEOUT;
+        const auto at_or_after = [](timespec a, timespec b) {
+            return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec >= b.tv_nsec);
+        };
+        if (ms != INFINITE && at_or_after(named_deadline(0), deadline)) return WAIT_TIMEOUT;
+        timespec wake = named_deadline(1);
+        if (ms != INFINITE && at_or_after(wake, deadline)) wake = deadline;
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake, nullptr);
+    }
+}
+
 DWORD wait_any(const HANDLE* handles, DWORD count, BOOL all, DWORD ms) {
     if (!handles || count == 0 || count > MAXIMUM_WAIT_OBJECTS) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return WAIT_FAILED;
     }
     Obj* objs[MAXIMUM_WAIT_OBJECTS];
+    bool named = false;
     for (DWORD i = 0; i < count; i++) {
         objs[i] = as_obj(handles[i]);
         if (!objs[i]) {
             SetLastError(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         }
+        named |= as_named(objs[i]) != nullptr;
     }
+    if (named) return wait_with_named(objs, count, all, ms);
 
     struct timespec dl{};
     const bool timed = ms != INFINITE;
@@ -167,30 +322,16 @@ BOOL ResetEvent(HANDLE h) {
     return TRUE;
 }
 
-// Named mutexes: kernel/sched.cpp picks a scheduler slot through one and tests for ERROR_ALREADY_EXISTS; fs_volume.cpp
-// opens and closes one around every save commit. A name stays in the list while a handle to it is open: the last
-// CloseHandle takes it out under the list's lock, so a later create never finds a deleted object (it used to, and
-// retained and returned freed memory from the second save commit on). Each name in the list also holds its claim in
-// os_posix_named.cpp, which is what other processes see; it is dropped (the fd closed) under the same lock, so a create
-// right after the last close claims afresh instead of meeting this process's old lock. Waiting and owning stay inside
-// one process: a second process gets ERROR_ALREADY_EXISTS but its own mutex object.
-namespace {
-pthread_mutex_t g_named_mu = PTHREAD_MUTEX_INITIALIZER;
-std::vector<std::pair<std::string, MutexObj*>> g_named_mutexes;
-}  // namespace
-
 namespace nxos {
 
-void release_named_mutex(MutexObj* m) {
+void release_named_mutex(MutexObj* base) {
+    auto* m = static_cast<NamedMutexObj*>(base);
     pthread_mutex_lock(&g_named_mu);
-    const bool last = m->refs.fetch_sub(1, std::memory_order_acq_rel) == 1;
-    if (last) {
-        for (auto it = g_named_mutexes.begin(); it != g_named_mutexes.end(); ++it)
-            if (it->second == m) {
-                g_named_mutexes.erase(it);
-                break;
-            }
-        delete m;   // under the lock: its destructor closes the claim (see above)
+    if (m->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        auto** slot = &g_named_mutexes;
+        while (*slot != m) slot = &(*slot)->next_name;
+        *slot = m->next_name;
+        delete m;
     }
     pthread_mutex_unlock(&g_named_mu);
 }
@@ -198,30 +339,35 @@ void release_named_mutex(MutexObj* m) {
 }  // namespace nxos
 
 HANDLE nxos_create_mutex(const char* name, BOOL initial_owner) {
-    auto* m = new MutexObj();
     if (name && *name) {
-        m->name = name;
+        auto& owned = owned_names();
         pthread_mutex_lock(&g_named_mu);
-        for (auto& kv : g_named_mutexes) {
-            if (kv.first == m->name) {
-                retain(kv.second);
-                delete m;
+        for (auto* m = g_named_mutexes; m; m = m->next_name) {
+            if (m->name == name) {
+                retain(m);
                 pthread_mutex_unlock(&g_named_mu);
                 SetLastError(ERROR_ALREADY_EXISTS);
-                return kv.second;
+                return m;
             }
         }
+        auto* m = new NamedMutexObj();
+        m->name = name;
         bool others = false;
-        m->claim_fd = named_claim(m->name, &others);
-        g_named_mutexes.emplace_back(m->name, m);
-        pthread_mutex_unlock(&g_named_mu);
-        if (others) {   // as Win32: the mutex existed, so initial ownership is not given
-            m->signaled.store(true, std::memory_order_release);
-            SetLastError(ERROR_ALREADY_EXISTS);
-            return m;
+        m->claim_fd = named_claim(m->name, initial_owner != FALSE, &others, &m->shared);
+        if (m->claim_fd < 0) {
+            delete m;
+            pthread_mutex_unlock(&g_named_mu);
+            SetLastError(ERROR_GEN_FAILURE);
+            return nullptr;
         }
-        SetLastError(ERROR_SUCCESS);   // as Win32: a caller testing for ERROR_ALREADY_EXISTS must not see an older error
+        if (initial_owner && !others) owned.add(m);
+        m->next_name = g_named_mutexes;
+        g_named_mutexes = m;
+        pthread_mutex_unlock(&g_named_mu);
+        SetLastError(others ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS);
+        return m;
     }
+    auto* m = new MutexObj();
     if (initial_owner) {
         pthread_mutex_lock(&m->mu);
         m->owner = self_tid();
@@ -237,6 +383,11 @@ BOOL ReleaseMutex(HANDLE h) {
     auto* m = as<MutexObj>(h, Kind::Mutex);
     if (!m) {
         SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (auto* named = as_named(m)) {
+        if (release_named(named, false)) return TRUE;
+        SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     if (m->owner == self_tid()) {

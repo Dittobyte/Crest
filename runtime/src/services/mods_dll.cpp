@@ -528,6 +528,9 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
 #endif
         return;
     }
+#if !defined(_WIN32)
+    nx_os_symbols_refresh();   // the early hook can fault before the first frame
+#endif
     Mod* m = new Mod;
     m->name = name;
     m->dll = dll;

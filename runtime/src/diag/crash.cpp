@@ -72,12 +72,27 @@ std::terminate_handler g_prev_terminate = nullptr;
 #endif
 
 // Options copied at install time and read by the handler.
+#if defined(_WIN32)
 bool g_path_given = false;  // false: default "<exe>_crash.txt" next to the exe; true with "" : no file
 std::string g_path;
 bool g_terminate = true;
 uint32_t g_exit_code = 4;
 void (*g_on_report)(const char*, void*) = nullptr;
 void* g_user = nullptr;
+#else
+struct LinuxCrashConfig {
+    std::string path;
+    bool terminate;
+    uint32_t exit_code;
+    void (*on_report)(const char*, void*);
+    void* user;
+    const LinuxCrashConfig* previous;
+};
+// A signal or the reporter can hold an older snapshot. Keep the snapshots reachable until process exit.
+const LinuxCrashConfig* g_last_config = nullptr;   // under g_install_mu
+std::atomic<const LinuxCrashConfig*> g_active_config{nullptr};
+static_assert(decltype(g_active_config)::is_always_lock_free);
+#endif
 
 std::atomic<DWORD> g_handler_tid{0};           // the thread whose report is being written; 0 = none
 #if defined(_WIN32)
@@ -237,15 +252,16 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
             static_cast<unsigned long long>(nx_os_ctx_sp(cx)), static_cast<unsigned long long>(nx_os_ctx_fp(cx)));
     if ((rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || rec->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
         rec->NumberParameters >= 2) {
-        // The shim does not yet distinguish reads, writes and instruction fetches on Linux (L3).
         const uint64_t addr = rec->ExceptionInformation[1];
         appendf(out, "  accessing address 0x%llx\n", static_cast<unsigned long long>(addr));
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi)) {
+            // Write-watch changes the kernel's protection directly, outside the shim's region table.
+            const DWORD protection = nx_os_ww_protection(addr);
             appendf(out, "  host page: base=0x%llx size=0x%llx state=0x%lx protect=0x%lx\n",
                     static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)),
                     static_cast<unsigned long long>(mbi.RegionSize), static_cast<unsigned long>(mbi.State),
-                    static_cast<unsigned long>(mbi.Protect));
+                    static_cast<unsigned long>(protection ? protection : mbi.Protect));
         }
 #endif
         out += mem::describe_page(addr);
@@ -371,13 +387,16 @@ std::string likely_cause() {
 }
 
 // Log block, report file, stderr, then the on_report callback. Terminating is the caller's decision.
+#if defined(_WIN32)
 void emit(const std::string& report) {
+#else
+void emit(const std::string& report, const LinuxCrashConfig& config) {
+#endif
     const std::string cause = likely_cause();
     const std::string text = cause.empty() ? report : cause + "\n" + report;
 #if !defined(_WIN32)
     // Leave the report on disk before entering the logger, whose lock the faulting thread may hold.
-    const std::string path = g_path_given ? g_path : default_report_path();
-    if (!path.empty()) write_file(path, text);
+    if (!config.path.empty()) write_file(config.path, text);
 #endif
     for (size_t pos = 0; pos < text.size();) {
         size_t eol = text.find('\n', pos);
@@ -392,7 +411,11 @@ void emit(const std::string& report) {
 #endif
     std::fwrite(text.data(), 1, text.size(), stderr);
     std::fflush(stderr);
+#if defined(_WIN32)
     if (g_on_report) g_on_report(text.c_str(), g_user);
+#else
+    if (config.on_report) config.on_report(text.c_str(), config.user);
+#endif
 }
 
 #if defined(_WIN32)
@@ -535,30 +558,37 @@ struct CrashRequest {
     EXCEPTION_RECORD rec;
     CONTEXT ctx;
     DWORD tid;
+    const LinuxCrashConfig* config;
 };
 CrashRequest g_request{};
 
-void report_linux_crash() { emit(build_report(&g_request.rec, &g_request.ctx, g_request.tid)); }
+void report_linux_crash() { emit(build_report(&g_request.rec, &g_request.ctx, g_request.tid), *g_request.config); }
 
 LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
     const DWORD me = GetCurrentThreadId();
     for (;;) {
+        const auto* active = g_active_config.load();
         DWORD owner = 0;
-        if (nx_os_crash_on_reporter()) nx_os_crash_exit(g_exit_code);
+        if (nx_os_crash_on_reporter()) nx_os_crash_exit(active ? active->exit_code : 4);
         if (g_handler_tid.compare_exchange_strong(owner, me)) break;
-        if (owner == me) nx_os_crash_exit(g_exit_code);
+        if (owner == me) nx_os_crash_exit(active ? active->exit_code : 4);
         Sleep(1);
     }
-    g_request = {*ep->ExceptionRecord, *ep->ContextRecord, me};
+    // Take the options only after claiming the request. Uninstall can now tell if it must wait for this report.
+    const auto* config = g_active_config.load();
+    if (!config) {
+        g_handler_tid.store(0, std::memory_order_release);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    g_request = {*ep->ExceptionRecord, *ep->ContextRecord, me, config};
     if (!nx_os_crash_reporter_run()) {
         constexpr char msg[] = "nxrt: Linux crash reporter unavailable or timed out\n";
         nx_os_crash_note(msg, sizeof msg - 1);
-        // Keep ownership if a stalled reporter could still be using the request.
-        if (g_terminate) nx_os_crash_exit(g_exit_code);
-        return EXCEPTION_CONTINUE_SEARCH;
+        // A stalled reporter may still use the request, or hold the lock that the shim's fallback needs.
+        nx_os_crash_exit(config->exit_code);
     }
-    if (g_terminate) nx_os_crash_exit(g_exit_code);
+    if (config->terminate) nx_os_crash_exit(config->exit_code);
     g_handler_tid.store(0, std::memory_order_release);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -651,13 +681,13 @@ LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
 
 void crash_install(const CrashOptions& opt) {
     std::lock_guard<std::mutex> lk(g_install_mu);
+#if defined(_WIN32)
     g_path_given = opt.report_path != nullptr;
     g_path = opt.report_path ? opt.report_path : "";
     g_terminate = opt.terminate;
     g_exit_code = opt.exit_code;
     g_on_report = opt.on_report;
     g_user = opt.user;
-#if defined(_WIN32)
     {
         const std::string p = g_path_given ? g_path : default_report_path();
         std::snprintf(g_raw_path, sizeof g_raw_path, "%s", p.size() < sizeof g_raw_path ? p.c_str() : "");
@@ -679,6 +709,12 @@ void crash_install(const CrashOptions& opt) {
     SetThreadStackGuarantee(&guarantee);
     g_veh = AddVectoredExceptionHandler(0, crash_vectored);
 #else
+    const std::string path = opt.report_path ? opt.report_path : default_report_path();
+    if (!g_last_config || g_last_config->path != path || g_last_config->terminate != opt.terminate ||
+        g_last_config->exit_code != opt.exit_code || g_last_config->on_report != opt.on_report ||
+        g_last_config->user != opt.user)
+        g_last_config = new LinuxCrashConfig{path, opt.terminate, opt.exit_code, opt.on_report, opt.user, g_last_config};
+    g_active_config.store(g_last_config);
     if (g_installed) return;
     nx_os_symbols_snapshot();
     if (!nx_os_crash_reporter_start(report_linux_crash))
@@ -702,18 +738,28 @@ void crash_install(const CrashOptions& opt) {
 }
 
 void crash_uninstall() {
+#if defined(_WIN32)
     std::lock_guard<std::mutex> lk(g_install_mu);
+#else
+    std::unique_lock<std::mutex> lk(g_install_mu);
+#endif
     if (!g_installed) return;
     SetUnhandledExceptionFilter(g_prev_filter);
 #if defined(_WIN32)
     if (g_veh) RemoveVectoredExceptionHandler(g_veh);
     g_veh = nullptr;
 #else
+    g_active_config.store(nullptr);
+    const DWORD owner = g_handler_tid.load();
     if (std::get_terminate() == on_terminate) std::set_terminate(g_prev_terminate);
-    nx_os_crash_reporter_stop();
-    g_handler_tid.store(0, std::memory_order_relaxed);
 #endif
     g_installed = false;
+#if !defined(_WIN32)
+    // A reporter callback may itself uninstall. Other callers wait without holding a lock the reporter needs.
+    lk.unlock();
+    if (owner && owner != GetCurrentThreadId() && !nx_os_crash_on_reporter())
+        while (g_handler_tid.load(std::memory_order_acquire) == owner) Sleep(1);
+#endif
 }
 
 std::string crash_build_report(void* exception_pointers) {
@@ -722,7 +768,14 @@ std::string crash_build_report(void* exception_pointers) {
     return build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId());
 }
 
+#if defined(_WIN32)
 std::string crash_report_path() { return g_path_given ? g_path : default_report_path(); }
+#else
+std::string crash_report_path() {
+    std::lock_guard<std::mutex> lk(g_install_mu);
+    return g_last_config ? g_last_config->path : default_report_path();
+}
+#endif
 
 void crash_set_hint(const char* text) {
     std::lock_guard<std::mutex> lk(g_install_mu);

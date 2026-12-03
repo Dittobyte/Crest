@@ -108,15 +108,16 @@ struct SymbolInfo;
 }
 
 void nx_os_symbols_snapshot();
+void nx_os_symbols_refresh();
 size_t nx_os_symbols_load();
 size_t nx_os_symbols_count();
 std::string nx_os_symbols_path();
 nxrt::SymbolInfo nx_os_symbols_lookup(uint64_t host_addr);
 
 bool nx_os_crash_reporter_start(void (*report)());
-void nx_os_crash_reporter_stop();
 bool nx_os_crash_on_reporter();
 bool nx_os_crash_reporter_run();
+void nx_os_crash_prepare_note();
 void nx_os_crash_note(const char* text, size_t size);
 [[noreturn]] void nx_os_crash_exit(uint32_t code);
 #endif

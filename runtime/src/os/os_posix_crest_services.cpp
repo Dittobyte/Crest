@@ -5,6 +5,7 @@
 #include <limits>
 #include <vector>
 #include <dlfcn.h>
+#include <link.h>
 
 #include "miniz.h"
 
@@ -60,5 +61,13 @@ void* nx_os_open_code_mod(const char* path, std::string& err) {
     return mod;
 }
 
-void* nx_os_code_mod_symbol(void* mod, const char* name) { return dlsym(mod, name); }
+void* nx_os_code_mod_symbol(void* mod, const char* name) {
+    link_map* image = nullptr;
+    if (!mod || dlinfo(mod, RTLD_DI_LINKMAP, &image) != 0 || !image) return nullptr;
+    void* sym = dlsym(mod, name);
+    Dl_info owner{};
+    void* owner_map = nullptr;
+    // dlsym also searches DT_NEEDED libraries. Compare link maps, not load biases, which need not be unique.
+    return sym && dladdr1(sym, &owner, &owner_map, RTLD_DL_LINKMAP) && owner_map == image ? sym : nullptr;
+}
 void nx_os_close_code_mod(void* mod) { dlclose(mod); }

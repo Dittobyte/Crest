@@ -185,9 +185,12 @@ void release(Obj* o);
 void release_named_mutex(MutexObj* m);   // release() of a named mutex: drops the name with the last handle (os_posix_sync.cpp)
 
 // ---- names other processes see (os_posix_named.cpp) ---------------------------------------------------------------
-// Holds `name` for this process until the returned fd is closed; *others = another process holds it too. -1 when no
-// lock file can be made: the name then stays known to this process only.
-int named_claim(const std::string& name, bool* others);
+struct NamedMutexState {
+    pthread_mutex_t mutex;
+    bool abandoned;   // under mutex; preserves abandonment across a wait-all rollback
+};
+// Holds the name until the fd is closed. For a new name, initial_owner takes the mutex before publishing it.
+int named_claim(const std::string& name, bool initial_owner, bool* others, NamedMutexState** state);
 
 // ---- shared wait plumbing ----------------------------------------------------------------------------------------
 // One process-wide condition variable and one mutex: see the comment at the top of os_posix.cpp.

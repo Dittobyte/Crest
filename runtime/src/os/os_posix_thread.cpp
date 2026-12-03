@@ -29,6 +29,16 @@ std::atomic<DWORD> g_next_tid{1};
 thread_local DWORD t_tid = 0;
 thread_local ThreadObj* t_self = nullptr;
 
+struct ForeignThread {
+    ThreadObj* thread = nullptr;
+    ~ForeignThread() {
+        t_self = nullptr;
+        thread->exited.store(true, std::memory_order_release);
+        wait_note();
+        release(thread);
+    }
+};
+
 }  // namespace
 
 namespace nxos {
@@ -46,6 +56,8 @@ ThreadObj* self_thread() {
         t->started.store(true, std::memory_order_relaxed);
         t_self = t;
         note_kernel_tid(t);
+        thread_local ForeignThread foreign{t};
+        nxos_install_altstack();
     }
     return t_self;
 }

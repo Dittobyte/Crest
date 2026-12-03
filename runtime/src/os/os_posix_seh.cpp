@@ -6,6 +6,8 @@
 
 #if !defined(_WIN32)
 
+#include "nx_os_crest.h"
+
 #include <dlfcn.h>
 #include <errno.h>
 #include <setjmp.h>
@@ -42,8 +44,20 @@ std::atomic<int> g_veh_count{0};
 std::atomic<uintptr_t> g_fault_pthread{0};   // pthread_self() of the thread that faulted, for the report's stack bounds
 std::atomic<uintptr_t> g_image_base{0};      // the main image's load address, so a fault pc can be turned into an RVA
 std::mutex g_veh_mu;   // registration only: never taken by the signal handler
-LPTOP_LEVEL_EXCEPTION_FILTER g_top_filter = nullptr;
-std::atomic<bool> g_signals_installed{false};
+std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_top_filter{nullptr};
+static_assert(decltype(g_top_filter)::is_always_lock_free);
+pthread_once_t g_signal_once = PTHREAD_ONCE_INIT;
+
+constexpr size_t kAltHalf = 64 * 1024;
+pthread_once_t g_alt_once = PTHREAD_ONCE_INIT;
+pthread_key_t g_alt_key;
+bool g_alt_ready = false;
+
+void free_altstack(void* mapping) {
+    stack_t disabled{};
+    disabled.ss_flags = SS_DISABLE;
+    if (sigaltstack(&disabled, nullptr) == 0) munmap(mapping, 2 * kAltHalf);
+}
 
 // The __try/__except stand-in (nx_os.h): a fault inside nxos_guarded_call jumps back to its sigsetjmp instead of
 // reaching the top-level filter. One frame per nesting level, per thread.
@@ -114,8 +128,7 @@ bool run_veh(EXCEPTION_POINTERS* ep) {
     return false;
 }
 
-// One line to fd 2 from the signal handler: allocation-free, no locks, no stdio (the crash report below allocates, and if it
-// faults too the original fault would leave no trace).
+// Best-effort signal note: the reporter may not get far enough to print the original fault.
 void note_fault(int sig, void* addr, uint64_t pc, uint64_t sp) {
     char b[160];
     size_t n = 0;
@@ -158,7 +171,7 @@ void note_fault(int sig, void* addr, uint64_t pc, uint64_t sp) {
     put(", base ");
     hex(g_image_base.load(std::memory_order_relaxed));
     put("\n");
-    (void)::write(2, b, n);
+    nx_os_crash_note(b, n);
 }
 
 void handler(int sig, siginfo_t* info, void* uctx) {
@@ -184,18 +197,18 @@ void handler(int sig, siginfo_t* info, void* uctx) {
     if (run_veh(&ep)) return;   // resumes the faulting instruction
     // A guarded call is the SEH frame: on Windows the frame handler runs after the vectored handlers, so this does too.
     if (t_guard) siglongjmp(t_guard->env, 1);
-    // Nothing handled it. Say where, with write(2) and hand-rolled hex: the crash report below allocates, and a fault inside
-    // it (or a second one on another thread) would otherwise leave no trace of the original one.
+    // Nothing handled it. Leave a note without blocking the reporter handoff.
     note_fault(sig, info ? info->si_addr : nullptr, cx.pc, cx.sp);
-    if (g_top_filter && g_top_filter(&ep) != EXCEPTION_CONTINUE_SEARCH) return;
+    if (const auto filter = g_top_filter.load(std::memory_order_acquire);
+        filter && filter(&ep) != EXCEPTION_CONTINUE_SEARCH) return;
     // Nothing handled it: restore the default action and return, so the fault kills the process and the kernel writes
     // a core instead of the thread spinning on a re-faulting instruction.
     signal(sig, SIG_DFL);
 }
 
-void install_signals() {
-    if (g_signals_installed.exchange(true)) return;
+void install_signals_once() {
     nxos_install_altstack();   // the main thread; every other thread installs its own when it starts
+    nx_os_crash_prepare_note();
     // Resolve these libc calls on a normal stack before the signal handler can call through an unbound PLT stub.
     {
         // Volatile sinks: the compiler drops calls whose result is unused (it did), and the stubs stayed unbound.
@@ -214,6 +227,8 @@ void install_signals() {
     // SIGABRT too: the guest's abort()/std::terminate is where a failed init ends, and without it the run just stops.
     for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT}) sigaction(sig, &sa, nullptr);
 }
+
+void install_signals() { pthread_once(&g_signal_once, install_signals_once); }
 
 }  // namespace
 
@@ -293,9 +308,7 @@ ULONG RemoveVectoredExceptionHandler(PVOID handle) {
 
 LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(LPTOP_LEVEL_EXCEPTION_FILTER filter) {
     install_signals();
-    LPTOP_LEVEL_EXCEPTION_FILTER prev = g_top_filter;
-    g_top_filter = filter;
-    return prev;
+    return g_top_filter.exchange(filter, std::memory_order_acq_rel);
 }
 
 void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR* args) {
@@ -313,7 +326,8 @@ void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR* args)
 
     if (run_veh(&ep)) return;
     if (t_guard) siglongjmp(t_guard->env, 1);
-    if (g_top_filter && g_top_filter(&ep) != EXCEPTION_CONTINUE_SEARCH) return;
+    if (const auto filter = g_top_filter.load(std::memory_order_acquire);
+        filter && filter(&ep) != EXCEPTION_CONTINUE_SEARCH) return;
     // Every caller in the runtime raises one of its own trap codes and terminates on the next line; if control ever
     // comes back here the process state is unknown, so stop.
     std::fflush(nullptr);
@@ -322,19 +336,24 @@ void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR* args)
 
 void nxos_install_altstack(void) {
     stack_t cur{};
-    if (sigaltstack(nullptr, &cur) == 0 && (cur.ss_flags & SS_DISABLE) == 0) return;   // already installed
+    if (sigaltstack(nullptr, &cur) != 0 || (cur.ss_flags & SS_DISABLE) == 0) return;   // leave a host-owned stack alone
+    pthread_once(&g_alt_once, [] { g_alt_ready = pthread_key_create(&g_alt_key, free_altstack) == 0; });
+    if (!g_alt_ready) return;
     // Keep the alternate stack separate from the regular stack so a stack overflow can still be reported.
     // Give it 64 KiB of stack above a 64 KiB guard.
-    static thread_local char* alt = nullptr;
+    auto* alt = static_cast<char*>(pthread_getspecific(g_alt_key));
     if (!alt) {
-        void* p = ::mmap(nullptr, 2 * 64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        void* p = ::mmap(nullptr, 2 * kAltHalf, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) return;
-        ::mprotect(p, 64 * 1024, PROT_NONE);
+        if (mprotect(p, kAltHalf, PROT_NONE) != 0 || pthread_setspecific(g_alt_key, p) != 0) {
+            munmap(p, 2 * kAltHalf);
+            return;
+        }
         alt = static_cast<char*>(p);
     }
     stack_t ss{};
-    ss.ss_sp = alt + 64 * 1024;
-    ss.ss_size = 64 * 1024;
+    ss.ss_sp = alt + kAltHalf;
+    ss.ss_size = kAltHalf;
     ss.ss_flags = 0;
     if (sigaltstack(&ss, nullptr) != 0)
         std::fprintf(stderr, "nxrt: sigaltstack failed: %s\n", std::strerror(errno));
