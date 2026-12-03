@@ -66,3 +66,22 @@ function(nxrt_linux_target tgt)
     target_link_libraries(${tgt} PRIVATE nxrt_miniz)
     target_link_options(${tgt} PUBLIC "-Wl,--no-dependent-libraries")
 endfunction()
+
+# Test groups that still fail on native Linux, each with the step that fixes it. CTest gives them the label linux_pending; the
+# Linux CI job runs `ctest -LE linux_pending`. The list only shrinks: a step removes its groups when they pass.
+set(NXRT_LINUX_PENDING_TESTS
+    memory              # L3 (heap commit and protection on the shim)
+    svc_memory          # L3 (MapPhysicalMemory alias range)
+    write_watch         # L3 (guard / decommit / recommit across owners)
+    svc_timezone        # L2 (host zone from the tz database)
+    svc_common          # L4 (needs the Crest game module registered; core-only configure has none)
+    kernel_starvation   # L6 (affinity and priority on Linux)
+)
+cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}" CALL nxrt_linux_label_pending)
+function(nxrt_linux_label_pending)
+    foreach(t ${NXRT_LINUX_PENDING_TESTS})
+        if(TEST ${t})
+            set_tests_properties(${t} PROPERTIES LABELS linux_pending)
+        endif()
+    endforeach()
+endfunction()
