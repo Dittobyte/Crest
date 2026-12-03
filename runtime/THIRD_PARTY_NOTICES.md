@@ -2,6 +2,13 @@
 
 The nxrt files below name SuperMarioWonderRecomp as a source in their header comments, and the provenance table in README.md lists them: include/nxrt/diag.h, include/nxrt/dispatch.h, include/nxrt/ipc.h, include/nxrt/kernel.h, include/nxrt/memory.h, include/nxrt/module.h, include/nxrt/svc.h, src/core/dispatch.cpp, src/diag/memguard.cpp, src/diag/watchdog.cpp, src/ipc/ipc.cpp, src/ipc/sm.cpp, src/kernel/handles.cpp, src/kernel/kernel_sync.cpp, src/kernel/svc.cpp, src/kernel/svc_info.cpp, src/kernel/svc_memory.cpp, src/kernel/svc_thread.cpp, src/kernel/thread.cpp, src/kernel/time.cpp, src/loader/module.cpp.
 
+## miniz 3.0.2 (MIT)
+
+`third_party/miniz/miniz.c` and `miniz.h` are the upstream amalgamation as vendored by Recompia (Dittobyte/Recompia,
+`runtime/third_party/miniz` at `cc422cb3`), unmodified. Native Linux builds use the PNG encoder for the game's album photos.
+Source: https://github.com/richgel999/miniz. Licence: `third_party/miniz/LICENSE` (Copyright 2013-2014 RAD Game Tools and Valve Software,
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC).
+
 ## SuperMarioWonderRecomp (MIT)
 
 Source: `refs/SuperMarioWonderRecomp/LICENSE`, reproduced verbatim:

@@ -23,6 +23,8 @@ set(NXRT_LINUX_EXCLUDES
     "tests/test_movie_mf.cpp"
     "src/services/audio_xaudio2.cpp"        # XAudio2 sink; Linux: the SDL3 sink (L7)
     "src/services/audio_devices.cpp"        # WASAPI device list; Linux: SDL3 (L7)
+    # until a step brings it back
+    "src/mem/unmapped.cpp"                  # needs an x86-64 CONTEXT with write-back and single step (L3: stays out, unmapped_access = crash)
 )
 
 # Removes the excluded sources from the list variable `var`.
@@ -37,6 +39,13 @@ function(nxrt_linux_filter var)
     set(${var} "${out}" PARENT_SCOPE)
 endfunction()
 
+# After Recompia (Dittobyte/Recompia, runtime/third_party/miniz/CMakeLists.txt at cc422cb3).
+# The album uses the PNG encoder only.
+add_library(nxrt_miniz STATIC "${PROJECT_SOURCE_DIR}/third_party/miniz/miniz.c")
+target_include_directories(nxrt_miniz PUBLIC "${PROJECT_SOURCE_DIR}/third_party/miniz")
+target_compile_definitions(nxrt_miniz PUBLIC MINIZ_NO_STDIO MINIZ_NO_ZLIB_APIS MINIZ_NO_INFLATE_APIS)
+set_target_properties(nxrt_miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 # The runtime library's Linux settings.
 function(nxrt_linux_target tgt)
     # `<windows.h>` and the other Win32 SDK headers resolve to src/os/compat/, which forward to the shim. Only on this target, so the
@@ -49,6 +58,7 @@ function(nxrt_linux_target tgt)
     set_source_files_properties(${_shim_tls} PROPERTIES COMPILE_OPTIONS "-ftls-model=initial-exec")
     # dlopen/dlsym and pthreads: in libc on a current glibc; naming them keeps older ones working.
     target_link_libraries(${tgt} PUBLIC ${CMAKE_DL_LIBS} pthread)
+    target_link_libraries(${tgt} PRIVATE nxrt_miniz)
     target_link_options(${tgt} PUBLIC "-Wl,--no-dependent-libraries")
 endfunction()
 

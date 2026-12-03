@@ -18,6 +18,7 @@
 // Diagnostics only: the watch makes every page fault a little slower. Off by default. Read once.
 #include "nxrt/gauge.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
 
@@ -216,3 +217,21 @@ void fault_watch_start() {
 }
 
 }  // namespace nxrt
+#else
+#include <mutex>
+
+#include "nxrt/config.h"
+#include "nxrt/log.h"
+
+namespace nxrt {
+
+void fault_watch_start() {
+    if (!config_get_bool("diag", "fault_watch", false)) return;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        NXLOG_W("faults", "[diag] fault_watch is not available on Linux (L2)");
+    });
+}
+
+}  // namespace nxrt
+#endif

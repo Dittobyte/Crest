@@ -25,6 +25,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "../os/nx_os_crest.h"
 
 namespace nxrt::services {
 
@@ -416,8 +417,13 @@ void read_mod_state(const std::filesystem::path& dir, bool* romfs_on, bool* exef
     }
 }
 bool exefs_patch_file(const std::filesystem::path& p) {
+#if defined(_WIN32)
     const std::wstring ext = p.extension().wstring();
-    return _wcsicmp(ext.c_str(), L".ips") == 0 || _wcsicmp(ext.c_str(), L".ips32") == 0 || _wcsicmp(ext.c_str(), L".pchtxt") == 0;
+    return nx_os_wcsicmp(ext.c_str(), L".ips") == 0 || nx_os_wcsicmp(ext.c_str(), L".ips32") == 0 || nx_os_wcsicmp(ext.c_str(), L".pchtxt") == 0;
+#else
+    const std::string ext = p.extension().native();
+    return nx_os_stricmp(ext.c_str(), ".ips") == 0 || nx_os_stricmp(ext.c_str(), ".ips32") == 0 || nx_os_stricmp(ext.c_str(), ".pchtxt") == 0;
+#endif
 }
 void find_mods(const std::filesystem::path& dir, const std::string& name, int depth, std::vector<ModInfo>& out) {
     namespace stdfs = std::filesystem;
@@ -475,7 +481,7 @@ std::vector<ModInfo> mods_list() {
     } catch (const std::exception& e) {   // the iterators' increment throws on an I/O error despite ec; boot must not end over the mods folder
         NXLOG_W("mods", "reading %s stopped: %s", mods_dir().c_str(), e.what());
     }
-    std::sort(out.begin(), out.end(), [](const ModInfo& a, const ModInfo& b) { return _stricmp(a.name.c_str(), b.name.c_str()) < 0; });
+    std::sort(out.begin(), out.end(), [](const ModInfo& a, const ModInfo& b) { return nx_os_stricmp(a.name.c_str(), b.name.c_str()) < 0; });
     return out;
 }
 

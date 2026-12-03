@@ -45,7 +45,9 @@ constexpr uint64_t kFileFixed = 0x20;       // file entry without its name
 constexpr size_t kMaxName = 255;            // bytes of UTF-8 in one name
 constexpr size_t kMaxPath = 0x300;          // SDK FS_MAX_PATH (0x301 with the terminator); the path counts its leading '/'
 constexpr size_t kOpenFiles = 16;           // host files kept open by the cache
+#if defined(_WIN32)
 constexpr size_t kLongPath = 240;           // host paths this long or longer get the \\?\ prefix
+#endif
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 uint64_t pad4(size_t n) { return align_up(n, 4); }
@@ -92,9 +94,17 @@ bool to_wide(const std::string& s, std::wstring& out) {
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (n <= 0) return false;
     out.resize(static_cast<size_t>(n));
+#if defined(_WIN32)
     return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n) == n;
+#else
+    // The shim can replace invalid UTF-8 rather than rejecting it. Do not serve a different file under the converted path.
+    std::string roundtrip;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n) == n &&
+           to_utf8(out, roundtrip) && roundtrip == s;
+#endif
 }
 
+#if defined(_WIN32)
 // Host paths that may exceed MAX_PATH get the extended-length prefix. The input must already use backslashes.
 std::wstring long_path(std::wstring p) {
     std::replace(p.begin(), p.end(), L'/', L'\\');
@@ -102,6 +112,12 @@ std::wstring long_path(std::wstring p) {
     if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
     return L"\\\\?\\" + p;
 }
+#else
+bool to_host_wide(const std::string& path, std::wstring& out) {
+    // The shim treats backslashes as separators. Reject literal ones rather than opening a different file.
+    return path.find('\\') == std::string::npos && to_wide(path, out);
+}
+#endif
 
 // One folder or file of the host tree. Layout fields are filled in once the tree is complete.
 struct Node {
@@ -125,9 +141,20 @@ struct Node {
 std::string shown(const Node& n) { return n.path.empty() ? std::string("/") : n.path; }
 
 // Fills dir.kids from the host folder dir.host, recursively. False with msg set at the first entry that cannot be described.
+#if defined(_WIN32)
 bool scan(Node& dir, std::string& msg) {
     std::error_code ec;
     std::filesystem::directory_iterator it(std::filesystem::path(dir.host), ec);
+#else
+bool scan(Node& dir, std::string& msg, bool recurse = true) {
+    std::string host;
+    if (!to_utf8(dir.host, host)) {
+        msg = "cannot read folder " + shown(dir);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::directory_iterator it(host, ec);
+#endif
     if (ec) {
         msg = "cannot read folder " + shown(dir);
         return false;
@@ -140,8 +167,18 @@ bool scan(Node& dir, std::string& msg) {
         }
         if (it == end) break;
         const std::filesystem::directory_entry& e = *it;
+#if defined(_WIN32)
         std::string name;
         if (!to_utf8(e.path().filename().wstring(), name) || name.empty() || name.size() > kMaxName) {
+#else
+        const std::string name = e.path().filename().native();
+        std::wstring wname;
+        if (name.find('\\') != std::string::npos) {
+            msg = "backslash in host file name: " + shown(dir) + "/" + name;
+            return false;
+        }
+        if (name.empty() || name.size() > kMaxName || !to_wide(name, wname)) {
+#endif
             msg = "name cannot be stored in a RomFS (1 to 255 bytes of UTF-8): " + shown(dir) + "/" + name;
             return false;
         }
@@ -152,7 +189,11 @@ bool scan(Node& dir, std::string& msg) {
             msg = "path too long for a RomFS (0x300 bytes): " + k.path;
             return false;
         }
+#if defined(_WIN32)
         k.host = long_path(e.path().wstring());
+#else
+        k.host = dir.host + (dir.host.back() == L'/' ? L"" : L"/") + wname;
+#endif
         std::error_code sec;
         const std::filesystem::file_status st = e.symlink_status(sec);
         if (sec) {
@@ -165,7 +206,11 @@ bool scan(Node& dir, std::string& msg) {
         }
         if (std::filesystem::is_directory(st)) {
             k.is_dir = true;
+#if defined(_WIN32)
             if (!scan(k, msg)) return false;
+#else
+            if (recurse && !scan(k, msg)) return false;
+#endif
         } else if (std::filesystem::is_regular_file(st)) {
             k.size = e.file_size(sec);
             if (sec) {
@@ -198,6 +243,7 @@ struct FastScan {
     bool failed = false;
 };
 
+#if defined(_WIN32)
 // dir.host without a trailing separator (a folder named "game/romfs/" in the ini), so that a child's path has one; a drive root keeps it.
 std::wstring host_base(const std::wstring& h) {
     std::wstring b = h;
@@ -263,6 +309,11 @@ bool scan_one(Node& dir, std::vector<Node*>& subdirs, std::string& msg) {
     FindClose(h);
     if (!ok) return false;
     std::sort(dir.kids.begin(), dir.kids.end(), [](const Node& a, const Node& b) { return a.name < b.name; });
+#else
+bool scan_one(Node& dir, std::vector<Node*>& subdirs, std::string& msg) {
+    // The shim's find calls follow links with stat. Use the same non-following scan as the serial path.
+    if (!scan(dir, msg, false)) return false;
+#endif
     for (Node& k : dir.kids)       // pointers into kids stay valid: the vector is complete and never grows again
         if (k.is_dir) subdirs.push_back(&k);
     return true;
@@ -616,14 +667,25 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         return false;
     }
     std::error_code ec;
+#if defined(_WIN32)
     const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(wdir), ec);
+#else
+    const std::filesystem::path abs = std::filesystem::absolute(host_dir, ec);
+#endif
     if (ec || (!packaged && !std::filesystem::is_directory(abs, ec))) {
         if (err) *err = "not a folder: " + host_dir;
         return false;
     }
     Node root;
     root.is_dir = true;
+#if defined(_WIN32)
     root.host = long_path(abs.wstring());
+#else
+    if (!to_host_wide(abs.native(), root.host)) {
+        if (err) *err = "host folder path must be UTF-8 with '/' separators";
+        return false;
+    }
+#endif
     if (!(packaged ? scan_nup(host_dir, root, msg) : scan_or_prescanned(root, msg))) {
         drop_unasked_prescans();
         if (err) *err = msg;
@@ -635,14 +697,25 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     for (const std::string& o : overlays) {
         std::wstring wo;
         std::error_code oec;
+#if defined(_WIN32)
         const std::filesystem::path oabs = to_wide(o, wo) ? std::filesystem::absolute(std::filesystem::path(wo), oec) : std::filesystem::path();
+#else
+        const std::filesystem::path oabs = o.empty() ? std::filesystem::path() : std::filesystem::absolute(o, oec);
+#endif
         if (oabs.empty() || oec || !std::filesystem::is_directory(oabs, oec)) {
             NXLOG_W("fs", "romfs overlay '%s' is not a folder: left out", o.c_str());
             continue;
         }
         Node ov;
         ov.is_dir = true;
+#if defined(_WIN32)
         ov.host = long_path(oabs.wstring());
+#else
+        if (!to_host_wide(oabs.native(), ov.host)) {
+            NXLOG_W("fs", "romfs overlay '%s': expected UTF-8 with '/' separators: left out", o.c_str());
+            continue;
+        }
+#endif
         std::string omsg;
         if (!scan_or_prescanned(ov, omsg)) {
             NXLOG_W("fs", "romfs overlay '%s' left out: %s", o.c_str(), omsg.c_str());
@@ -661,11 +734,17 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         {   // the mod's name: "mods/<name>/romfs" gives <name>, any other folder its own name
             std::filesystem::path q = oabs;
             if (!q.has_filename()) q = q.parent_path();
+#if defined(_WIN32)
             std::string leaf;
             const bool is_romfs = to_utf8(q.filename().wstring(), leaf) && same_name_nocase(leaf, "romfs");
             const std::filesystem::path named = is_romfs && q.has_parent_path() ? q.parent_path().filename() : q.filename();
             std::string name;
             if (!to_utf8(named.wstring(), name) || name.empty()) name = o;
+#else
+            const bool is_romfs = same_name_nocase(q.filename().native(), "romfs");
+            const std::filesystem::path named = is_romfs && q.has_parent_path() ? q.parent_path().filename() : q.filename();
+            const std::string name = named.empty() ? o : named.native();
+#endif
             L.overlay_names.push_back(name);
             overlay_hosts.push_back(ov.host);
         }
@@ -939,9 +1018,18 @@ void romfs_prescan(const std::vector<std::string>& folders) {
             std::wstring w;
             std::error_code ec;
             if (f.empty() || nup::is_nup(f) || !to_wide(f, w)) continue;
+#if defined(_WIN32)
             const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(w), ec);
+#else
+            const std::filesystem::path abs = std::filesystem::absolute(f, ec);
+#endif
             if (ec || !std::filesystem::is_directory(abs, ec)) continue;
+#if defined(_WIN32)
             const std::wstring host = long_path(abs.wstring());
+#else
+            std::wstring host;
+            if (!to_host_wide(abs.native(), host)) continue;
+#endif
             if (ps.trees.count(host)) continue;
             ps.trees[host];   // pending: a build() that needs it waits
             hosts.push_back(host);

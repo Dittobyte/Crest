@@ -127,11 +127,21 @@ void auto_round_trips(const char* name, int waiters, int rounds) {
     g_protocol_errors = 0;
     g_kernel_wakes = 0;
     std::vector<std::thread> ts;
+#if !defined(_WIN32)
+    std::atomic<int> finished{0};
+#endif
     for (int i = 0; i < waiters; i++)
         ts.emplace_back([&] {
             for (;;) {
                 wait_auto(e);
+#if !defined(_WIN32)
+                if (stop.load()) {
+                    finished++;
+                    return;
+                }
+#else
                 if (stop.load()) return;
+#endif
                 consumed++;
             }
         });
@@ -142,6 +152,7 @@ void auto_round_trips(const char* name, int waiters, int rounds) {
     }
     stop = true;
     for (int i = 0; i < waiters; i++) signal_auto(e);                    // release every waiter for the exit check
+#if defined(_WIN32)
     std::vector<HANDLE> hs;
     for (auto& t : ts) hs.push_back(static_cast<HANDLE>(t.native_handle()));
     bool joined = true;
@@ -151,6 +162,15 @@ void auto_round_trips(const char* name, int waiters, int rounds) {
         if (tries == 1999) joined = false;
     }
     if (!joined) give_up(name);
+#else
+    // Auto-clear signals can coalesce. Keep signaling until every waiter has left, with the same bound as Windows.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (finished.load() < waiters) {
+        if (std::chrono::steady_clock::now() >= deadline) give_up(name);
+        signal_auto(e);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+#endif
     for (auto& t : ts) t.join();
     CHECK_EQ(consumed.load(), rounds);
     CHECK_EQ(g_protocol_errors.load(), 0);

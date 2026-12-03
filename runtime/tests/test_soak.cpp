@@ -15,6 +15,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "test_framework.h"
+#include "test_platform.h"
 
 NXTEST_GROUP(soak)
 
@@ -33,12 +34,17 @@ int64_t find_gauge(const char* name, bool* found = nullptr) {
 // SEH helper (no C++ objects in the frame): the exception code a guest call to `addr` raises, or 0 when it returns.
 DWORD call_and_catch(uint64_t addr) {
     ::Ctx c{};
+#if defined(_WIN32)
     __try {
         nxrt::dispatch_call(&c, addr);
     } __except (GetExceptionCode() == 0xE0000001u || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return GetExceptionCode();
     }
     return 0;
+#else
+    nxtest::TestFault fault;
+    return nxtest::capture_fault([&] { nxrt::dispatch_call(&c, addr); }, fault) ? fault.record.ExceptionCode : 0;
+#endif
 }
 
 std::atomic<int> g_a_calls{0}, g_b_calls{0};
@@ -78,9 +84,14 @@ NXTEST(gauge_register_again_replaces) {
 }
 
 NXTEST(soak_sampler_writes_json_lines) {
+#if defined(_WIN32)
     char tmp[MAX_PATH];
     GetTempPathA(sizeof tmp, tmp);
     const std::string path = std::string(tmp) + "nxrt_soak_test_" + std::to_string(GetCurrentProcessId()) + ".jsonl";
+#else
+    const auto path = (std::filesystem::temp_directory_path() /
+                      ("nxrt_soak_test_" + std::to_string(GetCurrentProcessId()) + ".jsonl")).string();
+#endif
     std::remove(path.c_str());
     nxrt::config_set("diag", "soak_csv", path.c_str());
     nxrt::config_set("diag", "soak_interval_s", "0.5");
@@ -159,6 +170,8 @@ NXTEST(dispatch_cache_colliding_addresses) {
     CHECK_EQ(g_b_calls.load(), 6);
 }
 
+#if defined(_WIN32)
+// L11 needs Linux cross-thread unwinding before the sampling profiler can produce folded stacks.
 NXTEST(sampling_profiler_writes_folded_stacks) {
     char tmp[MAX_PATH];
     GetTempPathA(sizeof tmp, tmp);
@@ -196,6 +209,7 @@ NXTEST(sampling_profiler_writes_folded_stacks) {
     CHECK(all >= 1);
     CHECK(running >= 1);
 }
+#endif
 
 NXTEST(dispatch_guest_call_to_zero_traps) {
     // An empty cache entry is {0, nullptr}: a call to address 0 must not "hit" it (that would jump to host address 0, an access violation)
@@ -206,12 +220,21 @@ NXTEST(dispatch_guest_call_to_zero_traps) {
 
 NXTEST(diag_threads_dup_handles_survive_unregister) {
     std::atomic<int> phase{0};
+#if !defined(_WIN32)
+    DWORD tid = 0;
+#endif
     std::thread t([&] {
         nxrt::diag_register_thread("dup-test", nullptr);
+#if !defined(_WIN32)
+        tid = GetCurrentThreadId();
+#endif
         phase = 1;
         while (phase != 2) std::this_thread::yield();
         nxrt::diag_unregister_thread();
         phase = 3;
+#if !defined(_WIN32)
+        while (phase != 4) std::this_thread::yield();   // the duplicated handle must still work on the live thread
+#endif
     });
     while (phase != 1) std::this_thread::yield();
     std::vector<nxrt::ThreadRecord> recs = nxrt::diag_threads_dup();
@@ -222,10 +245,26 @@ NXTEST(diag_threads_dup_handles_survive_unregister) {
         if (r.name == "dup-test") {
             found = true;
             CHECK(r.host_handle != nullptr);
+#if defined(_WIN32)
             CHECK_EQ(GetThreadId(static_cast<HANDLE>(r.host_handle)), r.host_tid);   // still a valid handle to that thread
+#else
+            CHECK_EQ(r.host_tid, tid);
+            HANDLE h = static_cast<HANDLE>(r.host_handle);
+            const DWORD suspended = SuspendThread(h);
+            CHECK_EQ(suspended, 0u);
+            if (suspended != static_cast<DWORD>(-1)) {
+                CONTEXT ctx{};
+                CHECK(GetThreadContext(h, &ctx));
+                CHECK(ctx.pc != 0);
+                CHECK_EQ(ResumeThread(h), suspended + 1);
+            }
+#endif
         }
     CHECK(found);
     nxrt::diag_threads_release(recs);
     CHECK(recs.empty());
+#if !defined(_WIN32)
+    phase = 4;
+#endif
     t.join();
 }

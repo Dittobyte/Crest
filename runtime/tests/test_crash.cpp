@@ -3,6 +3,7 @@
 // In-process cases build reports with crash_build_report() from __except filters; child modes (--child crash_av /
 // crash_trap / crash_stackoverflow) install the real handler, fault, and must exit with code 4 and write a report.
 #include "test_framework.h"
+#include "test_platform.h"
 
 #include "nxrt/abi.h"
 #include "nxrt/diag.h"
@@ -21,6 +22,15 @@
 #include <string>
 #include <thread>
 
+#if !defined(_WIN32)
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <spawn.h>
+#include <string_view>
+#include <sys/wait.h>
+#endif
+
 NXTEST_GROUP(crash)
 
 namespace {
@@ -36,7 +46,11 @@ bool has(const std::string& s, const char* needle) { return s.find(needle) != st
 
 void ensure_symbols() {
     static const bool loaded = (nxrt::symbols_load_map() > 0);
+#if defined(_WIN32)
     CHECK_MSG(loaded, "nxrt_tests.map not loaded (symbols needed for the report)");
+#else
+    CHECK_MSG(loaded, "ELF symbols not loaded (symbols needed for the report)");
+#endif
 }
 
 // The register set and frame chain the fake guest runs with.
@@ -66,7 +80,7 @@ struct GuestFixture {
 }  // namespace
 
 // The fake lifted function. extern "C" keeps the name undecorated in the map, so the report can name it.
-extern "C" __declspec(noinline) void crash_test_fake_guest_fn(::Ctx* c) {
+extern "C" NXTEST_NOINLINE void crash_test_fake_guest_fn(::Ctx* c) {
     if (g_fake_mode == 1) {
         volatile uint64_t v = *g_null_ptr;
         c->x[5] = v;
@@ -76,17 +90,18 @@ extern "C" __declspec(noinline) void crash_test_fake_guest_fn(::Ctx* c) {
 }
 
 // Filter-expression helper: the report is built while the exception context is still live.
-__declspec(noinline) void crash_test_capture(EXCEPTION_POINTERS* ep) { g_report = nxrt::crash_build_report(ep); }
+NXTEST_NOINLINE void crash_test_capture(EXCEPTION_POINTERS* ep) { g_report = nxrt::crash_build_report(ep); }
 
+#if defined(_WIN32)
 // The __try functions hold no C++ objects.
-__declspec(noinline) void run_fake_guest_guarded(::Ctx* c) {
+NXTEST_NOINLINE void run_fake_guest_guarded(::Ctx* c) {
     __try {
         crash_test_fake_guest_fn(c);
     } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
-__declspec(noinline) void raise_guarded(DWORD code) {
+NXTEST_NOINLINE void raise_guarded(DWORD code) {
     __try {
         RaiseException(code, 0, 0, nullptr);
     } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
@@ -94,14 +109,37 @@ __declspec(noinline) void raise_guarded(DWORD code) {
 }
 
 // The fault sits in a called function: without /EHa, clang-cl does not catch a fault in the __try body itself.
-__declspec(noinline) void crash_test_null_write() { *g_null_int = 1; }
+NXTEST_NOINLINE void crash_test_null_write() { *g_null_int = 1; }
 
-__declspec(noinline) void null_write_guarded() {
+NXTEST_NOINLINE void null_write_guarded() {
     __try {
         crash_test_null_write();
     } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
     }
 }
+#else
+template <class F>
+void build_guarded_report(F fn) {
+    nxtest::TestFault fault;
+    REQUIRE(nxtest::capture_fault(fn, fault));
+    auto ep = fault.pointers();
+    crash_test_capture(&ep);
+}
+
+void run_fake_guest_guarded(::Ctx* c) {
+    build_guarded_report([&] { crash_test_fake_guest_fn(c); });
+}
+
+void raise_guarded(DWORD code) {
+    build_guarded_report([&] { RaiseException(code, 0, 0, nullptr); });
+}
+
+NXTEST_NOINLINE void crash_test_null_write() { *g_null_int = 1; }
+
+void null_write_guarded() {
+    build_guarded_report([] { crash_test_null_write(); });
+}
+#endif
 
 // Registers the fixture on this thread, runs the fake guest with `mode`, returns the captured report.
 static std::string run_guest_fault(int mode) {
@@ -123,7 +161,12 @@ NXTEST(write_fault_report_fields) {
     nxrt::diag_note_file("open", "romfs:/test/a.pak");
     const std::string rep = run_guest_fault(0);
     CHECK_MSG(has(rep, "HOST EXCEPTION 0xC0000005"), "access violation header missing");
+#if defined(_WIN32)
     CHECK_MSG(has(rep, "writing address 0x0"), "writing address line missing");
+#else
+    // L3 needs Linux fault context to distinguish reads from writes.
+    CHECK_MSG(has(rep, "accessing address 0x0"), "fault address line missing");
+#endif
     CHECK(has(rep, "host page:"));
     CHECK(has(rep, "write-watch owner=none"));
     CHECK(has(rep, "guest VM:"));
@@ -139,7 +182,12 @@ NXTEST(write_fault_report_fields) {
 NXTEST(read_fault_says_reading) {
     const std::string rep = run_guest_fault(1);
     CHECK_MSG(has(rep, "HOST EXCEPTION 0xC0000005"), "access violation header missing");
+#if defined(_WIN32)
     CHECK_MSG(has(rep, "reading address 0x0"), "reading address line missing");
+#else
+    // L3 needs Linux fault context to distinguish reads from writes.
+    CHECK_MSG(has(rep, "accessing address 0x0"), "fault address line missing");
+#endif
     CHECK_MSG(!has(rep, "writing address"), "a read fault must not say writing");
 }
 
@@ -161,6 +209,9 @@ NXTEST(guest_trap_names_the_code) {
     nxrt::diag_unregister_thread();
     CHECK_MSG(has(g_report, "HOST EXCEPTION 0xE0000001 (GUEST TRAP)"), "guest trap header missing");
     CHECK_MSG(!has(g_report, "reading address"), "a trap is not an access violation");
+#if !defined(_WIN32)
+    CHECK_MSG(!has(g_report, "accessing address"), "a trap is not an access violation");
+#endif
 }
 
 NXTEST(untranslated_instruction_names_the_code) {
@@ -226,7 +277,7 @@ namespace {
 constexpr int kChildExitCode = 4;
 
 // Unbounded on purpose; volatile pad keeps the call from being turned into a loop.
-__declspec(noinline) int crash_test_recurse(int n) {
+NXTEST_NOINLINE int crash_test_recurse(int n) {
     volatile char pad[256];
     pad[0] = static_cast<char>(n);
     if (pad[0] == 123 && n < 0) return 0;  // never true in practice; keeps the function from being provably infinite
@@ -240,11 +291,15 @@ void child_options(int argc, char** argv, nxrt::CrashOptions& o) {
 }
 
 std::string temp_file(const char* prefix) {
+#if defined(_WIN32)
     char dir[MAX_PATH] = {};
     char path[MAX_PATH] = {};
     GetTempPathA(sizeof dir, dir);
     GetTempFileNameA(dir, prefix, 0, path);
     return path;
+#else
+    return nxtest::temp_file(prefix);
+#endif
 }
 
 std::string read_file(const std::string& path) {
@@ -256,6 +311,7 @@ std::string read_file(const std::string& path) {
 
 // Starts this exe as `--child <mode> <report>` with NXRT_LOG pointing at `log`, waits up to 30 s.
 bool run_child(const char* mode, const std::string& report, const std::string& log, DWORD& exit_code) {
+#if defined(_WIN32)
     char exe[MAX_PATH * 4] = {};
     GetModuleFileNameA(nullptr, exe, sizeof exe);
     std::string cmd = std::string("\"") + exe + "\" --child " + mode + " \"" + report + "\"";
@@ -274,6 +330,37 @@ bool run_child(const char* mode, const std::string& report, const std::string& l
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return finished;
+#else
+    if (report.empty() || log.empty()) return false;
+    char exe[] = "/proc/self/exe";
+    char child[] = "--child";
+    char* argv[] = {exe, child, const_cast<char*>(mode), const_cast<char*>(report.c_str()), nullptr};
+    std::string log_env = "NXRT_LOG=" + log;
+    std::vector<char*> env;
+    for (char** e = environ; *e; ++e)
+        if (!std::string_view(*e).starts_with("NXRT_LOG=")) env.push_back(*e);
+    env.push_back(log_env.data());
+    env.push_back(nullptr);
+    pid_t pid;
+    if (::posix_spawn(&pid, exe, nullptr, nullptr, argv, env.data()) != 0) return false;
+
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(30);
+    int status = 0;
+    while (steady_clock::now() < deadline) {
+        const pid_t rc = ::waitpid(pid, &status, WNOHANG);
+        if (rc == pid) {
+            if (WIFEXITED(status)) exit_code = static_cast<DWORD>(WEXITSTATUS(status));
+            else if (WIFSIGNALED(status)) exit_code = static_cast<DWORD>(128 + WTERMSIG(status));
+            return true;
+        }
+        if (rc < 0 && errno != EINTR) return false;
+        std::this_thread::sleep_for(milliseconds(10));
+    }
+    ::kill(pid, SIGKILL);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return false;
+#endif
 }
 
 void remove_temp(const std::string& path) {
@@ -330,7 +417,12 @@ NXTEST(child_access_violation_terminates_with_report) {
     CHECK_MSG(!text.empty(), "no report file written");
     check_report_sections(text);
     CHECK_MSG(has(text, "HOST EXCEPTION 0xC0000005"), "access violation header missing");
+#if defined(_WIN32)
     CHECK_MSG(has(text, "writing address 0x0"), "writing address line missing");
+#else
+    // L3 needs Linux fault context to distinguish reads from writes.
+    CHECK_MSG(has(text, "accessing address 0x0"), "fault address line missing");
+#endif
     CHECK_MSG(has(text, "last guest function entered: f_7100001000"), "guest function not resolved");
     CHECK_MSG(has(text, "romfs:/test/a.pak"), "noted file missing");
     remove_temp(report);
@@ -358,7 +450,12 @@ NXTEST(child_stack_overflow_terminates_with_report) {
     CHECK_MSG(run_child("crash_stackoverflow", report, log, code), "child did not finish within 30 s");
     CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
     const std::string text = read_file(report);
+#if defined(_WIN32)
     CHECK_MSG(has(text, "EXCEPTION 0xC00000FD"), "stack overflow header missing");
+#else
+    // L3 needs Linux stack overflow classification. Check that the ordinary SIGSEGV still produces a report.
+    CHECK_MSG(has(text, "HOST EXCEPTION 0xC0000005"), "access violation header missing");
+#endif
     CHECK_MSG(has(text, "host call stack"), "host call stack missing");
     remove_temp(report);
     remove_temp(log);

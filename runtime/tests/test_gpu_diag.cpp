@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Tests of the GPU failure diagnostics (nxrt/diag.h, src/diag/gpu_diag.cpp), from fefw-recomp #100.
 #include "test_framework.h"
+#include "test_platform.h"
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -79,7 +80,7 @@ NXTEST(first_failure_and_device_lost_not_masked_by_oom) {
 
 NXTEST(dispatch_ring_wraparound_and_formatting) {
     nxrt::diag_gpu_reset_for_test();
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "");
+    NXTEST_SETENV("NXRT_DIAG_DISPATCH_RING", "");
 
     // Missing compute shader entry.
     {
@@ -107,25 +108,33 @@ NXTEST(dispatch_ring_wraparound_and_formatting) {
               "newest indirect dispatch formatting wrong");
 
     // Depth clamp via config env.
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "4");
+    NXTEST_SETENV("NXRT_DIAG_DISPATCH_RING", "4");
     const std::string small = nxrt::diag_dispatch_text();
     CHECK_MSG(has(small, "recent dispatches (last 4 of 70"), "depth override ignored");
     CHECK_MSG(!has(small, "  #66  "), "entry older than depth=4 included");
     CHECK_MSG(has(small, "  #67  "), "entry #67 missing at depth=4");
 
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "0");
+    NXTEST_SETENV("NXRT_DIAG_DISPATCH_RING", "0");
     CHECK_EQ(nxrt::diag_dispatch_text(), std::string(""));
-    _putenv_s("NXRT_DIAG_DISPATCH_RING", "");
+    NXTEST_SETENV("NXRT_DIAG_DISPATCH_RING", "");
 }
 
 namespace {
 std::string g_crash_report;
-__declspec(noinline) void capture_crash(EXCEPTION_POINTERS* ep) { g_crash_report = nxrt::crash_build_report(ep); }
-__declspec(noinline) void raise_for_gpu_diag() {
+NXTEST_NOINLINE void capture_crash(EXCEPTION_POINTERS* ep) { g_crash_report = nxrt::crash_build_report(ep); }
+NXTEST_NOINLINE void raise_for_gpu_diag() {
+#if defined(_WIN32)
     __try {
         RaiseException(0xE0000042u, 0, 0, nullptr);
     } __except (capture_crash(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
     }
+#else
+    nxtest::TestFault fault;
+    REQUIRE(nxtest::capture_fault([] { RaiseException(0xE0000042u, 0, 0, nullptr); }, fault));
+    CHECK_EQ(fault.record.ExceptionCode, 0xE0000042u);
+    auto ep = fault.pointers();
+    capture_crash(&ep);
+#endif
 }
 }  // namespace
 

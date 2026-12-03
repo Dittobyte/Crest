@@ -2,6 +2,7 @@
 // [sched] cpu_limit: the process held to N physical cores for performance tests (nxrt/cpu_limit.h).
 #include "nxrt/cpu_limit.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 
 #include <algorithm>
@@ -119,3 +120,29 @@ int host_cores() {
 }
 
 }  // namespace nxrt
+#else
+#include <algorithm>
+#include <mutex>
+#include <thread>
+
+#include "nxrt/config.h"
+#include "nxrt/cpu_info.h"
+#include "nxrt/log.h"
+
+namespace nxrt {
+
+void cpu_limit_apply() {
+    if (config_get_int("sched", "cpu_limit", 0) <= 0) return;
+    // Linux affinity is per thread. A change to the caller alone would not constrain the process.
+    static std::once_flag once;
+    std::call_once(once, [] {
+        NXLOG_W("sched", "[sched] cpu_limit is not available on Linux (L6)");
+    });
+}
+
+bool cpu_limit_active() { return false; }
+unsigned host_threads() { return std::max(1u, std::thread::hardware_concurrency()); }
+int host_cores() { return std::max(1, cpu::info().cores); }
+
+}  // namespace nxrt
+#endif

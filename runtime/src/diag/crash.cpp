@@ -33,6 +33,9 @@
 #include "nxrt/memory.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
 
 namespace nxrt {
 namespace {
@@ -40,6 +43,7 @@ namespace {
 constexpr DWORD kTrapCode = 0xE0000001u;
 constexpr DWORD kUntranslatedCode = 0xE0000002u;
 constexpr DWORD kGuestBreakCode = 0xE0000003u;   // svcBreak / svcReturnFromException (svc_thread.cpp)
+#if defined(_WIN32)
 // Failures that never reach the unhandled-exception filter, so they ended the process with no report (#132, #127):
 //  - STATUS_HEAP_CORRUPTION: ntdll raises it from inside the heap and ends the process itself (WER) when no handler takes it; only a
 //    vectored handler sees it.
@@ -49,14 +53,23 @@ constexpr DWORD kGuestBreakCode = 0xE0000003u;   // svcBreak / svcReturnFromExce
 constexpr DWORD kHeapCorruptionCode = 0xC0000374u;
 constexpr DWORD kFailFastCode = 0xC0000409u;
 constexpr DWORD kInvalidCrtParamCode = 0xC0000417u;
+#else
+constexpr DWORD kAbortCode = 0xE0000004u;   // SIGABRT in the POSIX shim
+#endif
 constexpr size_t kMaxHostFrames = 32;
 constexpr int kMaxGuestFrames = 24;
+#if defined(_WIN32)
 constexpr DWORD kOverflowWaitMs = 30000;
+#endif
 
 std::mutex g_install_mu;
 bool g_installed = false;
 LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter = nullptr;
+#if defined(_WIN32)
 void* g_veh = nullptr;
+#else
+std::terminate_handler g_prev_terminate = nullptr;
+#endif
 
 // Options copied at install time and read by the handler.
 bool g_path_given = false;  // false: default "<exe>_crash.txt" next to the exe; true with "" : no file
@@ -67,9 +80,12 @@ void (*g_on_report)(const char*, void*) = nullptr;
 void* g_user = nullptr;
 
 std::atomic<DWORD> g_handler_tid{0};           // the thread whose report is being written; 0 = none
+#if defined(_WIN32)
 std::atomic<bool> g_overflow_reported{false};   // the vectored handler already reported this stack overflow
+#endif
 std::atomic<uint32_t> g_reports{0};
 
+#if defined(_WIN32)
 // Stack overflow: the faulting thread has no stack left, so its record and context are copied into these statics and a
 // helper thread builds the report from them.
 EXCEPTION_RECORD g_ov_rec{};
@@ -82,6 +98,7 @@ char g_raw_path[1024] = {};
 HANDLE g_heap_watch_event = nullptr;
 constexpr DWORD kHeapWatchMs = 10000;
 const char* g_failure_what = nullptr;   // the header of a C runtime failure report (report_runtime_failure)
+#endif
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))
@@ -104,6 +121,7 @@ void appendf(std::string& out, const char* fmt, ...) {
     va_end(ap2);
 }
 
+#if defined(_WIN32)
 // True when every byte of [addr, addr+n) is committed, readable and not a guard page. Never faults.
 bool readable(uint64_t addr, uint64_t n) {
     if (n == 0) return true;
@@ -124,6 +142,7 @@ bool readable(uint64_t addr, uint64_t n) {
     }
     return true;
 }
+#endif
 
 // <exe path without extension>_crash.txt
 std::string default_report_path() {
@@ -149,7 +168,12 @@ bool write_file(const std::string& path, const std::string& text) {
 std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD tid) {
     g_reports.fetch_add(1, std::memory_order_relaxed);
     std::string out;
+#if defined(_WIN32)
     const uint64_t rip = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rec->ExceptionAddress));
+#else
+    const uint64_t pc = nx_os_ctx_pc(cx);
+    const uint64_t rip = pc ? pc : reinterpret_cast<uintptr_t>(rec->ExceptionAddress);
+#endif
     const std::vector<ThreadRecord> threads = diag_threads();
 
     // The faulting thread: its registered name and Ctx. The current thread uses its thread-local Ctx; another thread
@@ -166,16 +190,25 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         if (!gctx && t.ctx) gctx = t.ctx;
     }
     if (tid == GetCurrentThreadId()) gctx = diag_thread_ctx();
+#if defined(_WIN32)
     if (gctx && !readable(reinterpret_cast<uint64_t>(gctx), sizeof(::Ctx))) gctx = nullptr;
+#else
+    ::Ctx guest{};
+    gctx = gctx && nx_os_read_self(reinterpret_cast<uintptr_t>(gctx), &guest, sizeof guest) ? &guest : nullptr;
+#endif
 
     // Header.
     const char* code_name = nullptr;
     if (rec->ExceptionCode == kTrapCode) code_name = "GUEST TRAP";
     else if (rec->ExceptionCode == kUntranslatedCode) code_name = "UNTRANSLATED INSTRUCTION";
     else if (rec->ExceptionCode == kGuestBreakCode) code_name = "GUEST BREAK (svcBreak)";
+#if defined(_WIN32)
     else if (rec->ExceptionCode == kHeapCorruptionCode) code_name = "HEAP CORRUPTION";
     else if (rec->ExceptionCode == kFailFastCode || rec->ExceptionCode == kInvalidCrtParamCode)
         code_name = g_failure_what ? g_failure_what : "FAIL FAST";
+#else
+    else if (rec->ExceptionCode == kAbortCode) code_name = "ABORT";
+#endif
     if (code_name) {
         appendf(out, "HOST EXCEPTION 0x%08lX (%s) at host address 0x%llx on thread %s (tid %lu)\n",
                 static_cast<unsigned long>(rec->ExceptionCode), code_name, static_cast<unsigned long long>(rip),
@@ -187,6 +220,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     }
     appendf(out, "  in %s\n", symbols_describe(rip).c_str());
     if (*app_build()) appendf(out, "  build: %s\n", app_build());
+#if defined(_WIN32)
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const ULONG_PTR kind = rec->ExceptionInformation[0];
         const char* what = kind == 0 ? "reading" : kind == 1 ? "writing" : kind == 8 ? "executing" : "accessing";
@@ -198,6 +232,22 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                 (unsigned long long)mbi.BaseAddress, (unsigned long long)mbi.RegionSize, (unsigned long long)mbi.AllocationBase,
                 mbi.State, mbi.Protect, mbi.AllocationProtect, mbi.Type);
         } else appendf(out, "  host page: VirtualQuery failed error=%lu\n", GetLastError());
+#else
+    appendf(out, "  pc 0x%llx, sp 0x%llx, fp 0x%llx\n", static_cast<unsigned long long>(nx_os_ctx_pc(cx)),
+            static_cast<unsigned long long>(nx_os_ctx_sp(cx)), static_cast<unsigned long long>(nx_os_ctx_fp(cx)));
+    if ((rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || rec->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
+        rec->NumberParameters >= 2) {
+        // The shim does not yet distinguish reads, writes and instruction fetches on Linux (L3).
+        const uint64_t addr = rec->ExceptionInformation[1];
+        appendf(out, "  accessing address 0x%llx\n", static_cast<unsigned long long>(addr));
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi)) {
+            appendf(out, "  host page: base=0x%llx size=0x%llx state=0x%lx protect=0x%lx\n",
+                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)),
+                    static_cast<unsigned long long>(mbi.RegionSize), static_cast<unsigned long>(mbi.State),
+                    static_cast<unsigned long>(mbi.Protect));
+        }
+#endif
         out += mem::describe_page(addr);
         out += mem::ww::describe_page(addr);
     }
@@ -231,9 +281,16 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     } else {
         appendf(out, "guest frame chain (x29): lr=0x%llx", static_cast<unsigned long long>(lr(gctx)));
         uint64_t f = fp(gctx);
+#if defined(_WIN32)
         for (int i = 0; i < kMaxGuestFrames && f && readable(f, 16); ++i) {
             const uint64_t next = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(f));
             const uint64_t ret = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(f + 8));
+#else
+        for (int i = 0; i < kMaxGuestFrames && f; ++i) {
+            uint64_t pair[2];
+            if (!nx_os_read_self(f, pair, sizeof pair)) break;
+            const uint64_t next = pair[0], ret = pair[1];
+#endif
             if (ret) appendf(out, " <- 0x%llx", static_cast<unsigned long long>(ret));
             if (next <= f) break;  // frames must go up the stack; anything else is a broken chain
             f = next;
@@ -267,8 +324,14 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     if (threads.empty()) out += "  (none)\n";
     for (const auto& t : threads) {
         char lrbuf[32] = "-";
+#if defined(_WIN32)
         if (t.ctx && readable(reinterpret_cast<uint64_t>(t.ctx), sizeof(::Ctx)))
             std::snprintf(lrbuf, sizeof lrbuf, "0x%llx", static_cast<unsigned long long>(lr(t.ctx)));
+#else
+        ::Ctx thread_ctx{};
+        if (t.ctx && nx_os_read_self(reinterpret_cast<uintptr_t>(t.ctx), &thread_ctx, sizeof thread_ctx))
+            std::snprintf(lrbuf, sizeof lrbuf, "0x%llx", static_cast<unsigned long long>(lr(&thread_ctx)));
+#endif
         appendf(out, "  %s tid=%lu guest_tid=%llu lr=%s\n", t.name.empty() ? "(unnamed)" : t.name.c_str(),
                 static_cast<unsigned long>(t.host_tid), static_cast<unsigned long long>(t.guest_tid), lrbuf);
     }
@@ -294,6 +357,9 @@ char g_mem_hint[256] = {};
 std::string likely_cause() {
     char hint[sizeof g_hint], mem[sizeof g_mem_hint];
     std::unique_lock<std::mutex> lk(g_install_mu, std::try_to_lock);
+#if !defined(_WIN32)
+    if (!lk.owns_lock()) return {};   // the faulting thread may hold the lock
+#endif
     std::memcpy(hint, g_hint, sizeof hint);
     std::memcpy(mem, g_mem_hint, sizeof mem);
     if (lk.owns_lock()) lk.unlock();
@@ -308,6 +374,11 @@ std::string likely_cause() {
 void emit(const std::string& report) {
     const std::string cause = likely_cause();
     const std::string text = cause.empty() ? report : cause + "\n" + report;
+#if !defined(_WIN32)
+    // Leave the report on disk before entering the logger, whose lock the faulting thread may hold.
+    const std::string path = g_path_given ? g_path : default_report_path();
+    if (!path.empty()) write_file(path, text);
+#endif
     for (size_t pos = 0; pos < text.size();) {
         size_t eol = text.find('\n', pos);
         if (eol == std::string::npos) eol = text.size();
@@ -315,13 +386,16 @@ void emit(const std::string& report) {
         pos = eol + 1;
     }
     log_flush();
+#if defined(_WIN32)
     const std::string path = g_path_given ? g_path : default_report_path();
     if (!path.empty()) write_file(path, text);
+#endif
     std::fwrite(text.data(), 1, text.size(), stderr);
     std::fflush(stderr);
     if (g_on_report) g_on_report(text.c_str(), g_user);
 }
 
+#if defined(_WIN32)
 [[noreturn]] void second_exception() {
     std::fputs("nxrt: second exception inside the crash handler, terminating\n", stderr);
     std::fflush(stderr);
@@ -456,6 +530,60 @@ void on_purecall() {
     std::abort();
 }
 
+#else
+struct CrashRequest {
+    EXCEPTION_RECORD rec;
+    CONTEXT ctx;
+    DWORD tid;
+};
+CrashRequest g_request{};
+
+void report_linux_crash() { emit(build_report(&g_request.rec, &g_request.ctx, g_request.tid)); }
+
+LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD me = GetCurrentThreadId();
+    for (;;) {
+        DWORD owner = 0;
+        if (nx_os_crash_on_reporter()) nx_os_crash_exit(g_exit_code);
+        if (g_handler_tid.compare_exchange_strong(owner, me)) break;
+        if (owner == me) nx_os_crash_exit(g_exit_code);
+        Sleep(1);
+    }
+    g_request = {*ep->ExceptionRecord, *ep->ContextRecord, me};
+    if (!nx_os_crash_reporter_run()) {
+        constexpr char msg[] = "nxrt: Linux crash reporter unavailable or timed out\n";
+        nx_os_crash_note(msg, sizeof msg - 1);
+        // Keep ownership if a stalled reporter could still be using the request.
+        if (g_terminate) nx_os_crash_exit(g_exit_code);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (g_terminate) nx_os_crash_exit(g_exit_code);
+    g_handler_tid.store(0, std::memory_order_release);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// After Recompia (Dittobyte/Recompia, runtime/src/diag/crash.cpp at cc422cb3).
+// Note the exception before abort without entering the logger. The shim supplies the SIGABRT context to crash_filter.
+[[noreturn]] void on_terminate() {
+    if (const auto e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& ex) {
+            constexpr char prefix[] = "nxrt: uncaught C++ exception: ";
+            nx_os_crash_note(prefix, sizeof prefix - 1);
+            const char* text = ex.what();
+            nx_os_crash_note(text, std::strlen(text));
+            nx_os_crash_note("\n", 1);
+        } catch (...) {
+            constexpr char msg[] = "nxrt: uncaught C++ exception without a message\n";
+            nx_os_crash_note(msg, sizeof msg - 1);
+        }
+    }
+    std::abort();
+}
+
+#endif
 // [test] crash_kind / crash_after_s: the failure this runtime reports without the unhandled-exception filter, made on purpose from a helper
 // thread, to check the reports (heap: a double free of a process-heap block).
 struct PureBase {
@@ -472,6 +600,7 @@ DWORD WINAPI test_crash_thread(LPVOID arg) {
     Sleep(static_cast<DWORD>(std::clamp<int64_t>(config_get_int("test", "crash_after_s", 30), 0, 86400) * 1000));
     NXLOG_W("crash", "[test] crash_kind = %s: failing now", kind.c_str());
     log_flush();
+#if defined(_WIN32)
     if (kind == "heap") {
         HANDLE heap = GetProcessHeap();
         void* volatile p = HeapAlloc(heap, 0, 64);
@@ -479,20 +608,26 @@ DWORD WINAPI test_crash_thread(LPVOID arg) {
         HeapFree(heap, 0, p);
         for (int i = 0; i < 64; ++i) HeapFree(heap, 0, HeapAlloc(heap, 0, 64));   // in case the second free went unnoticed
     } else if (kind == "abort") {
+#else
+    if (kind == "abort") {
+#endif
         std::abort();
     } else if (kind == "terminate") {
         std::thread([] { throw std::runtime_error("[test] crash_kind = terminate"); }).join();
     } else if (kind == "purecall") {
         PureDerived d;
+#if defined(_WIN32)
     } else if (kind == "invalid_parameter") {
         char buf[4];
         const char* volatile src = "too long for the buffer";
         strcpy_s(buf, sizeof buf, src);
+#endif
     }
     NXLOG_W("crash", "[test] crash_kind = %s: the process went on", kind.c_str());
     return 0;
 }
 
+#if defined(_WIN32)
 LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (ep->ExceptionRecord->ExceptionCode == kHeapCorruptionCode) return heap_corruption(ep);
@@ -510,6 +645,7 @@ LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
     leave_handler();
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
 
 }  // namespace
 
@@ -521,6 +657,7 @@ void crash_install(const CrashOptions& opt) {
     g_exit_code = opt.exit_code;
     g_on_report = opt.on_report;
     g_user = opt.user;
+#if defined(_WIN32)
     {
         const std::string p = g_path_given ? g_path : default_report_path();
         std::snprintf(g_raw_path, sizeof g_raw_path, "%s", p.size() < sizeof g_raw_path ? p.c_str() : "");
@@ -541,8 +678,25 @@ void crash_install(const CrashOptions& opt) {
     ULONG guarantee = 64 * 1024;  // stack reserved for the handlers if the thread overflows
     SetThreadStackGuarantee(&guarantee);
     g_veh = AddVectoredExceptionHandler(0, crash_vectored);
+#else
+    if (g_installed) return;
+    nx_os_symbols_snapshot();
+    if (!nx_os_crash_reporter_start(report_linux_crash))
+        NXLOG_W("crash", "Linux crash reporter could not start; only the shim's signal note is available");
+    g_prev_terminate = std::set_terminate(on_terminate);
+    g_prev_filter = SetUnhandledExceptionFilter(crash_filter);
+#endif
     g_installed = true;
     static std::string test_kind = config_get_str("test", "crash_kind", "");
+#if !defined(_WIN32)
+    if (!test_kind.empty() && test_kind != "abort" && test_kind != "terminate" && test_kind != "purecall") {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            NXLOG_W("crash", "[test] crash_kind = %s is not available on Linux (L2)", test_kind.c_str());
+        });
+        return;
+    }
+#endif
     if (!test_kind.empty())
         if (HANDLE th = CreateThread(nullptr, 0, test_crash_thread, &test_kind, 0, nullptr)) CloseHandle(th);
 }
@@ -551,8 +705,14 @@ void crash_uninstall() {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (!g_installed) return;
     SetUnhandledExceptionFilter(g_prev_filter);
+#if defined(_WIN32)
     if (g_veh) RemoveVectoredExceptionHandler(g_veh);
     g_veh = nullptr;
+#else
+    if (std::get_terminate() == on_terminate) std::set_terminate(g_prev_terminate);
+    nx_os_crash_reporter_stop();
+    g_handler_tid.store(0, std::memory_order_relaxed);
+#endif
     g_installed = false;
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Memory SVC group (src/kernel/svc_memory.cpp), driven through nxrt::svc_dispatch with a local Ctx.
 #include "test_framework.h"
+#include "test_platform.h"
 
 #include "nxrt/abi.h"
 #include "nxrt/kernel.h"
@@ -68,7 +69,7 @@ MemInfo query(uint64_t addr) {
 // The access itself lives in a non-inlined callee: clang-cl's SEH only models faults at call sites (without
 // -fasync-exceptions), so a plain store inside the __try block would not reliably reach the handler.
 // A write probe stores back the byte it read, so the contents are unchanged.
-__declspec(noinline) void access_byte(uint64_t addr, bool write) {
+NXTEST_NOINLINE void access_byte(uint64_t addr, bool write) {
     if (write) {
         volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(addr);
         const uint8_t old = *p;
@@ -80,7 +81,8 @@ __declspec(noinline) void access_byte(uint64_t addr, bool write) {
 }
 
 // 1 when one byte at addr can be read (write = false) or written (write = true), 0 when it raises an access violation.
-__declspec(noinline) int touch(uint64_t addr, bool write) {
+NXTEST_NOINLINE int touch(uint64_t addr, bool write) {
+#if defined(_WIN32)
     int ok = 1;
     __try {
         access_byte(addr, write);
@@ -88,6 +90,9 @@ __declspec(noinline) int touch(uint64_t addr, bool write) {
         ok = 0;
     }
     return ok;
+#else
+    return nxtest::guarded_call([=] { access_byte(addr, write); });
+#endif
 }
 
 uint32_t* word_at(uint64_t addr) { return reinterpret_cast<uint32_t*>(addr); }

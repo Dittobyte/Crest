@@ -33,6 +33,11 @@ constexpr uint64_t kAddrLimit = 0x800000000000ull;  // user-mode address limit o
 constexpr uint64_t kVmEnd = 0x8000000000ull;         // end of the address space reported by vm_query
 constexpr int kAliasTries = 16;
 
+#if !defined(_WIN32)
+// The POSIX shim does not return the Windows page-file growth error. Keep the existing comparisons until L3.
+constexpr DWORD ERROR_COMMITMENT_MINIMUM = 635;
+
+#endif
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 // Whole pages covering [addr, addr+size). False when the range leaves the user address space.

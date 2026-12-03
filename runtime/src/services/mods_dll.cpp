@@ -41,6 +41,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "../os/nx_os_crest.h"
 
 namespace nxrt::services::modapi {
 namespace {
@@ -50,7 +51,11 @@ constexpr const char* kTag = "mods";
 struct Mod {
     std::string name;            // mod folder below [fs] mods, then the DLL's file name
     NxModApi api{};              // the mod's own copy (log() finds the mod by it)
+#if defined(_WIN32)
     HMODULE dll = nullptr;
+#else
+    void* dll = nullptr;
+#endif
     NxModInitFn init = nullptr;
     std::string dir;             // the mod's folder, UTF-8
     std::vector<uint32_t> hooks; // added during nxmod_init, removed if the mod declines
@@ -160,7 +165,7 @@ bool read_site_list(const std::filesystem::path& file, SiteList* out) {
         if (const size_t h = line.find('#'); h != std::string::npos) line.resize(h);
         char kind[32] = {}, arg[80] = {};
         if (std::sscanf(line.c_str(), "%31s %79s", kind, arg) != 2) continue;
-        if (_stricmp(kind, "@nsobid") == 0) out->bid = upper(arg);
+        if (nx_os_stricmp(kind, "@nsobid") == 0) out->bid = upper(arg);
         else out->sites.insert({kind, std::strtoull(arg, nullptr, 16)});
     }
     out->known = true;
@@ -170,10 +175,17 @@ bool read_site_list(const std::filesystem::path& file, SiteList* out) {
 const SiteList& lifted_sites() {
     static const SiteList list = [] {
         SiteList l;
+#if defined(_WIN32)
         wchar_t exe[MAX_PATH * 2];
         const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
         if (n == 0 || n >= std::size(exe)) return l;
         const std::filesystem::path file = std::filesystem::path(exe).replace_extension(L".sites");
+#else
+        std::error_code ec;
+        auto file = nx_os_executable_path(ec);
+        if (ec) return l;
+        file.replace_extension(".sites");
+#endif
         const std::u8string name = file.filename().u8string();
         const char* shown = reinterpret_cast<const char*>(name.c_str());
         if (read_site_list(file, &l)) NXLOG_I(kTag, "this build's hook sites: %zu (%s)", l.sites.size(), shown);
@@ -479,6 +491,7 @@ std::string u8(const std::filesystem::path& p) {
 
 void load_one(const std::string& mod, const std::filesystem::path& mod_dir, const std::filesystem::path& file, uint64_t base) {
     const std::string name = mod + "/" + u8(file.filename());
+#if defined(_WIN32)
     // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR needs a full path (a relative one fails with ERROR_INVALID_PARAMETER): [fs] mods may be relative
     std::error_code ec;
     const std::filesystem::path full = std::filesystem::absolute(file, ec);
@@ -488,9 +501,24 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
         return;
     }
     const auto init = reinterpret_cast<NxModInitFn>(GetProcAddress(dll, "nxmod_init"));
+#else
+    std::error_code ec;
+    const auto full = std::filesystem::absolute(file, ec);
+    std::string why;
+    void* dll = nx_os_open_code_mod((ec ? file : full).c_str(), why);
+    if (!dll) {
+        NXLOG_E(kTag, "%s: cannot be loaded (%s)", name.c_str(), why.c_str());
+        return;
+    }
+    const auto init = reinterpret_cast<NxModInitFn>(nx_os_code_mod_symbol(dll, "nxmod_init"));
+#endif
     if (!init) {
         NXLOG_W(kTag, "%s: no nxmod_init export, not a code mod: unloaded", name.c_str());
+#if defined(_WIN32)
         FreeLibrary(dll);
+#else
+        nx_os_close_code_mod(dll);
+#endif
         return;
     }
     Mod* m = new Mod;
@@ -532,7 +560,11 @@ void load_one(const std::string& mod, const std::filesystem::path& mod_dir, cons
     }
     NXLOG_I(kTag, "%s: loaded, starts at the first frame", name.c_str());
     // nxmod_early (optional): before the game's file system is set up, so the mod can register file edits
+#if defined(_WIN32)
     if (const auto early = reinterpret_cast<NxModEarlyFn>(GetProcAddress(dll, "nxmod_early"))) {
+#else
+    if (const auto early = reinterpret_cast<NxModEarlyFn>(nx_os_code_mod_symbol(dll, "nxmod_early"))) {
+#endif
         st().in_init = m;
         const int rc = early(&m->api, m->dir.c_str());
         st().in_init = nullptr;
@@ -553,7 +585,11 @@ int sites_missing(const std::string& mod_dir) {
     std::error_code ec;
     int missing = 0;
     for (const stdfs::directory_entry& e : stdfs::directory_iterator(stdfs::u8path(mod_dir) / "exefs", ec)) {
-        if (!e.is_regular_file(ec) || _wcsicmp(e.path().extension().c_str(), L".sites") != 0) continue;
+#if defined(_WIN32)
+        if (!e.is_regular_file(ec) || nx_os_wcsicmp(e.path().extension().c_str(), L".sites") != 0) continue;
+#else
+        if (!e.is_regular_file(ec) || nx_os_stricmp(e.path().extension().c_str(), ".sites") != 0) continue;
+#endif
         SiteList want;
         if (!read_site_list(e.path(), &want) || want.bid.empty() || !same_build(want.bid, l.bid)) continue;
         for (const auto& s : want.sites) {
@@ -655,6 +691,13 @@ void load_dll_mods(uint64_t base, uint64_t frame_update) {
     st().loaded = true;
     register_interfaces();   // before any mod can ask (nxmod_early)
     st().main_base = base;
+#if !defined(_WIN32)
+    NXLOG_I(kTag, "native Linux skips Windows code mods (exefs/*.dll); launcher support is planned for L10");
+    if (!config_get_bool("fs", "dll_mods", false)) {
+        NXLOG_I(kTag, "native Linux code mods (exefs/*.so) are off ([fs] dll_mods = false)");
+        return;
+    }
+#endif
     // a mod whose hook sites this build was not lifted with: say so on screen as well as in the log, since its hooks would never run
     for (const RomfsMod& mod : installed_mods()) {
         if (mod.exefs.empty()) continue;
@@ -665,10 +708,12 @@ void load_dll_mods(uint64_t base, uint64_t frame_update) {
         std::lock_guard<std::mutex> lk(st().mu);
         st().notices.push_back(mod.name + ": run Set up (its hook sites are not in this build)");
     }
+#if defined(_WIN32)
     if (!config_get_bool("fs", "dll_mods", true)) {
         NXLOG_I(kTag, "code mods (exefs/*.dll) are off ([fs] dll_mods = false)");
         return;
     }
+#endif
     namespace stdfs = std::filesystem;
     for (const RomfsMod& mod : installed_mods()) {
         if (mod.exefs.empty()) continue;
@@ -676,9 +721,13 @@ void load_dll_mods(uint64_t base, uint64_t frame_update) {
         std::vector<stdfs::path> dlls;
         for (const stdfs::directory_entry& e : stdfs::directory_iterator(stdfs::u8path(mod.exefs), ec)) {
             if (!e.is_regular_file(ec)) continue;
+#if defined(_WIN32)
             std::wstring ext = e.path().extension().wstring();
             std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
             if (ext == L".dll") dlls.push_back(e.path());
+#else
+            if (e.path().extension() == ".so") dlls.push_back(e.path());
+#endif
         }
         std::sort(dlls.begin(), dlls.end());
         for (const stdfs::path& p : dlls) load_one(mod.name, stdfs::u8path(mod.exefs).parent_path(), p, base);
