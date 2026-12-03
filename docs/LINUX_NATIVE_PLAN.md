@@ -443,3 +443,120 @@ Crest: `REV=ed53ec6`, `DIRS="runtime/src runtime/games runtime/apps game-build/f
 Calls against the shim: the identifiers of the coupled Crest files, with `//` comments stripped, matching
 `\b[A-Z][A-Za-z0-9]+[[:space:]]*\(` (562 distinct), intersected with every `\b[A-Z][A-Za-z0-9]+\b` token in
 `git show 608a924c:` of each file under Recompia's `runtime/src/os/` (150 in common).
+
+---
+
+## 6. Execution plan (work packages)
+
+Added 2026-12-03 when the port started. Kept current as steps land: the **Status** column and the notes under each step are the
+record. "Codex" means a `codex exec` agent (`gpt-6.2-sol`, high effort) working in its own git worktree; every result is reviewed,
+built and tested before it is committed, and design and integration decisions are made outside the agents.
+
+### 6.1 Ground rules for the series
+
+- **Branches.** One commit series per step on top of the previous step (`claude/linux-native-216e99` holds the series; a branch
+  `claude/linux-l<N>` marks the end of each step). Commits are prefixed `L<N>:`. Nothing is pushed without the owner's go.
+- **Shim source.** Recompia `origin/main` at `cc422cb3` (2026-11-30), not `608a924c`: since the plan was written the shim was split
+  into per-topic files (`6013477f`, `fa511025`), got SRWLOCK and condition variables on the futex (`b1d4b6d3`), `SuspendThread` and
+  `GetThreadContext` through a signal on Linux (`368d0b02`, which covers the sampler and watchdog item of L11) and named mutexes seen
+  by other processes (`435c7e24`, which covers the core-slot item of L6). The Android files (`os_android_*`) are not taken.
+  `os_posix_mem.cpp` there now reads Recompia-only state (`nxrt/notices.h`, `nxrt/platform_facts.h`, `zero_reclaim`, phone section
+  folders); those calls get a small seam (`nx_os_host_*` hooks the runtime fills in) instead of Crest copies of Recompia's headers.
+- **Crest-only platform needs** become `nx_os_*` functions declared in `runtime/src/os/nx_os_crest.h`, with an inline Windows side
+  that calls exactly the Win32 function the code calls today (so the Windows build compiles to the same code) and a Linux side in
+  `runtime/src/os/os_posix_crest_*.cpp`: the 64-bit address wait, thread affinity and nice, the `memfd_create` heap section, the
+  x86-64 `CONTEXT`. Not more emulated Win32 in the shim.
+- **Exclude list.** `runtime/cmake/linux_excludes.cmake` lists every source the Linux build leaves out, each with the step that
+  removes it from the list. The list only shrinks; a step that adds an entry says why.
+- **Windows check.** No Windows SDK is on the Linux PC that runs the port. Two ways, decided with the owner before L1 (6.3): a local
+  clang-cl cross build against an `xwin` sysroot (base and step built with the same build id, binaries compared), or a CI job on
+  `windows-latest` that does the same comparison. Until one exists, each step states which files it touches on Windows and that
+  every such change sits behind `#ifndef _WIN32` or a CMake Linux branch.
+- **Load.** Builds and agents under `nice -n 10 ionice -c2 -n6`; at most 3 agents, at most 12 parallel compile jobs in total, at most
+  one game lift or game build at a time.
+- **Reviewer pass.** Per step, a separate read-only agent reviews the step's diff; findings are verified before they are reported.
+
+### 6.2 Packages
+
+Size as in §3 (S/M/L). "Parallel" names packages of the same step that touch disjoint files and run as separate agents.
+
+**L1: build skeleton** (sequential; 1c may split by directory)
+
+| Pkg | Files | Done when |
+|---|---|---|
+| 1a | `runtime/src/os/` (shim files from Recompia `cc422cb3` with credit headers; `nx_os_crest.h`), `runtime/src/os/compat/` | shim compiles on its own under `NXRT_LINUX_NATIVE`; excluded on Windows by regex |
+| 1b | `runtime/CMakeLists.txt` (option `NXRT_LINUX_NATIVE`, Linux branch: `NXRT_POSIX`, `_GNU_SOURCE`, compat include path, initial-exec TLS for the shim, `-Wl,--no-dependent-libraries`, test link options), `runtime/cmake/linux_excludes.cmake` | configure with `-DNXRT_LINUX_NATIVE=ON -DNXRT_BUILD_GFX=OFF -DNXRT_BUILD_GAMES=OFF`; without the option a non-Windows configure stops as today |
+| 1c | minimal `#ifndef _WIN32` edits in `src/core`, `src/kernel`, `src/mem`, `src/services`, `src/diag`, `src/eh`, `src/ipc`, `src/loader`, `src/timestep`, `src/testtools`, `src/media` (parallel: kernel+mem+eh+ipc+loader / services+media / diag+core+timestep+testtools) | `libnxrt.a` links; `nxrt_tests` core groups pass on Linux (failing groups listed with the step that fixes them) |
+| 1d | `.github/workflows/build-linux.yml` | configure, build, tests on `ubuntu-24.04` with Clang 18+ |
+
+**L2: shim gaps for the core** (parallel: 2a / 2b / 2c / 2d)
+
+| Pkg | Files | Done when |
+|---|---|---|
+| 2a | `os/nx_os_crest.h`, `os/os_posix_crest_wait.cpp`, `tests/test_linux_os.cpp` | `nx_os_wait64`/`nx_os_wake64`: a 32-bit sequence word beside the 64-bit value, futex wait on it, 64-bit recheck after waking; a test that reproduces `nvn_cmdq.cpp`'s producer/consumer protocol (`nvn_cmdq.cpp` itself switches in L4) |
+| 2b | `src/diag/*` (`cpu_info.cpp`, `fault_watch.cpp`, working-set and memory queries), `gfx`-free callers of CPU sets and power throttling | `/proc`-based memory queries, CPU-set and power-throttling calls as documented no-ops, registry stubs answering "not found"; tests in the Linux group |
+| 2c | `src/services/timezone.cpp` | `GetTimeZoneInformationForYear` replaced on Linux by the system tz database; test against a fixed zone |
+| 2d | `src/core/dispatch.cpp`, `os/nx_os_crest.h` | flat-table base from the ELF image (`dl_iterate_phdr` on the executable); test that a function's offset round-trips |
+
+**L3: memory and faults** (parallel: 3a / 3b)
+
+| Pkg | Files | Done when |
+|---|---|---|
+| 3a | `os/os_posix_crest_mem.cpp` (memfd section), `src/mem/memory.cpp` (`heap_lazy_commit` default off on Linux, behind the existing key), `runtime/docs/CONFIG.md` row | memory groups pass; no file under `/dev/shm` after a killed run |
+| 3b | `src/mem/write_watch.cpp` (signal path), `tests/test_write_watch_storm.cpp` | write-watch group passes, plus a fault-storm test that arms and releases pages from several threads |
+| 3c | `linux_excludes.cmake` (`mem/unmapped.cpp`, `[memory] unmapped_access = crash` on Linux, documented) | stated in CONFIG.md |
+
+**L4: graphics shell** (parallel: 4a / 4b, then 4c)
+
+| Pkg | Files | Done when |
+|---|---|---|
+| 4a | `runtime/cmake/gfx.cmake`, `gfx_deps.cmake` (volk Xlib/XCB/Wayland defines, XDG cache), `tools/textures/src/a2b.cpp`, `bc7e_cpp_dispatch.cpp`, `tools/textures/cmake/a2b_cpp.cmake`, `tools/textures/scripts/fetch_third_party.sh` | transcoder builds on Linux with portable CPUID |
+| 4b | `src/gfx/extras/*_linux.cpp` stubs for DLSS, XeSS, FFX, frame generation; `win_display_posix.cpp`; `haptic.cpp` without `renhdrum` | the vendor entry points answer "not available"; `[dlss] upscaler` falls back to `taau` |
+| 4c | the rest of `src/gfx` (`nvn/*`, `play/*`, `platform.cpp`, `vk_device.cpp`), `nvn_cmdq.cpp` on `nx_os_wait64` | `nxrt_gfx_demo --headless` on lavapipe with 0 validation errors; `nxrt_gfx_tests` on lavapipe and RADV; GPU ASTC self-test on RADV (NVIDIA: no Linux NVIDIA PC here, reported as not run) |
+
+**L5: the game renders natively** (5a / 5b / 5c parallel, then the runs)
+
+| Pkg | Files | Done when |
+|---|---|---|
+| 5a | `recomp/cmake/` (a Linux clang toolchain), `recomp/cmake/NxRecomp.cmake`, `recomp/scripts/build_game.sh` | the six modules lift and compile as ELF static archives with the system clang |
+| 5b | `game-build/fefw/CMakeLists.txt` (Linux branch), `src/fefw_main.cpp` (`SDL_ShowSimpleMessageBox`, `Z:` rewrite under `_WIN32` only), `runtime/src/core/pgo.cpp` (weak symbol), main-thread stack, `game-build/scripts/build_fefw.sh` | `Crest` links |
+| 5c | `runtime/third_party/dav1d/CMakeLists.txt`, `runtime/cmake/media_deps.cmake` (POSIX C build, `NXRT_DAV1D_ASM=OFF`) | dav1d builds and the movie test group passes |
+| 5d | runs | acceptance (1), (2), (4) of §3; (3) against Proton needs a Windows build of the same commit on this PC (6.3) |
+
+Deviation from §3: the developer build links the runtime statically into `Crest`, as the Windows developer build does into
+`Crest.exe`. `libfefw_rt.so` with its version script belongs to the player build and moves to L9, together with acceptance (4)'s
+check that the three flat-table data exports resolve from the shared library; L5 checks the fast path in the static build.
+
+**L6 / L7 / L8** (parallel with each other; the CONFIG.md rows are merged by hand)
+
+| Step | Files | Done when |
+|---|---|---|
+| L6 | `src/kernel/sched.cpp`, `host_place.cpp`, `cpu_limit.cpp`, `starvation_guard.cpp`, `os/os_posix_crest_sched.cpp`, `nx_os_crest.h` | `[sched] linux_affinity`, `[sched] linux_nice`, off by default, each A/B against L5's baseline (§4) |
+| L7 | `src/services/audio_sdl3.cpp` (from Recompia, plus boost and device id), `audio_sink.cpp` | 30 minutes on PipeWire without underruns; a device change while running |
+| L8 | `runtime/third_party/dav1d/` (ELF `config.asm`, `-f elf64`), `media_deps.cmake` | movies at 1440p without dropped frames |
+
+**L9: player build** (one agent): `game-build/release/fefw_build.py` (`x86_64-linux-gnu.2.35` target, both CPU variants, ELF link),
+`game-build/fefw/CMakeLists.txt` (`libfefw_rt.so`, version script from `fefw_rt.def`, `--undefined` per export), `make-release-linux.sh`,
+`.github/workflows/release.yml`. Needs Zig 0.17.0 on this PC (6.3).
+
+**L10: launcher** (one agent): `launcher/src-tauri/src/host.rs` (new), `play.rs`, `dump.rs`, `steam.rs`, `setup.rs`, `update.rs` and the
+pages that name `Crest.exe`; `cargo test`, `clippy`. The Steam Deck check is by hand (owner).
+
+### 6.3 Prerequisites on the porting PC (CachyOS, Ryzen 7 9800X3D, RX 9070 XT on RADV)
+
+| Need | For | State on 2026-12-03 |
+|---|---|---|
+| Clang 23, CMake, Ninja, NASM, SDL3 3.4, validation layers | L1-L8 | present |
+| lavapipe (`vulkan-swrast`) | L4 acceptance | missing (needs a system package) |
+| Python 3.13 venv with `recomp/requirements.txt` (uv) | L5 lift, shader corpus | missing |
+| .NET 10 SDK, Ryujinx sources at the pinned revision | L5 shader cache (title screen) | missing |
+| Zig 0.17.0 | L9; a Windows `Crest.exe` for the Proton side of L5 (3) | missing |
+| Windows SDK sysroot (`xwin`) or a Windows CI job | Windows check | missing |
+| A Windows build of the same commit under Proton | L5 (3), §4 A/B | needs a Windows runtime build (clang-cl + SDK) |
+
+### 6.4 Status
+
+| Step | Status | Commits | Notes |
+|---|---|---|---|
+| Plan | done | this section | |
+| L1-L10 | not started | | |
