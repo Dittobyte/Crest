@@ -1,0 +1,234 @@
+name: Release
+
+# Builds the two player packages on GitHub's runners and makes the GitHub release. No game files are involved: the packages carry the
+# runtime (fefw_rt.dll), the launcher, the lifter, the shader translator and a toolchain; the player's PC lifts and links Crest.exe from
+# their own dump at Set up.
+#
+#   windows  fefw_rt.dll, the launcher and the translator built here, packed by game-build/scripts/make-release.ps1
+#            -> Crest-<version>-win64.zip
+#   linux    the Windows zip repacked by game-build/scripts/make-release-linux.sh (AppImage launcher, Linux Zig, Python and translator)
+#            -> Crest-<version>-linux-x64.tar.gz
+#   publish  a draft release with both files and docs/releases/<version>.md as its notes; the sizes GitHub lists are checked, then
+#            it is published, which creates the tag v<version> on the commit that was built.
+#
+# The version is launcher/src-tauri/tauri.conf.json's (package.json and Cargo.toml must say the same). Run it from Actions. Without
+# "publish" it only builds and keeps the two files as artifacts (any branch); with it, it publishes from master only. A push to a
+# release/** branch makes the same build-only run, so a release branch is checked before its PR merges.
+#
+# Runtime profile (docs/PGO.md, "A release runtime"): when the latest published release has an asset rt.profdata (and
+# rt.profdata.stamp.txt), fefw_rt.dll is built with it and ThinLTO, and the new release carries the same files on. Without one the
+# runtime is built without a profile and make-release.ps1 warns.
+on:
+  push:
+    branches: ['release/**']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the release (off: build only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  RYUBING_GIT: https://git.ryujinx.app/ryubing/ryujinx.git
+  RYUBING_COMMIT: a82350bb774f70fcbd41c9987bf67a3775409963   # keep with make-release-linux.sh and launcher/src-tauri/src/setup.rs
+  VULKAN_SDK_VERSION: 1.4.363.1                               # Set up's lighting shader step ships its spirv-cross and glslang
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          v=$(python3 -c "import json; print(json.load(open('launcher/src-tauri/tauri.conf.json'))['version'])")
+          p=$(python3 -c "import json; print(json.load(open('launcher/package.json'))['version'])")
+          c=$(sed -n 's/^version = "\(.*\)"$/\1/p' launcher/src-tauri/Cargo.toml | head -1)
+          [ "$v" = "$p" ] && [ "$v" = "$c" ] || { echo "::error::versions differ: tauri.conf.json $v, package.json $p, Cargo.toml $c"; exit 1; }
+          [ -f "docs/releases/$v.md" ] || { echo "::error::docs/releases/$v.md (the release notes) is missing"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLISH" = true ]; then
+            [ "$GITHUB_REF" = refs/heads/master ] || { echo "::error::a release publishes from master only (this run: $GITHUB_REF)"; exit 1; }
+            if gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$v" --jq '.[].ref' | grep -qx "refs/tags/v$v"; then
+              echo "::error::tag v$v exists: bump the version first"; exit 1
+            fi
+          fi
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0   # build_id.cmake's git describe
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"   # pip download for CPython 3.13 win_amd64 in make-release.ps1
+
+      - name: LLVM 23 or newer (clang-cl)
+        shell: pwsh
+        run: |
+          # as in build-runtime.yml: the runner's Visual Studio STL needs clang 22 or newer, and Chocolatey's feed is not reliable
+          $cl = 'C:\Program Files\LLVM\bin\clang-cl.exe'
+          $want = '23.1.3'
+          function Major { if ((Test-Path $cl) -and ((& $cl --version | Select-Object -First 1) -match 'version (\d+)')) { [int]$Matches[1] } else { 0 } }
+          $v = Major
+          if ($v -lt 23) {
+            $msi = Join-Path $env:RUNNER_TEMP "LLVM-$want-win64.msi"
+            Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-$want/LLVM-$want-win64.msi" -OutFile $msi
+            $p = Start-Process -FilePath msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+            Write-Output "msiexec exit code: $($p.ExitCode)"
+            $v = Major
+          }
+          & $cl --version
+          if ($v -lt 23) { Write-Output "::error::clang-cl $v is installed; the release runtime is built with LLVM 23 (docs/BUILDING.md)"; exit 1 }
+
+      - name: Ninja and NASM
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
+            $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          }
+          ninja --version
+          nasm -v
+
+      - name: Vulkan SDK (spirv-cross and glslang for the package)
+        shell: pwsh
+        run: |
+          $v = $env:VULKAN_SDK_VERSION
+          $exe = Join-Path $env:RUNNER_TEMP "vulkansdk-$v.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe" -OutFile $exe
+          $root = "C:\VulkanSDK\$v"
+          $p = Start-Process -FilePath $exe -ArgumentList "--root `"$root`" --accept-licenses --default-answer --confirm-command install" -Wait -PassThru
+          if ($p.ExitCode) { Write-Output "::error::Vulkan SDK installer exit code $($p.ExitCode)"; exit 1 }
+          if (-not (Test-Path "$root\Bin\spirv-cross.exe")) { Write-Output "::error::no spirv-cross.exe in $root\Bin"; exit 1 }
+          Add-Content -Path $env:GITHUB_ENV -Value "VULKAN_SDK=$root"
+
+      - name: Runtime profile from the latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p work/pgo
+          tag=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -n "$tag" ] && gh release download "$tag" -R "$GITHUB_REPOSITORY" -p rt.profdata -p rt.profdata.stamp.txt -D work/pgo 2>/dev/null \
+             && [ -f work/pgo/rt.profdata ]; then
+            echo "runtime profile from $tag"
+            echo "NX_RT_FLAGS=-fprofile-instr-use=$(cygpath -m "$PWD/work/pgo/rt.profdata") -flto=thin" >> "$GITHUB_ENV"
+          else
+            rm -rf work/pgo
+            echo "::warning::no rt.profdata on the latest release: fefw_rt.dll is built without a runtime profile"
+          fi
+
+      - name: Texture transcoder (third-party sources, ISPC build)
+        shell: pwsh
+        run: |
+          pwsh -File tools/textures/scripts/fetch_third_party.ps1
+          pwsh -File tools/textures/scripts/build.ps1 -Ispc -Jobs 4
+
+      - name: fefw_rt.dll
+        shell: pwsh
+        run: pwsh -File game-build/scripts/build_fefw.ps1 -Target fefw_rt -BuildDir build/rtdll -CMakeArgs "-DFEFW_RT_DLL=ON -DNXRT_DAV1D_ASM=ON" -Jobs 4
+
+      - name: Ryujinx sources for the shader translator
+        shell: pwsh
+        run: |
+          git clone -q --filter=blob:none --no-checkout $env:RYUBING_GIT work\refs\ryubing
+          git -C work\refs\ryubing checkout -q $env:RYUBING_COMMIT
+          pwsh -File tools\shaders\scripts\setup_ryujinx.ps1 -Ryubing work\refs\ryubing
+
+      - name: Package (launcher, translator, toolchain, checks)
+        shell: pwsh
+        run: pwsh -File game-build\scripts\make-release.ps1 -Version ${{ needs.version.outputs.version }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: work/release/Crest-*-win64.zip
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: hashFiles('work/pgo/rt.profdata') != ''
+        with:
+          name: pgo
+          path: work/pgo/
+          if-no-files-found: ignore
+
+  linux:
+    needs: [version, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Packages (Tauri's Linux build packages, rsync, file)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential file curl git rsync unzip python3 \
+            libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows
+          path: win
+      - name: Package
+        run: bash game-build/scripts/make-release-linux.sh "win/Crest-${{ needs.version.outputs.version }}-win64.zip" --out work/release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: work/release/Crest-*-linux-x64.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish
+    needs: [version, windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Draft, attach, check, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          ls -l assets
+          gh release create "v$V" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" --title "Crest $V" --notes-file "docs/releases/$V.md" assets/*
+          for f in assets/*; do
+            n=$(basename "$f"); want=$(stat -c %s "$f")
+            got=$(gh release view "v$V" -R "$GITHUB_REPOSITORY" --json assets --jq ".assets[] | select(.name == \"$n\") | .size")
+            [ "$got" = "$want" ] || { echo "::error::$n: GitHub lists '$got' bytes, built $want; the release stays a draft"; exit 1; }
+          done
+          gh release edit "v$V" -R "$GITHUB_REPOSITORY" --draft=false

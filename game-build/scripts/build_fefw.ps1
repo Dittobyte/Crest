@@ -1,4 +1,4 @@
-# Configure + build ObeliskChamber.exe into game-build\fefw\build\<config> (runtime sources are compiled in; the six lifted libraries are imported
+# Configure + build Crest.exe into game-build\fefw\build\<config> (runtime sources are compiled in; the six lifted libraries are imported
 # from work\build\fefw). -Target fefw_obj compiles fefw_main.cpp only (a check that needs no lifted libraries). -BuildDir puts the build
 # elsewhere (a path relative to game-build\fefw, or absolute), so that several builds can run side by side.
 param([string]$Config = "Release", [switch]$Clean, [string]$LibDir = $env:FEFW_LIB_DIR, [string]$Target = "fefw",
@@ -33,10 +33,10 @@ $tgt = if ($Target -eq "fefw_obj") { "CMakeFiles/fefw.dir/src/fefw_main.cpp.obj"
 cmd /c "call `"$env_cmd`" && $cfg && cmake --build `"$bd`" --target $tgt -j $Jobs"
 $code = $LASTEXITCODE
 if ($code -ne 0) { exit $code }
-# ObeliskChamber.exe only: the site list its libraries were lifted with goes next to it (the CMake POST_BUILD copy exists only when main.sites
+# Crest.exe only: the site list its libraries were lifted with goes next to it (the CMake POST_BUILD copy exists only when main.sites
 # was there at configure time). Other targets (fefw_rt, fefw_obj) get no copy.
 if ($Target -eq "fefw") {
     $main_sites = Join-Path $LibDir "main.sites"
-    if (Test-Path $main_sites) { Copy-Item -Path $main_sites -Destination (Join-Path $bd "ObeliskChamber.sites") -Force }
+    if (Test-Path $main_sites) { Copy-Item -Path $main_sites -Destination (Join-Path $bd "Crest.sites") -Force }
 }
 exit 0

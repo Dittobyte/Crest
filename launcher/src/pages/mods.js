@@ -104,7 +104,7 @@ export async function render(el, ctx) {
       </div>`;
   }
 
-  // Code patches and hooks are compiled into ObeliskChamber.exe by Setup: the banner says so and runs that build here.
+  // Code patches and hooks are compiled into Crest.exe by Setup: the banner says so and runs that build here.
   function buildBanner() {
     if (building) {
       const pct = building.total ? Math.floor((100 * building.done) / building.total) : null;

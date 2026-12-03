@@ -1,8 +1,8 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "ObeliskChamber",
-  "repo": "xinthefreefallxai/ObeliskChamber",
+  "name": "Crest",
+  "repo": "Dittobyte/Crest",
   "system": {
     "windows": {
       "version": "10",
@@ -34,7 +34,7 @@
   ],
   "prepare": {
     "program": [
-      "ObeliskChamber-launcher.exe"
+      "Crest-launcher.exe"
     ],
     "args": [
       "--prepare",
@@ -42,12 +42,12 @@
     ],
     "label": "Building the game from your dump (an hour or more the first time)",
     "done": [
-      "{install}/ObeliskChamber.exe"
+      "{install}/Crest.exe"
     ]
   },
   "start": {
     "program": [
-      "ObeliskChamber.exe"
+      "Crest.exe"
     ]
   },
   "saves": [
@@ -83,7 +83,7 @@
       "format": "ini",
       "file": [
         {
-          "path": "{install}/ObeliskChamber.ini"
+          "path": "{install}/Crest.ini"
         }
       ]
     }

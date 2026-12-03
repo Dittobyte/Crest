@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Reads and edits the runtime's ini files in the run folder: ObeliskChamber.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the
+//! Reads and edits the runtime's ini files in the run folder: Crest.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the
 //! play-mode file the game writes on its first start). The key schema lives in the frontend; this side moves `section.key` values in
 //! and out with the careful line editor in ini.rs, so comments and unknown keys survive.
 
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const GAME_INI: &str = "ObeliskChamber.ini";
+pub const GAME_INI: &str = "Crest.ini";
 /// The game's settings file before the project was renamed.
 const OLD_GAME_INI: &str = "fefw.ini";
 
@@ -20,7 +20,7 @@ pub fn game_ini(dir: &Path) -> PathBuf {
     let new = dir.join(GAME_INI);
     if !new.exists() {
         if let Ok(text) = fs::read_to_string(dir.join(OLD_GAME_INI)) {
-            let _ = fs::write(&new, text.replace("fefw.log", "ObeliskChamber.log"));
+            let _ = fs::write(&new, text.replace("fefw.log", "Crest.log"));
         }
     }
     new
@@ -38,7 +38,7 @@ pub struct SettingsDump {
 
 #[derive(Deserialize)]
 pub struct Edit {
-    /// "game" (ObeliskChamber.ini) or "controls" (controls.ini)
+    /// "game" (Crest.ini) or "controls" (controls.ini)
     pub file: String,
     pub section: String,
     pub key: String,
@@ -123,7 +123,7 @@ fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
 
 /// The paths setup owns that lie inside the game folder, rewritten relative to it ("exefs", "mods", "shader_cache/spirv", and
 /// "nup_dump/..." for an unpacked .nup), as [fs] save_dir already is. For `--prepare` (prepare.rs): RecompLauncher starts
-/// ObeliskChamber.exe in the game folder without this launcher, and can move that folder (Manage > Move) without running the
+/// Crest.exe in the game folder without this launcher, and can move that folder (Manage > Move) without running the
 /// setup step again, so absolute paths there would point at the old place. Paths outside the folder (a dump folder elsewhere) stay
 /// as they are. This launcher writes them absolute again before its own Play (play_paths_ok), which is harmless.
 pub fn relative_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
@@ -189,12 +189,12 @@ pub fn install_locales(dir: &Path, p: &Paths) {
     }
 }
 
-/// Writes ObeliskChamber.ini's paths (kept: every other key, and a save folder the player chose). Used by setup and before every Play.
+/// Writes Crest.ini's paths (kept: every other key, and a save folder the player chose). Used by setup and before every Play.
 pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = game_ini(dir);
     let new = !path.exists();
     let mut ini = load(&path).unwrap_or_else(|| {
-        Ini::parse("; ObeliskChamber.ini: settings of ObeliskChamber.exe. Every key is described in runtime/docs/CONFIG.md. The launcher writes [fs], [aoc] and [nvn] paths.\n")
+        Ini::parse("; Crest.ini: settings of Crest.exe. Every key is described in runtime/docs/CONFIG.md. The launcher writes [fs], [aoc] and [nvn] paths.\n")
     });
     let mut changed = new;
     let _ = fs::create_dir_all(p.mods());
@@ -212,7 +212,7 @@ pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     }
     if new {
         // a first ini: the log next to it, the built-in temporal upscaler, the game's own frame rate
-        ini.set("log", "path", "ObeliskChamber.log");
+        ini.set("log", "path", "Crest.log");
         ini.set("log", "level", "info");
         ini.set("boot", "gfx", "window");
         ini.set("dlss", "upscaler", "taau");
@@ -230,10 +230,10 @@ mod tests {
 
     #[test]
     fn prepare_writes_the_paths_inside_the_game_folder_relative() {
-        let dir = std::env::temp_dir().join(format!("oc_relpaths_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crest_relpaths_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let elsewhere = std::env::temp_dir().join("oc_relpaths_dump");
+        let elsewhere = std::env::temp_dir().join("crest_relpaths_dump");
         let p = Paths {
             repo: dir.clone(),
             exefs: elsewhere.join("exefs"),

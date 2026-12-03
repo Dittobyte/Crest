@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The Fire Emblem: Fortune's Weave game module (docs/GAME_BOUNDARY.md): what the game-independent base needs to run this title, as one
-// nxrt::game::Info. Libraries (games/ObeliskChamber/CMakeLists.txt), each a superset of the one before:
-//   nxrt_game_ObeliskChamber_data   identity, file names (pure data)        the launcher           nxrt_register_game_ObeliskChamber_data()
-//   nxrt_game_ObeliskChamber_core   + title facts (needs nxrt)              the tests              nxrt_register_game_ObeliskChamber_core()
-//   nxrt_game_ObeliskChamber        + play-mode hooks (needs nxrt_gfx)      ObeliskChamber.exe              nxrt_register_game_ObeliskChamber()
-// Play mode: the 60 fps option and the game clock log (ObeliskChamber_play.cpp), the button glyphs (ObeliskChamber_prompts.cpp); no timestep or probes yet. The game exe
-// (game-build/fefw/fefw_main.cpp) calls nxrt_register_game_ObeliskChamber() before nxrt::init().
+// nxrt::game::Info. Libraries (games/Crest/CMakeLists.txt), each a superset of the one before:
+//   nxrt_game_Crest_data   identity, file names (pure data)        the launcher           nxrt_register_game_Crest_data()
+//   nxrt_game_Crest_core   + title facts (needs nxrt)              the tests              nxrt_register_game_Crest_core()
+//   nxrt_game_Crest        + play-mode hooks (needs nxrt_gfx)      Crest.exe              nxrt_register_game_Crest()
+// Play mode: the 60 fps option and the game clock log (Crest_play.cpp), the button glyphs (Crest_prompts.cpp); no timestep or probes yet. The game exe
+// (game-build/fefw/fefw_main.cpp) calls nxrt_register_game_Crest() before nxrt::init().
 #pragma once
 
 #include <cstddef>
@@ -16,9 +16,9 @@
 
 struct Ctx;   // nxrt/abi.h: the guest registers
 
-void nxrt_register_game_ObeliskChamber();
-void nxrt_register_game_ObeliskChamber_core();
-void nxrt_register_game_ObeliskChamber_data();
+void nxrt_register_game_Crest();
+void nxrt_register_game_Crest_core();
+void nxrt_register_game_Crest_data();
 
 namespace nxrt::play {
 class GameHost;
@@ -29,12 +29,12 @@ namespace nxrt::gfx {
 class Overlay;
 }
 
-namespace nxrt::games::ObeliskChamber {
-const game::Info& data_info();     // ObeliskChamber_data.cpp
-const game::Info& core_info();     // ObeliskChamber_core.cpp
-const game::Info& full_info();     // ObeliskChamber_game.cpp
+namespace nxrt::games::Crest {
+const game::Info& data_info();     // Crest_data.cpp
+const game::Info& core_info();     // Crest_core.cpp
+const game::Info& full_info();     // Crest_game.cpp
 
-// ObeliskChamber_play.cpp
+// Crest_play.cpp
 void play_install(uint64_t base, play::GameHost* host, const play::Settings& s);
 void play_remove();
 // The game's clock against real time over the last few seconds (sampled once a second) and the frame-rate options read at start.
@@ -50,7 +50,7 @@ struct ClockInfo {
 ClockInfo clock_info();
 void set_clock_log(int period_s);   // live
 
-// ObeliskChamber_frame.cpp: per-frame amounts kept at their real speed at 60 and 120 fps ([fefw] frame_fixes, frame_fixes_skip)
+// Crest_frame.cpp: per-frame amounts kept at their real speed at 60 and 120 fps ([fefw] frame_fixes, frame_fixes_skip)
 void frame_install(uint64_t base);
 void frame_step(float step, int target);   // once per frame (the time manager's step, frames of 1/59.94 s; the target frame rate)
 void frame_set_enabled(bool on);           // live
@@ -65,15 +65,15 @@ struct FrameFixInfo {
 FrameFixInfo frame_info();
 const char* frame_group_name(int g);
 
-// ObeliskChamber_detail.cpp: [fefw] reflections / ambient_occlusion / crowd_detail / scenery_detail, edits of the game's graphics settings
+// Crest_detail.cpp: [fefw] reflections / ambient_occlusion / crowd_detail / scenery_detail, edits of the game's graphics settings
 // files as the RomFS is set up (play mode install, before the game starts; applies at the next start)
 void detail_install();
 std::string detail_summary();      // "" when nothing is changed
 
-// ObeliskChamber_menu.cpp: the F1 menu (GamePlay::settings_menu)
+// Crest_menu.cpp: the F1 menu (GamePlay::settings_menu)
 void settings_menu(play::UiHost& host, gfx::Overlay& overlay);
 
-// ObeliskChamber_res.cpp: [fefw] output / render_ratio / render / shadow_size / quality (the render configs, notes/resolution.md)
+// Crest_res.cpp: [fefw] output / render_ratio / render / shadow_size / quality (the render configs, notes/resolution.md)
 void res_install(uint64_t base);
 // Settings the Recomp Options screen changes while the game runs (main thread).
 void res_live_apply(bool force);     // [fefw] render_ratio, shadow_size, quality were written; force: rebuild though the size is the same
@@ -83,16 +83,16 @@ void play_set_rate(int fps);         // 30, 60, 120 or 240 (testing)
 void play_set_smooth(int mode);      // -1 auto, 0 off, 1 on
 // The render-target pool's allocator was given room past the pool ([fefw] rt_pool_overflow_mb): renders above half of a 2160p output fit.
 bool res_rt_pool_extended();
-// ObeliskChamber_crowd.cpp: [fefw] npc_distance scales the hub crowd's NPC model limit, display distance and draw budget (1 = the game's own:
+// Crest_crowd.cpp: [fefw] npc_distance scales the hub crowd's NPC model limit, display distance and draw budget (1 = the game's own:
 // nothing installed). Installed from play_install, removed from play_remove.
 void crowd_install(uint64_t base);
-// The game's file cache (ObeliskChamber_filecache.cpp): a "file cache" line every [fefw] file_cache_log seconds, and [fefw] file_cache_mb.
+// The game's file cache (Crest_filecache.cpp): a "file cache" line every [fefw] file_cache_log seconds, and [fefw] file_cache_mb.
 void filecache_install(uint64_t base);
 uint64_t filecache_used_bytes();     // 0 before the game's set-up or when the build does not match
 uint64_t filecache_budget_bytes();
 void crowd_remove();
 
-// ObeliskChamber_wide.cpp: outputs wider than 16:9 ([fefw] ultrawide; hooks after Kompas9's ultrawide patch). res_install calls wide_install with
+// Crest_wide.cpp: outputs wider than 16:9 ([fefw] ultrawide; hooks after Kompas9's ultrawide patch). res_install calls wide_install with
 // the output it gives the game; nothing is installed unless that output is wider than 16:9.
 std::string wide_mode();                             // [fefw] ultrawide: "auto" or "off"
 bool wide_aspect(int w, int h);                      // wider than 16:9 (by more than 1 %)
@@ -108,7 +108,7 @@ struct WideInfo {
 };
 WideInfo wide_info();
 
-// ObeliskChamber_mouse.cpp: the game's own Joy-Con 2 mouse controls, read for the log, the tests and the F1 menu
+// Crest_mouse.cpp: the game's own Joy-Con 2 mouse controls, read for the log, the tests and the F1 menu
 struct MouseInfo {
     bool valid = false;
     bool mode = false;                 // the game is in its mouse controls
@@ -123,18 +123,18 @@ void mouse_install(uint64_t base);
 void mouse_frame();                    // main thread, once per frame
 MouseInfo mouse_info();
 
-// ObeliskChamber_sysmenu.cpp: a "Recomp Options" entry under System in the game's + menu that opens the F1 menu ([fefw] system_menu_entry)
+// Crest_sysmenu.cpp: a "Recomp Options" entry under System in the game's + menu that opens the F1 menu ([fefw] system_menu_entry)
 void sysmenu_install(uint64_t base);
 void sysmenu_frame();                  // main thread, once per frame
-// ObeliskChamber_menu.cpp: the next time the overlay shows, it is the quit prompt (Yes exits as the F1 menu's Quit game does, No / B
+// Crest_menu.cpp: the next time the overlay shows, it is the quit prompt (Yes exits as the F1 menu's Quit game does, No / B
 // closes it) instead of the settings menu. From the System menu's Quit Game entry ([fefw] system_menu_quit).
 void menu_ask_quit();
-// ObeliskChamber_msg.cpp: our messages in the game's message files (the dialogs' file, every language), so the game's own dialogs show
+// Crest_msg.cpp: our messages in the game's message files (the dialogs' file, every language), so the game's own dialogs show
 // our text. msg_install before the game's file system is set up; msg_ready once a file got them.
-constexpr const char* kQuitMid = "MID_ObeliskChamber_Quit_Confirm";
+constexpr const char* kQuitMid = "MID_Crest_Quit_Confirm";
 void msg_install();
 bool msg_ready();
-// ObeliskChamber_optmenu.cpp: the recomp's settings as a screen of the game's own Options class, opened by that entry ([fefw] native_options)
+// Crest_optmenu.cpp: the recomp's settings as a screen of the game's own Options class, opened by that entry ([fefw] native_options)
 void optmenu_install(uint64_t base);
 void optmenu_frame();                  // main thread, once per frame
 bool optmenu_open(::Ctx* c, uint64_t item);   // from the entry's ACall; false: not available (the F1 menu is used)
@@ -161,17 +161,17 @@ struct OptList {
 bool optmenu_open_list(::Ctx* c, uint64_t item, const OptList& list);
 void optmenu_close_list(::Ctx* c);      // closes the open list as B on a row does
 void optmenu_release_help();            // a Load from the list goes ahead: give back the details box block our menus hold ([fefw] help_unblock)
-// ObeliskChamber_saveslot.cpp: several copies of the game's save folder ("000", "001", ...) chosen from the game's own Continue, New Game, Delete Save
+// Crest_saveslot.cpp: several copies of the game's save folder ("000", "001", ...) chosen from the game's own Continue, New Game, Delete Save
 // and Save entries ([fefw] save_slots, [fefw] save_slot)
 void saveslot_install(uint64_t base);
 void saveslot_frame();                 // main thread, once per frame
-// ObeliskChamber_modmenu.cpp: the title's DLC entry reads "DLC / Mods" and opens a list of the mods folder with an on / off switch per mod
+// Crest_modmenu.cpp: the title's DLC entry reads "DLC / Mods" and opens a list of the mods folder with an on / off switch per mod
 // ([fefw] mod_menu)
 void modmenu_install(uint64_t base);
 void modmenu_frame();                  // main thread, once per frame
 
-// ObeliskChamber_prompts.cpp: the button glyphs of the game's text follow the controller in use ([prompts] style; notes/prompts.md)
+// Crest_prompts.cpp: the button glyphs of the game's text follow the controller in use ([prompts] style; notes/prompts.md)
 void prompts_install(play::GameHost* host);
 void prompts_remove();
 void prompts_frame();      // main thread, once per frame (GamePlay::frame)
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

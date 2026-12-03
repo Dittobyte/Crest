@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave: messages of our own in the game's message files, so the game's own dialogs can show our text (the System
-// menu's Quit Game prompt, ObeliskChamber_optmenu.cpp optmenu_ask_quit).
+// menu's Quit Game prompt, Crest_optmenu.cpp optmenu_ask_quit).
 //
 // The game reads Msg/<language>/<name>.msbt (MsgStdBn, Nintendo's LMS message format) and looks a message up by its label, a C string
 // ("MID_Restart_ReturnTitle_Confirm"); a label no file has shows as nothing. As the RomFS is laid out (services/mods_dll.cpp
@@ -9,7 +9,7 @@
 // style (TSY1); ATO1 (attribute offsets, per attribute) is copied as it is. Another section (AOCM in this game: a 16-bit count, then a byte
 // a message) that holds one entry a message gets MID_Sys_Yes's again; otherwise it is copied as it is (logged). A file with an ATR1 string area after its records, or a label
 // table with another hash, is left as it is, and our dialog then falls back to the overlay's prompt.
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 
 #include <zstd.h>
 
@@ -24,7 +24,7 @@
 #include "nxrt/mod_api.h"
 #include "nxrt/services_api.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 namespace {
 constexpr const char* kTag = "fefw.msg";
 constexpr const char* kAnchor = "MID_Sys_Yes";   // the yes / no dialogs' own label: the file every dialog can read
@@ -391,4 +391,4 @@ void msg_install() {
 
 bool msg_ready() { return g_files.load() > 0; }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

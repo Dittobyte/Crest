@@ -26,7 +26,7 @@
  *     Set up lifts the game with main.sites plus the sites of the installed mods, so after installing, updating or removing such a
  *     mod the game is built again (the Play page says the build is out of date). A mod switched off in mod.ini keeps its sites (a
  *     site with no hook attached only passes through), so switching it on or off needs only the next start. Set up writes the list
- *     main was lifted with next to ObeliskChamber.exe (ObeliskChamber.sites); the runtime checks hook_inline / hook_mid /
+ *     main was lifted with next to Crest.exe (Crest.sites); the runtime checks hook_inline / hook_mid /
  *     hook_entry in main against it (a warning in the log for a site this build lacks) and, at start, the installed mods' .sites
  *     files: a mod whose sites are missing is named on screen and marked "needs Set up" in the game's Mods menu.
  *     The condition flags (NZCV) are kept inside each lifted function, not in the Ctx: a hook must not read or set c->N, c->Z,
@@ -61,7 +61,7 @@
  *   - (version 6) ask for a named interface table (get_interface): a lookup by name and version, so a feature is discovered
  *     instead of inferred from the API version. Interface tables start with size and version and grow only at the end; names are
  *     ASCII, case-sensitive and owned by a project prefix. This runtime answers "nxp.nxmod" (version 1: this table itself, so a
- *     plugin built on a shared layer such as Trinity reaches hooks, guest calls, memory and file edits) and "obeliskchamber.list"
+ *     plugin built on a shared layer such as Trinity reaches hooks, guest calls, memory and file edits) and "crest.list"
  *     (version 1, NxModListApi: open_list). Version 6 is the one the three ports agreed in fefw-recomp issue #165, with the same
  *     member at the same place as EmblemWeave's version 6. Rules: docs/MOD_INTERFACES.md.
  *
@@ -71,7 +71,7 @@
  * of the two names, and version 5 adds panel_visible where EmblemWeave has it. A mod that needs open_list checks version >= 4 and
  * that the runtime is this one (a game module that offers no list screen answers 0); a mod that needs panels checks version >= 4
  * (EmblemWeave) or >= 5 (this runtime): both work in both. From version 6 a mod asks for open_list by name instead
- * (get_interface(api, "obeliskchamber.list", 1)), which is NULL on the other ports: the shared member stays for mods built before.
+ * (get_interface(api, "crest.list", 1)), which is NULL on the other ports: the shared member stays for mods built before.
  *
  * Loading can be turned off with [fs] dll_mods = false. A DLL runs with the same rights as the game: install only mods you trust.
  */
@@ -256,13 +256,13 @@ typedef struct NxModApi {
 
     /* The interface table named `name` (docs/MOD_INTERFACES.md), or NULL. Version 0 asks for any compatible version; a version newer
      * than the table this runtime provides is NULL. `get_interface(api, name, 0) != NULL` is how a mod asks whether an interface
-     * exists. "nxp.nxmod" (version 1) answers `api` itself; "obeliskchamber.list" (version 1) an NxModListApi. May be called from
+     * exists. "nxp.nxmod" (version 1) answers `api` itself; "crest.list" (version 1) an NxModListApi. May be called from
      * nxmod_early and from any thread; a returned table stays valid for the run. */
     NxModGetInterfaceFn get_interface;
 } NxModApi;
 
-/* "obeliskchamber.list" (version 1): the list screen of version 4 (open_list), by name. size = sizeof(NxModListApi) of the runtime. */
-#define NXMOD_LIST_INTERFACE "obeliskchamber.list"
+/* "crest.list" (version 1): the list screen of version 4 (open_list), by name. size = sizeof(NxModListApi) of the runtime. */
+#define NXMOD_LIST_INTERFACE "crest.list"
 typedef struct NxModListApi {
     uint32_t size;
     uint32_t version;

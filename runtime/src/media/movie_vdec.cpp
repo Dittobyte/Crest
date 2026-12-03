@@ -6,7 +6,7 @@
 // 0x1900000-0x1907xxx) registers VideoFrames with its own buffers, hands packets to DecodeAsync on the input event, takes pictures with
 // AcquireVideoFrame on the output event and gives them back with ReleaseVideoFrame. The frames are the game's: this writes the fields their
 // accessors read. Pictures are NV12 at the picture's width: the player's CPU-frame path. The console's player uses native images, which the
-// host cannot fill, so the game module selects the other path (games/ObeliskChamber/ObeliskChamber_play.cpp).
+// host cannot fill, so the game module selects the other path (games/Crest/Crest_play.cpp).
 //
 // Unlike the fork, a host thread per decoder decodes ahead (a 1440p picture takes tens of milliseconds, which stalled the game's main thread
 // when it was decoded inside ReleaseVideoFrame). Up to g_ahead pictures ([media] video_decode_ahead) wait as refcounted dav1d pictures in
@@ -969,7 +969,7 @@ bool install_movie_decoder_hle() {
         if (gi.platform != game::Platform::Switch2 || !gi.movie_video_decoder) return;
         // skip: the decoder is installed as for host, but it answers each movie's first packet with the end of the stream and decodes
         // nothing, so the player ends the movie as when it plays out. Failing the open instead (as before) crashed on movies whose event
-        // code does not check it: MV40_23, on touching an obelisk in the Obelisk Chamber (#233).
+        // code does not check it: MV40_23 (#233).
         g_skip = config_get_str("media", "movies", "host") == "skip";
         g_log = config_get_bool("media", "video_decoder_log", false);
         const int64_t auto_threads = std::clamp<int64_t>(static_cast<int64_t>(nxrt::host_threads()) / 2, 4, 8);

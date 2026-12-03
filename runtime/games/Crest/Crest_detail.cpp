@@ -13,8 +13,8 @@
 //
 // The files and keys are the ones Fortune's Eden (TheSneakyBadger, GPL-3.0-or-later) changes for its Performance settings: technique only,
 // this code is our own. Every change keeps each value's MessagePack encoding, so the file keeps its size and layout; a file that does not
-// parse is left as it is. The Low graphics preset (ObeliskChamber_presets.h) turns all four down.
-#include "ObeliskChamber_game.h"
+// parse is left as it is. The Low graphics preset (Crest_presets.h) turns all four down.
+#include "Crest_game.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -27,7 +27,7 @@
 #include "nxrt/mod_api.h"
 #include "nxrt/services_api.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 namespace {
 
 constexpr const char* kTag = "fefw";
@@ -288,4 +288,4 @@ std::string detail_summary() {
     return b;
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

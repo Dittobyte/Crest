@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The pipeline build before play (S1). `ObeliskChamber.exe --build-pipelines` builds every pipeline the player's own earlier sessions
+//! The pipeline build before play (S1). `Crest.exe --build-pipelines` builds every pipeline the player's own earlier sessions
 //! recorded (pipeline_keys.bin in the run folder) into the pipeline cache on most of the cores, with no game running, so the boot prewarm
 //! and the first visit to each place do not compete with the game for them. Nothing is shipped: a player with no recorded keys has
 //! nothing to build.
 //!
 //! The launcher runs it from the Play page's "Build pipelines" button, and before Play when the Settings box "Build pipelines before
-//! play" is on and one of these says it is due (reasons()): no build yet, a Set up since the last build (ObeliskChamber.exe is newer than
+//! play" is on and one of these says it is due (reasons()): no build yet, a Set up since the last build (Crest.exe is newer than
 //! the status file), a graphics driver change (Windows: the display drivers' DriverVersion in the registry differs from the one of the last
 //! build), or the last session's log saying the driver's cache was cold. The exe itself decides what is left to build (its
 //! pipeline_keys.bin.built list per GPU and driver build): a build with nothing new ends after the device start.
 //!
 //! The exe writes pipeline_build.txt (`key: value` lines, game-build/fefw/src/fefw_build_pipelines.h), read here every 200 ms; its log
-//! goes to pipeline_build.log, so ObeliskChamber.log keeps the last play session. Skip creates pipeline_build.txt.stop: the exe saves what
+//! goes to pipeline_build.log, so Crest.log keeps the last play session. Skip creates pipeline_build.txt.stop: the exe saves what
 //! it built and ends; after SKIP_GRACE it is ended by force (what it saved before stays).
 
 use crate::play::{self, Status};
@@ -24,7 +24,7 @@ use tauri::AppHandle;
 
 pub const STATUS_FILE: &str = "pipeline_build.txt";
 pub const LOG_FILE: &str = "pipeline_build.log";
-const GAME_LOG: &str = "ObeliskChamber.log";
+const GAME_LOG: &str = "Crest.log";
 const SKIP_GRACE: Duration = Duration::from_secs(20);
 
 static SKIP: AtomicBool = AtomicBool::new(false);
@@ -81,7 +81,7 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// The key file the game records into: [nvn] pipeline_keys of ObeliskChamber.ini, else pipeline_keys.bin, in the run folder unless the
+/// The key file the game records into: [nvn] pipeline_keys of Crest.ini, else pipeline_keys.bin, in the run folder unless the
 /// ini gives an absolute path (Z:/x is /x on Linux).
 fn keys_file(dir: &Path) -> PathBuf {
     let ini = crate::ini::Ini::parse(&std::fs::read_to_string(crate::settings::game_ini(dir)).unwrap_or_default());
@@ -155,7 +155,7 @@ pub fn driver_fingerprint() -> Option<String> {
     parse_driver_versions(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// When the run folder's ObeliskChamber.log was last written (seconds since 1970; 0: none): the launcher keeps the one a build was started
+/// When the run folder's Crest.log was last written (seconds since 1970; 0: none): the launcher keeps the one a build was started
 /// for, so one cold session starts one build.
 pub fn log_stamp(dir: &Path) -> u64 {
     mtime(&dir.join(GAME_LOG)).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
@@ -236,7 +236,7 @@ pub fn start(
         return Err("The game is already running.".into());
     }
     if !exe.is_file() {
-        return Err(format!("ObeliskChamber.exe was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
+        return Err(format!("Crest.exe was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
     }
     let runner = play::runner(runner_setting)?;
     let (app, exe, dir, launcher_dir, runner_setting) = (app.clone(), exe.to_path_buf(), game_dir.to_path_buf(), launcher_dir.to_path_buf(), runner_setting.to_string());
@@ -249,7 +249,7 @@ pub fn start(
         let _ = std::fs::remove_file(&stop_path);
         let mut cmd = play::game_command(&exe, &dir, &launcher_dir, &runner);
         cmd.args(["--build-pipelines", "--status", STATUS_FILE, "--log", LOG_FILE]);
-        cmd.env("NXRT_LOG", LOG_FILE); // ObeliskChamber.ini's [log] path would win over --log: the environment wins over it
+        cmd.env("NXRT_LOG", LOG_FILE); // Crest.ini's [log] path would win over --log: the environment wins over it
         if force {
             cmd.arg("--force");
         }
@@ -260,7 +260,7 @@ pub fn start(
             cmd.process_group(0); // kill_tree ends Proton's or Wine's processes with it
         }
         let (st, skipped, code) = match cmd.spawn() {
-            Err(e) => (BuildStatus { state: "error".into(), message: format!("could not start ObeliskChamber.exe: {e}"), ..Default::default() }, false, None),
+            Err(e) => (BuildStatus { state: "error".into(), message: format!("could not start Crest.exe: {e}"), ..Default::default() }, false, None),
             Ok(mut child) => {
                 let mut skip_at: Option<Instant> = None;
                 let mut shown = (0u64, 0u64);
@@ -356,7 +356,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fefw_pipelines_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("ObeliskChamber.exe");
+        let exe = dir.join("Crest.exe");
         std::fs::write(&exe, b"exe").unwrap();
         // no key file: nothing to build
         assert!(reasons(&dir, &exe, "", Some("1"), 0).is_empty());
@@ -381,7 +381,7 @@ mod tests {
         std::fs::write(&exe, b"exe 2").unwrap();
         assert!(reasons(&dir, &exe, "1", Some("1"), 0).contains(&"Set up ran since the last build".to_string()));
         // [nvn] pipeline_keys elsewhere, with nothing in it
-        std::fs::write(dir.join("ObeliskChamber.ini"), "[nvn]\npipeline_keys = keys/other.bin\n").unwrap();
+        std::fs::write(dir.join("Crest.ini"), "[nvn]\npipeline_keys = keys/other.bin\n").unwrap();
         assert!(reasons(&dir, &exe, "1", Some("1"), 0).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -391,7 +391,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fefw_pipelines_ready_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("ObeliskChamber.exe");
+        let exe = dir.join("Crest.exe");
         std::fs::write(&exe, b"exe").unwrap();
         std::fs::write(dir.join("pipeline_keys.bin"), vec![0u8; 16 + 200]).unwrap();
         std::fs::write(dir.join(STATUS_FILE), "state: ready\n").unwrap();

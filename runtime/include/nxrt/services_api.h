@@ -82,7 +82,7 @@ void set_list_opener(ListOpener fn);
 int open_list(::Ctx* c, uint64_t item, const ::NxModList* list);   // what the interface's open_list calls
 bool file_edit_wanted(const std::string& image_path);
 // Hook sites (a mod's exefs/*.sites, built in by Set up): how many sites the mod in mod_dir lists for this game build that the running
-// ObeliskChamber.exe was not lifted with (0 = all there); -1 when the build's own list (<exe>.sites) is unknown. Any thread.
+// Crest.exe was not lifted with (0 = all there); -1 when the build's own list (<exe>.sites) is unknown. Any thread.
 int sites_missing(const std::string& mod_dir);
 // What the overlay shows on screen at start about code mods (installed mods whose sites are missing): lines, "" for nothing.
 std::string notice();

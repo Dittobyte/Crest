@@ -25,7 +25,7 @@
 //     that copy starts with the Ctx's stale flags. Pick a site where the flags are set again before anything reads them, e.g.
 //     right after a call (bl / blr: the ABI does not keep flags across a call) or at a flag-setting instruction (cmp, tst, subs,
 //     adds, ands, fcmp; not ccmp / fccmp, which read them). Not between a compare and the b.cond / csel / cset / ccmp that uses it.
-// This port's own midhook (0x7101904c20, ObeliskChamber_wide.cpp) sits before a tail call and returns handled, so it is safe either way.
+// This port's own midhook (0x7101904c20, Crest_wide.cpp) sits before a tail call and returns handled, so it is safe either way.
 #pragma once
 #include <cstddef>
 #include <cstdint>

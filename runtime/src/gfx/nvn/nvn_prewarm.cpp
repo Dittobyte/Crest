@@ -907,7 +907,7 @@ PrewarmStats prewarm_stats() {
 }
 
 // ---- the pipeline build before play (S1) ---------------------------------------------------------------------------------------
-// ObeliskChamber.exe --build-pipelines (nxrt::nvn::build_pipelines): with no game running, every recorded key is built into the pipeline
+// Crest.exe --build-pipelines (nxrt::nvn::build_pipelines): with no game running, every recorded key is built into the pipeline
 // cache on all hardware threads but two, so the boot prewarm and the first visit to each place find the driver's work done instead of
 // competing with the game for the cores (RTX 3070 Laptop, 8 cores / 16 threads, 4,744 keys from a cold driver: ~83 s on 6 threads, ~41 s
 // on 14, no extra memory: claude/S1_Cold_Prewarm_Threads_2026-11-27). The keys are the player's own (the key file); nothing is shipped.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave: a "Recomp Options" entry in the game's own + menu, under System ([fefw] system_menu_entry, default on).
-// It opens the native settings screen (ObeliskChamber_optmenu.cpp, [fefw] native_options) or, without it, the F1 settings menu. No lifted-code site is needed: everything goes through the game's vtables.
+// It opens the native settings screen (Crest_optmenu.cpp, [fefw] native_options) or, without it, the F1 settings menu. No lifted-code site is needed: everything goes through the game's vtables.
 //
 // The game's menus (main of update 131072; names after the community decompilation's, addresses are this build's):
 //   game::menu::BasicMenuItem      vtable slots: 0/1 destructors, 2 GetText() -> const char* (UTF-8), 3 GetMid(), 25 ACall() -> int, 41 PlayDecideSe()
@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -28,7 +28,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/play.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 namespace {
 constexpr const char* kTag = "fefw.sysmenu";
 constexpr uint64_t kSystemACall = 0x188b930, kAllocate = 0x652310, kAddItem = 0x1714cc0, kHeapGot = 0x2169fa8;
@@ -127,8 +127,8 @@ void system_acall(::Ctx* c) {
 void entry_text(::Ctx* c) { c->x[0] = reinterpret_cast<uint64_t>(kLabel); }
 void quit_text(::Ctx* c) { c->x[0] = reinterpret_cast<uint64_t>(kQuitLabel); }
 
-// Quit Game: the game's own yes / no dialog with our message (ObeliskChamber_optmenu.cpp optmenu_ask_quit). Without it (native_options off,
-// the message files not edited, another build): the decide sound and the overlay's quit prompt (ObeliskChamber_menu.cpp). Either Yes exits
+// Quit Game: the game's own yes / no dialog with our message (Crest_optmenu.cpp optmenu_ask_quit). Without it (native_options off,
+// the message files not edited, another build): the decide sound and the overlay's quit prompt (Crest_menu.cpp). Either Yes exits
 // as the F1 menu's Quit game does. The game's menu stays as it is under the overlay, which takes the pad while it is up.
 void quit_acall(::Ctx* c) {
     const uint64_t item = c->x[0];
@@ -156,7 +156,7 @@ void entry_acall(::Ctx* c) {
         return;
     }
     g_opened.fetch_add(1);
-    if (optmenu_open(c, item)) {      // the native screen (ObeliskChamber_optmenu.cpp), opened as the game's own Options entry opens its screen
+    if (optmenu_open(c, item)) {      // the native screen (Crest_optmenu.cpp), opened as the game's own Options entry opens its screen
         c->x[0] = 9;
         return;
     }
@@ -203,4 +203,4 @@ void sysmenu_frame() {
     NXLOG_I(kTag, "System menu hooked: + > System gets%s%s ([fefw] system_menu_entry, system_menu_quit)", g_on ? " Recomp Options" : "",
             g_quit_on ? " Quit Game" : "");
 }
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

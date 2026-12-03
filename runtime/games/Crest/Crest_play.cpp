@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fire Emblem: Fortune's Weave, the PC features of play mode (ObeliskChamber_game.h): the 60 fps option and the game clock log. Offsets are in main
+// Fire Emblem: Fortune's Weave, the PC features of play mode (Crest_game.h): the 60 fps option and the game clock log. Offsets are in main
 // of update 131072 (build DB93B012...); the site is in recomp/games/fefw/main.sites. notes/pacing.md has the measurements.
 //
 // Frame rate. The game paces itself by the console's vsync. Its graphics object ([0x21e60d8]) holds the display rate (+0x1d8, 60), the
@@ -14,7 +14,7 @@
 // Game clock. [fefw] clock_log = N (seconds, default 10, 0 = off) logs how fast the game's clock ran against the host's over the last N
 // seconds: the time manager's game time (its first step channel, +0x48, ticks) against its own real time (+0x18, ticks; both from
 // nn::oe::GetProgramTotalActiveTime), with the target and the last step. 1.00x is the right speed. The clock is sampled every second
-// whatever the period: the F1 menu (ObeliskChamber_menu.cpp) shows it through clock_info() and changes the period live (set_clock_log).
+// whatever the period: the F1 menu (Crest_menu.cpp) shows it through clock_info() and changes the period live (set_clock_log).
 //
 // Map cursor. game::map::Cursor::Impl::Tick (0x735020, the battle map and world map cursor) moves the cursor each frame by the stick (dead
 // zone 0.25) times 5 * 60 / target / a tuning value, twice that while Y is held (input flags bit 3): it counts the target frame rate, not the
@@ -28,7 +28,7 @@
 // decoder writes. The site at 0x1906550 makes w21 1. On that path the player sets its frame count (+0xff8) to 4 only after it made the
 // buffers (2 by default, 0x1903ae0), then registers 4 and the third is missing: the site at 0x1906634 sets the count first. nxnative-penis6's
 // patches.py makes the same two changes in the code.
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 #include "play_types.h"
 
 #include <algorithm>
@@ -54,9 +54,9 @@
 // Profile-guided builds of the lifted modules (notes/perf.md, docs/PGO.md): a test run ends with TerminateProcess, so when the profile runtime
 // is linked its exit writes the counters first (nxrt::profile_flush, runtime/src/core/pgo.cpp, which also holds the stub for other builds).
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
-void twprobe_start(uint64_t base);      // ObeliskChamber_twprobe.cpp (debug)
+void twprobe_start(uint64_t base);      // Crest_twprobe.cpp (debug)
 
 namespace {
 
@@ -156,7 +156,7 @@ void hook_step_choice(::Ctx* c, uint64_t, void*) {
                 NXLOG_I(kTag, "time step: the game's step plus a quarter of the time it owes (smooth_step)");
         }
     }
-    frame_step(c->v[1].f[0], target);   // ObeliskChamber_frame.cpp: the per-frame amounts follow the step taken
+    frame_step(c->v[1].f[0], target);   // Crest_frame.cpp: the per-frame amounts follow the step taken
     if (s.step_csv) {
         LARGE_INTEGER q, f;
         QueryPerformanceCounter(&q);
@@ -265,7 +265,7 @@ void clock_thread() {
             if (n > 1)
                 NXLOG_I(kTag, "map cursor: %llu moves (2 per frame), real step / the game's 60 / target %.2f on average", static_cast<unsigned long long>(n),
                         static_cast<double>(sum) / static_cast<double>(n) / 1000.0);
-            // frame-rate fixes (ObeliskChamber_frame.cpp): the values changed per group since the start
+            // frame-rate fixes (Crest_frame.cpp): the values changed per group since the start
             const FrameFixInfo fi = frame_info();
             if (fi.installed && fi.on && fi.scale < 0.999f) {
                 char line[256];
@@ -432,4 +432,4 @@ void play_remove() {
     s.clock_run.store(false);
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

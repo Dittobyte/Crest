@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""First-run game build of the release package: turns the player's own dump into ObeliskChamber.exe on their PC.
+"""First-run game build of the release package: turns the player's own dump into Crest.exe on their PC.
 
     python -I tools/build/fefw_build.py --exefs <dump>/updates/<v>/exefs --game <install folder> [--jobs N] [--keep] [--cpu V]
     python -I tools/build/fefw_build.py --check --game <install folder> [--cpu V]
 
 --cpu picks the build for the processor (CPU_VARIANTS): fma (FMA3 + AVX, the default and faster one) or compat (no FMA3: Sandy
 Bridge, Ivy Bridge, Xeon E5 v1/v2, AMD Bulldozer, ...; issue 33). auto (the default; the launcher passes the one it detected) asks the
-bundled Zig what this processor has. The variant is part of the build stamp, so an ObeliskChamber.exe built for the other one is rebuilt.
+bundled Zig what this processor has. The variant is part of the build stamp, so a Crest.exe built for the other one is rebuilt.
 
 The package ships no game code. This script
   1. verifies the dump's ExeFS against dump_hashes.json (the supported build: sha256 of every module + main's build ID) and writes
@@ -14,13 +14,13 @@ The package ships no game code. This script
   2. lifts the six NSOs with the bundled lifter (recomp/nxrecomp) into <game>/build/lift,
   3. compiles the generated C++ with the bundled Zig (zig c++, mingw target) into <game>/build/objcache, in parallel; an object
      an earlier build made from the same inputs is reused (fefw-recomp #208, metrist38),
-  4. links ObeliskChamber.exe = sdk/fefw_stub.cpp + the lifted objects + sdk/fefw_rt.lib (the runtime, fefw_rt.dll in the package),
+  4. links Crest.exe = sdk/fefw_stub.cpp + the lifted objects + sdk/fefw_rt.lib (the runtime, fefw_rt.dll in the package),
   5. deletes the generated sources and other build files, keeping the lifted code's objects (all of build/ with --keep), and
      records the result in <game>/build/done.json.
 
 The build stamp (state.json, done.json) is the dump (main build ID, module hashes) plus tool_stamp(): everything in this
-package that goes into ObeliskChamber.exe (lifter sources, main.sites, compile flags and processor variant, the SDK files with fefw_rt.lib). A release that
-changes any of them makes an older stamp stale: Set up then lifts and links again (the old ObeliskChamber.exe stays until the new
+package that goes into Crest.exe (lifter sources, main.sites, compile flags and processor variant, the SDK files with fefw_rt.lib). A release that
+changes any of them makes an older stamp stale: Set up then lifts and links again (the old Crest.exe stays until the new
 one is linked over it) and compiles the units whose inputs changed (object_key: the unit's source, the headers, the flags, Zig's
 version). Deleting <game>/build/objcache makes the next build compile everything. --check compares <game>/build/done.json with this package's tools only (no
 dump check, well under a second) and prints one JSON line {"current": bool, "reason": text}; exit 0 current, 3 not.
@@ -46,7 +46,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RECOMP = os.path.join(HERE, 'recomp')
 SDK = os.path.join(HERE, 'sdk')
 WINDOWS = os.name == 'nt'
-# the same Windows target from either host: on Linux the launcher starts ObeliskChamber.exe through Wine/Proton
+# the same Windows target from either host: on Linux the launcher starts Crest.exe through Wine/Proton
 ZIG = os.path.join(HERE, 'zig', 'zig.exe' if WINDOWS else 'zig')
 FORMAT = 2          # bump when the build layout or the stamp changes: older builds (partial or done) are then started over
 # the lifter as game-build/scripts/make-release.ps1 ships it: paths under RECOMP, the same in the zip (tools/build/recomp/...)
@@ -98,10 +98,10 @@ CXXFLAGS_COMMON = ['-std=c++20', '-O1', '-g0', '-fomit-frame-pointer', '-w', '-f
 
 
 # ---- build tuning (<game>/build_options.json) -------------------------------------------------------------------------------
-# Optional, for an ObeliskChamber.exe built for one PC. With no file (or an empty one) the build is the release's, stamp unchanged. Keys:
+# Optional, for a Crest.exe built for one PC. With no file (or an empty one) the build is the release's, stamp unchanged. Keys:
 #   "cpu":         "native" (the processor Set up runs on, as the bundled Zig names it, e.g. raptorlake), an LLVM CPU name
 #                  ("raptorlake", "alderlake", "znver4", "x86_64_v3", ...) or "" (the variant's -mcpu). cx16 and popcnt are always
-#                  added. A ObeliskChamber.exe built this way may not start on an older processor: build it on the PC that plays.
+#                  added. A Crest.exe built this way may not start on an older processor: build it on the PC that plays.
 #   "opt":         "O1" (the release's), "O2" or "O3": optimisation of the lifted code. Higher builds slower and takes more memory.
 #   "main_shards": translation units of main (the release: 153). Fewer, larger units let more of main's code inline across
 #                  functions, at more memory per compile. 40 to 400.
@@ -177,7 +177,7 @@ def load_tune(game, quiet=False):
 
 
 def tune_stamp():
-    """The build options that change ObeliskChamber.exe (job_gib does not), when any differs from the release's; else None."""
+    """The build options that change Crest.exe (job_gib does not), when any differs from the release's; else None."""
     st = {k: TUNE[k] for k in ('cpu', 'opt', 'main_shards', 'fast_fma') if TUNE[k] != TUNE_DEFAULTS[k]}
     return st or None
 
@@ -270,8 +270,8 @@ SHADER_TRANSLATOR_VERSION = 4
 
 
 def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
-    """The part of the build stamp this package decides: a release that changes any of it rebuilds ObeliskChamber.exe. The processor
-    variant is in it as well, so an ObeliskChamber.exe built for the other one is rebuilt (the lift is kept: see main). The exefs patches of
+    """The part of the build stamp this package decides: a release that changes any of it rebuilds Crest.exe. The processor
+    variant is in it as well, so a Crest.exe built for the other one is rebuilt (the lift is kept: see main). The exefs patches of
     the installed mods (exefs_patch_stamp) and their hook sites (mod_sites_stamp) are in it only when there are any, so a build without
     them keeps its old stamp."""
     stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, SDK_FILES),
@@ -332,14 +332,14 @@ def pick_variant(want):
 
 
 def check(game, variant):
-    """Whether ObeliskChamber.exe and <game>/build/done.json were built with this package's tools for this processor: (current, reason)."""
-    if not os.path.isfile(os.path.join(game, 'ObeliskChamber.exe')):
-        return False, 'ObeliskChamber.exe is not built yet'
+    """Whether Crest.exe and <game>/build/done.json were built with this package's tools for this processor: (current, reason)."""
+    if not os.path.isfile(os.path.join(game, 'Crest.exe')):
+        return False, 'Crest.exe is not built yet'
     done = read_json(os.path.join(game, 'build', 'done.json'))
     if not isinstance(done, dict):
-        return False, 'ObeliskChamber.exe has no finished build record'
+        return False, 'Crest.exe has no finished build record'
     if done.get('format') != FORMAT or not isinstance(done.get('tools'), dict):
-        return False, 'ObeliskChamber.exe was built by an older release'
+        return False, 'Crest.exe was built by an older release'
     try:
         load_tune(game, quiet=True)
         bid = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))['main_build_id']
@@ -359,14 +359,14 @@ def check(game, variant):
     if changed and set(changed) <= {'tune', 'cxxflags'}:
         return False, 'build_options.json changed (Set up builds with it)'
     if 'cpu' in changed and done['tools'].get('cpu') in CPU_VARIANTS:
-        return False, ('ObeliskChamber.exe was built for processors with FMA3; this one needs the compatible build' if variant == 'compat'
-                       else 'ObeliskChamber.exe is the compatible build; this processor runs the faster FMA3 build')
+        return False, ('Crest.exe was built for processors with FMA3; this one needs the compatible build' if variant == 'compat'
+                       else 'Crest.exe is the compatible build; this processor runs the faster FMA3 build')
     if changed:
         return False, 'this release changes ' + ', '.join(changed)
     shaders = read_json(os.path.join(game, 'shader_cache', 'setup.json'))
     if isinstance(shaders, dict) and shaders.get('translator_version') != SHADER_TRANSLATOR_VERSION:
         return False, 'this release changes the shader translator (shaders are translated again)'
-    return True, 'ObeliskChamber.exe matches this release'
+    return True, 'Crest.exe matches this release'
 
 
 def read_json(path):
@@ -439,7 +439,7 @@ def write_exefs(exefs, out):
 # ---- exefs patches (mods/<name>/exefs/*.ips, *.pchtxt) ----------------------------------------------------------------------
 # The game code is lifted ahead of time, so a patch cannot be applied when the game starts as on an emulator. Set up applies the
 # patches of the installed mods to <game>/exefs/main (the plain NSO the lifter and the runtime both read) before lifting: code
-# patches are then compiled into ObeliskChamber.exe, data patches are loaded by the runtime. Only patches for main's build ID are used. The
+# patches are then compiled into Crest.exe, data patches are loaded by the runtime. Only patches for main's build ID are used. The
 # patched bytes are part of the build stamp, so adding, changing or removing a patch makes Set up build again. A patch must not touch
 # an instruction that main.sites patches or hooks (the hook would run against code it was not written for): Set up stops and names it.
 PROGRAM_ID = 0x04007EF01F8AE000
@@ -479,7 +479,7 @@ def find_mod_dirs(root, include_off=False):
 
 
 def game_setting(game, section, key, default):
-    """A setting Set up takes from the game's ObeliskChamber.ini (the runtime's own file; runtime/docs/CONFIG.md lists the key), read
+    """A setting Set up takes from the game's Crest.ini (the runtime's own file; runtime/docs/CONFIG.md lists the key), read
     the way the runtime reads it (src/diag/config.cpp parse_line: sections and keys ignore case, `;`/`#` lines and comments after
     whitespace, a quoted value taken verbatim), or from the environment as NXRT_<SECTION>_<KEY>, which wins when set. Missing,
     unreadable or empty: the default."""
@@ -487,7 +487,7 @@ def game_setting(game, section, key, default):
     if env is not None:
         return env.strip() or default
     try:
-        with open(os.path.join(game, 'ObeliskChamber.ini'), 'rb') as f:
+        with open(os.path.join(game, 'Crest.ini'), 'rb') as f:
             text = f.read().decode('utf-8', errors='replace')
     except OSError:
         return default
@@ -968,7 +968,7 @@ def write_exefs_record(exefs, applied, left_out, unused):
 # of the build stamp, so installing, updating or removing such a mod lifts again. The sites of a mod with exefs = off in mod.ini,
 # or switched off by a - or _ at the start of its folder name, are kept (as EmblemWeave's sites.rs keeps them): a site no hook is
 # attached to only passes through, so switching the mod on or off (the game's Mods menu, or renaming it) needs no Set up, only the
-# next start, like any DLL mod. The list main was lifted with is written next to ObeliskChamber.exe (ObeliskChamber.sites,
+# next start, like any DLL mod. The list main was lifted with is written next to Crest.exe (Crest.sites,
 # write_lifted_sites), so the runtime can tell a mod whose sites are missing from this build.
 MOD_SITE_KINDS = ('inline', 'midhook', 'entryhook')
 WARNED_SITES = set()   # (file:line) of the sites of an unknown kind already reported (collect_mod_sites)
@@ -1141,12 +1141,12 @@ def write_sites(main_path, mod_sites, build):
 
 
 def mod_sites_lifted(game, mod_sites, build_id):
-    """Whether ObeliskChamber.sites (the list main was lifted with, write_lifted_sites) is for this main and has every site the
+    """Whether Crest.sites (the list main was lifted with, write_lifted_sites) is for this main and has every site the
     installed mods add. Mod sites only add a call into the runtime at an instruction lifted as before, and a site no hook is
     attached to passes through, so a build with more sites than the mods need is current: removing or switching off a mod with
     .sites does not lift again (ranbinrang-rgb, fefw-recomp #88)."""
     try:
-        text = open(os.path.join(game, 'ObeliskChamber.sites'), encoding='utf-8').read()
+        text = open(os.path.join(game, 'Crest.sites'), encoding='utf-8').read()
     except OSError:
         return False
     have, bid = set(), None
@@ -1165,12 +1165,12 @@ def mod_sites_lifted(game, mod_sites, build_id):
 
 
 def write_lifted_sites(game, sites, build_id):
-    """<game>/ObeliskChamber.sites: the site list main was lifted with (main.sites plus the mods' sites) under an @nsobid line, read by
+    """<game>/Crest.sites: the site list main was lifted with (main.sites plus the mods' sites) under an @nsobid line, read by
     the runtime to check hooks and the sites of installed mods against this build (runtime/src/services/mods_dll.cpp)."""
-    dst = os.path.join(game, 'ObeliskChamber.sites')
+    dst = os.path.join(game, 'Crest.sites')
     tmp = dst + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
-        f.write('# The hook sites ObeliskChamber.exe was built with (written by Set up)\n@nsobid %s\n' % build_id)
+        f.write('# The hook sites Crest.exe was built with (written by Set up)\n@nsobid %s\n' % build_id)
         f.write(open(sites, encoding='utf-8').read())
     os.replace(tmp, dst)
 
@@ -1470,14 +1470,14 @@ def replace_retry(src, dst):
 
 
 def clear_high_entropy_va(exe):
-    """ObeliskChamber.exe keeps host allocations low (the guest ranges at 0x71_0000_0000 must stay free): no high-entropy ASLR,
+    """Crest.exe keeps host allocations low (the guest ranges at 0x71_0000_0000 must stay free): no high-entropy ASLR,
     as /HIGHENTROPYVA:NO does for the clang-cl build. zig's linker has no flag for it, so clear the PE bit."""
     with open(exe, 'r+b') as f:
         f.seek(0x3c)
         pe = int.from_bytes(f.read(4), 'little')
         f.seek(pe + 24)
         if f.read(2) != b'\x0b\x02':
-            raise Fail('ObeliskChamber.exe is not a PE32+ image')
+            raise Fail('Crest.exe is not a PE32+ image')
         off = pe + 24 + 70
         f.seek(off)
         dc = int.from_bytes(f.read(2), 'little') & ~0x20
@@ -1486,8 +1486,8 @@ def clear_high_entropy_va(exe):
 
 
 def link(runner, objects, obj, game, env, variant):
-    """ObeliskChamber.exe from the lifted code's objects (compile_all) and the SDK; the archives and other objects go to obj."""
-    progress('link', 0, 1, 'Linking ObeliskChamber.exe')
+    """Crest.exe from the lifted code's objects (compile_all) and the SDK; the archives and other objects go to obj."""
+    progress('link', 0, 1, 'Linking Crest.exe')
     os.makedirs(obj, exist_ok=True)
     libs = []
     for name, _, _, _, _ in MODULES:
@@ -1529,7 +1529,7 @@ def link(runner, objects, obj, game, env, variant):
         if rc != 0:
             raise Fail('Compiling %s failed (exit %d):\n%s' % (src, rc, tail))
         extra.append(o)
-    tmp = os.path.join(obj, 'ObeliskChamber.exe')
+    tmp = os.path.join(obj, 'Crest.exe')
     # FEFW_CPU_NEEDS: what fefw_rt.dll checks the processor for before the game starts (fefw_rt_api.h)
     cmd = ([ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
             '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']] + (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) +
@@ -1537,11 +1537,11 @@ def link(runner, objects, obj, game, env, variant):
            [os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp, '-Wl,--stack,134217728', '-Wl,--subsystem,windows'])
     rc, tail = runner.run(cmd, env=env, cwd=SDK)
     if rc != 0:
-        raise Fail('Linking ObeliskChamber.exe failed (exit %d):\n%s' % (rc, tail))
+        raise Fail('Linking Crest.exe failed (exit %d):\n%s' % (rc, tail))
     clear_high_entropy_va(tmp)
-    dst = os.path.join(game, 'ObeliskChamber.exe')
+    dst = os.path.join(game, 'Crest.exe')
     replace_retry(tmp, dst)
-    progress('link', 1, 1, 'ObeliskChamber.exe built')
+    progress('link', 1, 1, 'Crest.exe built')
     return dst
 
 
@@ -1605,8 +1605,8 @@ def main():
             progress('verify', 0, 1, 'Building the compatible version of the game (for processors without FMA3)')
         load_tune(game)
         want = verify(a.exefs)
-        # the NSOs are written, patched and lifted in build/exefs and move to <game>/exefs only once ObeliskChamber.exe is linked: a
-        # cancelled or failed build leaves the old ObeliskChamber.exe with the main it was built from (upstream 5cf14f7)
+        # the NSOs are written, patched and lifted in build/exefs and move to <game>/exefs only once Crest.exe is linked: a
+        # cancelled or failed build leaves the old Crest.exe with the main it was built from (upstream 5cf14f7)
         plain = os.path.join(build, 'exefs')
         write_exefs(a.exefs, plain)
         patches, left_out, unused = collect_exefs_patches(game, want['main_build_id'])
@@ -1657,7 +1657,7 @@ def main():
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
         done = dict(stamp, exe_sha256=sha256(exe), seconds=times, finished=time.strftime('%Y-%m-%d %H:%M:%S'))
         write_json(os.path.join(build, 'done.json'), done)
-        progress('finish', 1, 1, 'ObeliskChamber.exe is ready (%d s)' % (time.time() - t0))
+        progress('finish', 1, 1, 'Crest.exe is ready (%d s)' % (time.time() - t0))
         return 0
     except Cancelled:
         say('cancelled', 'Build paused. Set up again continues where it stopped.')

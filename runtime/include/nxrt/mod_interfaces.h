@@ -6,17 +6,17 @@
 // inferring it from the API version. The rules (docs/MOD_INTERFACES.md):
 //
 //   - a name is canonical, dotted and lower-case: <owner>.<local-name>, segments of [a-z0-9-] starting with a letter or
-//     digit ("nxp.ui", "emblemweave.ui.panel", "obeliskchamber.list"). Names are ASCII and case-sensitive;
+//     digit ("nxp.ui", "emblemweave.ui.panel", "crest.list"). Names are ASCII and case-sensitive;
 //   - every interface table starts with uint32_t size and uint32_t version and grows only at the end. A request for
 //     version N is answered by a table at version N or a later, compatible one; 0 asks for any version;
 //   - one name, one table. Registering a name twice is refused rather than replacing the first: a collision is a bug in
 //     the host, not a feature negotiation;
 //   - names are owned by the project that defines them. A host answers for its own prefix and for the shared names it
-//     implements; it does not synthesize another host's ("obeliskchamber.list" is NULL outside ObeliskChamber).
+//     implements; it does not synthesize another host's ("crest.list" is NULL outside Crest).
 //
 // The shared name nxp.nxmod (version 1) is the bridge to the legacy table: it answers the caller's own NxModApi, not a
 // copy, so a plugin built on a shared layer reaches hooks, guest calls, memory and file edits wherever version 6 exists.
-// This runtime also answers obeliskchamber.list (version 1, NxModListApi in mod_api.h): the list screen, which in versions 4 and 5
+// This runtime also answers crest.list (version 1, NxModListApi in mod_api.h): the list screen, which in versions 4 and 5
 // shares its member with add_panel.
 #pragma once
 #include <cstddef>

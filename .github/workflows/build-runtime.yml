@@ -1,6 +1,6 @@
 # Builds the runtime as fefw_rt.dll (+ fefw_rt.lib and the ASTC decoder DLLs), as game-build/scripts/make-release.ps1 expects it,
-# on GitHub's Windows runners. Download the "fefw_rt" artifact of a run and put fefw_rt.dll (and astcdec-*.dll) next to ObeliskChamber.exe and
-# fefw_rt.lib into tools\build\sdk\ of an installed release, then run Set up (the new runtime makes it link ObeliskChamber.exe again).
+# on GitHub's Windows runners. Download the "fefw_rt" artifact of a run and put fefw_rt.dll (and astcdec-*.dll) next to Crest.exe and
+# fefw_rt.lib into tools\build\sdk\ of an installed release, then run Set up (the new runtime makes it link Crest.exe again).
 name: Build fefw_rt
 
 on:
@@ -11,7 +11,7 @@ on:
 
 jobs:
   # Every function and variable the recomp headers leave to the runtime must be exported by fefw_rt.dll (fefw_rt.def) or defined in
-  # fefw_hle.cpp, or Set up's link of ObeliskChamber.exe fails on players' PCs; the build below never links lifted code, so it can't see it.
+  # fefw_hle.cpp, or Set up's link of Crest.exe fails on players' PCs; the build below never links lifted code, so it can't see it.
   exports:
     runs-on: ubuntu-latest
     timeout-minutes: 10

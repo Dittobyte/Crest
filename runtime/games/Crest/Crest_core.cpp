@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fire Emblem: Fortune's Weave, the core part of the game module (ObeliskChamber_game.h): the data part plus the title facts. Needs the runtime
+// Fire Emblem: Fortune's Weave, the core part of the game module (Crest_game.h): the data part plus the title facts. Needs the runtime
 // library, not the graphics one.
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 
 #include "nxrt/services.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
 namespace {
 
@@ -44,6 +44,6 @@ const game::Info& core_info() {
     return info;
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest
 
-void nxrt_register_game_ObeliskChamber_core() { nxrt::game::set_current(&nxrt::games::ObeliskChamber::core_info()); }
+void nxrt_register_game_Crest_core() { nxrt::game::set_current(&nxrt::games::Crest::core_info()); }

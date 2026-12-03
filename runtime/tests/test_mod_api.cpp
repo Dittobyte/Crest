@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NxModApi version 6: the appended get_interface member, its registry, and the layout every existing mod relies on.
-// Ported from EmblemWeave cd1117d (XiONDiGiTaL), without its fixture mod DLL; this runtime's own name, obeliskchamber.list,
+// Ported from EmblemWeave cd1117d (XiONDiGiTaL), without its fixture mod DLL; this runtime's own name, crest.list,
 // is checked at the end.
 #include <cstddef>
 #include <cstdint>
@@ -125,11 +125,11 @@ NXTEST(registry_add_and_find) {
 
 NXTEST(registry_version_compatibility) {
     nxrt::nxmod::InterfaceRegistry reg;
-    CHECK(reg.add("obeliskchamber.list", 3, &g_table_v3));
-    CHECK(reg.find("obeliskchamber.list", 1, nullptr) == &g_table_v3);
-    CHECK(reg.find("obeliskchamber.list", 2, nullptr) == &g_table_v3);
-    CHECK(reg.find("obeliskchamber.list", 3, nullptr) == &g_table_v3);
-    CHECK(reg.find("obeliskchamber.list", 4, nullptr) == nullptr);
+    CHECK(reg.add("crest.list", 3, &g_table_v3));
+    CHECK(reg.find("crest.list", 1, nullptr) == &g_table_v3);
+    CHECK(reg.find("crest.list", 2, nullptr) == &g_table_v3);
+    CHECK(reg.find("crest.list", 3, nullptr) == &g_table_v3);
+    CHECK(reg.find("crest.list", 4, nullptr) == nullptr);
 }
 
 NXTEST(registry_rejects_bad_registrations) {
@@ -197,14 +197,14 @@ NXTEST(bridge_nxp_nxmod) {
     CHECK(nxrt::nxmod::get_interface(&api, nullptr, 0) == nullptr);
 
     // A table registered by the host is reachable through the same lookup.
-    static const bool added = nxrt::nxmod::interfaces().add("obeliskchamber.probe", 2, &g_table_v2);   // once per process
+    static const bool added = nxrt::nxmod::interfaces().add("crest.probe", 2, &g_table_v2);   // once per process
     CHECK(added);
-    CHECK(nxrt::nxmod::get_interface(&api, "obeliskchamber.probe", 0) == &g_table_v2);
-    CHECK(nxrt::nxmod::get_interface(&api, "obeliskchamber.probe", 3) == nullptr);
+    CHECK(nxrt::nxmod::get_interface(&api, "crest.probe", 0) == &g_table_v2);
+    CHECK(nxrt::nxmod::get_interface(&api, "crest.probe", 3) == nullptr);
 }
 
-// This runtime's own name: obeliskchamber.list (version 1) is open_list by name, registered before mods load.
-NXTEST(obeliskchamber_list) {
+// This runtime's own name: crest.list (version 1) is open_list by name, registered before mods load.
+NXTEST(crest_list) {
     nxrt::services::modapi::register_interfaces();
     nxrt::services::modapi::register_interfaces();   // a second call registers nothing (and is no failure)
     NxModApi api{};
@@ -217,7 +217,8 @@ NXTEST(obeliskchamber_list) {
     CHECK(list->open_list != nullptr);
     CHECK(nxrt::nxmod::get_interface(&api, NXMOD_LIST_INTERFACE, 0) == list);
     CHECK(nxrt::nxmod::get_interface(&api, NXMOD_LIST_INTERFACE, 2) == nullptr);
-    CHECK(nxrt::nxmod::get_interface(&api, "oc.list", 0) == nullptr);   // aliases are for input and messages, not for lookup
+    CHECK(nxrt::nxmod::get_interface(&api, "obeliskchamber.list", 1) == list);   // the legacy name answers the same table
+    CHECK(nxrt::nxmod::get_interface(&api, "cr.list", 0) == nullptr);   // aliases are for input and messages, not for lookup
     // no game module has set a list opener in the test executable: the screen cannot be made, and the call says so
     CHECK_EQ(list->open_list(nullptr, 0, nullptr), 0);
 }

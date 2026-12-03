@@ -172,7 +172,7 @@ bool committed_slab(uint64_t start) {
 }
 
 // [nvn] pool_slabs: small pools share a 16 MiB slab import (on), or each is imported on its own as in 0.1.7 (off). auto: off on Intel GPUs,
-// where 0.2.x lost the device in the first vkQueueSubmit2 after the title screen's textures arrived (Arc B580, driver 101.9175, ObeliskChamber issue #81)
+// where 0.2.x lost the device in the first vkQueueSubmit2 after the title screen's textures arrived (Arc B580, driver 101.9175, Crest issue #81)
 // while 0.1.7, which had no slabs, ran on the same driver; on elsewhere. Read once, at the first import.
 bool slabs_on() {
     static const bool on = [] {

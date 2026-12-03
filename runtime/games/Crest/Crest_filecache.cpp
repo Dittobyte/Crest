@@ -11,7 +11,7 @@
 //                                     at 0x651fcc), it is lowered to this many MiB when that is smaller. The cache reads the table entry each time
 //                                     it checks its room (the nine readers in 0x632000..0x658000), so the new budget holds from then on; the
 //                                     other heaps keep their sizes)
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 
 #include <algorithm>
 #include <atomic>
@@ -25,7 +25,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
 namespace {
 
@@ -149,4 +149,4 @@ void filecache_install(uint64_t base) {
     if ((period > 0 || s.cap_mb || !s.cap_set) && !s.run.exchange(true)) std::thread(cache_thread, period).detach();
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

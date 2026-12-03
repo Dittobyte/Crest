@@ -2,14 +2,14 @@
 // Fire Emblem: Fortune's Weave: per-frame amounts kept at their real speed at 60 and 120 fps ([fefw] frame_fixes, big win #15). Offsets are in
 // main of update 131072 (build DB93B012...); the sites are in recomp/games/fefw/main.sites.
 //
-// Gameplay was made for 30 fps. [fefw] fps60 / fps120 raise the game's target (ObeliskChamber_play.cpp) and its time manager then steps the
+// Gameplay was made for 30 fps. [fefw] fps60 / fps120 raise the game's target (Crest_play.cpp) and its time manager then steps the
 // game clock by real time, but many systems add a fixed amount per frame (a 1/30 s step, a +0.1, a x0.95 easing): at 60 they run twice as
 // fast and at 120 four times. The site list and the scaling rule come from Fortune's Eden (TheSneakyBadger, GPL-3.0-or-later; its map started
 // from Jbuck7's 60 FPS cheat), which patches the same main: technique only, this code is our own. All 57 of its sites were checked to hold
 // the same instructions in our main.
 //
 // The rule, with s = the frame's share of a 1/30 s step (0.5 at 60 fps, 0.25 at 120): per-frame amounts x s, accelerations x s^2, per-frame
-// factors q -> q^s (an ease k -> 1 - (1 - k)^s), frame counts / s. s comes from the step the time manager took this frame (ObeliskChamber_play.cpp
+// factors q -> q^s (an ease k -> 1 - (1 - k)^s), frame counts / s. s comes from the step the time manager took this frame (Crest_play.cpp
 // hook_step_choice): s = step x native / 60, where native is the target the game itself asked for (30 in gameplay, 60 on the title and menus,
 // which run at 60 on the console too and keep s = 1). Frame counts (the illusion clone period, the marquee delay) use native / target, so they
 // do not jitter. s is kept within [1/8, 1]: a slow frame does not speed these systems past their console behaviour.
@@ -31,7 +31,7 @@
 //
 // [fefw] frame_fixes = 1 (default; the menu changes it live) and [fefw] frame_fixes_skip = a comma list of groups to leave alone: dt, shader,
 // physics, cloth, quake, anim, map, ui, text. At 30 fps every hook leaves the game's values as they are.
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 
 #include <algorithm>
 #include <atomic>
@@ -48,7 +48,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 namespace {
 
 constexpr const char* kTag = "fefw";
@@ -658,4 +658,4 @@ FrameFixInfo frame_info() {
 
 const char* frame_group_name(int g) { return g >= 0 && g < kGroups ? kGroupNames[g] : "?"; }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest
