@@ -13,6 +13,7 @@ The launcher only wraps compiles of c_*.cpp files of generated modules; everythi
 """
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import time
 
 TIME_LIMIT = float(os.environ.get('NX_TIME_LIMIT', '180'))
 OPTNONE_LINES = int(os.environ.get('NX_OPTNONE_LINES', '20000'))
+WINDOWS = os.name == 'nt'
 DEF = re.compile(r'^(?:NX_OPTNONE |__attribute__\(\(noinline\)\) )?void ([fu]_[0-9a-f]+)\((Ctx \*__restrict (?:NX_NOESC )?c(?:, uint64_t rp)?)\) \{$')
 
 
@@ -41,12 +43,23 @@ def function_sizes(path):
 
 def run(cmd, limit):
     t = time.time()
-    p = subprocess.Popen(cmd)
+    p = subprocess.Popen(cmd, start_new_session=not WINDOWS)
     try:
         return p.wait(timeout=limit), time.time() - t
-    except subprocess.TimeoutExpired:
-        subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        if WINDOWS:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True)
+        else:
+            # Kill both the driver and any compiler processes it started before retrying.
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         p.wait()
+        if isinstance(exc, KeyboardInterrupt):
+            raise
         return None, time.time() - t
 
 
@@ -77,7 +90,7 @@ def main():
                 print('nx_cc_launcher: %s: %d function(s) over %d statements compiled unoptimised' % (os.path.basename(src), len(big), limit), file=sys.stderr)
             sys.exit(code)
         print('nx_cc_launcher: %s exceeded %.0fs; retrying with a lower optnone limit' % (os.path.basename(src), TIME_LIMIT), file=sys.stderr)
-    low = [('/Od' if a in ('/O1', '/O2', '-O1', '-O2') else a) for a in cmd]
+    low = [('/Od' if a in ('/O1', '/O2', '-O1', '-O2') else a) for a in cmd] if WINDOWS else cmd + ['-O0']
     print('nx_cc_launcher: %s: whole file unoptimised' % os.path.basename(src), file=sys.stderr)
     sys.exit(subprocess.call(low))
 
