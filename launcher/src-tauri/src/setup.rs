@@ -623,7 +623,7 @@ fn shader_pack_step(r: &Runner, p: &Paths) -> bool {
         cmd.arg("--build-shader-pack")
             .env("NXRT_NVN_SHADER_CACHE", crate::dump::game_path(&p.spirv(), p.native))
             .env("NXRT_LOG", "shader_pack_build.log");
-        if !r.run("shader_pack", "Building the shader preload pack", cmd, &p.game_dir)? {
+        if !r.run_quiet("shader_pack", "Building the shader preload pack", cmd, &p.game_dir)? {
             return Ok(false);
         }
         if !p.spirv().with_extension("preload.pack").is_file() {
@@ -819,6 +819,53 @@ impl Runner<'_> {
         let p = Progress { state: "running".into(), step: step.into(), done, total, message: message.into() };
         *self.shared.progress.lock().unwrap() = p.clone();
         (self.emit)(p);
+    }
+
+    /// Runs a command that logs to its own file. No pipes for wineserver to hold open and no indefinite wait for the prefix.
+    fn run_quiet(&self, step: &str, message: &str, mut cmd: Command, cwd: &Path) -> Result<bool, String> {
+        if self.shared.cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.progress(step, 0, 0, message);
+        self.log(vec![format!("> {cmd:?}")]);
+        cmd.current_dir(cwd);
+        quiet(&mut cmd);
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not start {:?}: {}", cmd.get_program(), e))?;
+        self.shared.pid.store(child.id(), Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        let status = loop {
+            if self.shared.cancel.load(Ordering::SeqCst) {
+                break Ok(None);
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(Some(st)),
+                Ok(None) => {}
+                Err(e) => break Err(format!("could not wait for {:?}: {e}", cmd.get_program())),
+            }
+            if start.elapsed() >= Duration::from_secs(10 * 60) {
+                break Err(format!("{message} timed out after 10 minutes."));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        };
+        if !matches!(status, Ok(Some(_))) {
+            kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.shared.pid.store(0, Ordering::SeqCst);
+        if self.shared.cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        match status? {
+            Some(st) if st.success() => Ok(true),
+            Some(st) => Err(format!("{message} failed ({st}).")),
+            None => Ok(false),
+        }
     }
 
     /// Runs one command to the end, streaming its output into the log. Ok(true) = success, Ok(false) = paused.

@@ -586,8 +586,11 @@ int fefw_run(int argc, char** argv) {
         nxrt::log_init({});
         const bool ok = nxrt::nvn::build_shader_pack();
         say_build(ok ? "build-shader-pack: done" : "build-shader-pack: failed (see the log)");
+        nxrt::log_flush();
         nxrt::log_shutdown();
-        return ok ? kBuildOk : kBuildError;
+        // The log writer is still alive after shutdown: skip static destruction, as for the pipeline build.
+        TerminateProcess(GetCurrentProcess(), ok ? kBuildOk : kBuildError);
+        for (;;) Sleep(1000);
     }
     // --build-pipelines logs to its own file (--log, else pipeline_build.log), so Crest.log keeps the last play session: the
     // ini's [log] path would win over --log, the environment wins over both

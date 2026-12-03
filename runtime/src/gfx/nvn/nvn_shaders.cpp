@@ -1314,8 +1314,9 @@ bool ShaderCache::pack_write(bool setup, size_t missing) {
     }
     const uint64_t t0 = now_ms();
     const std::string tmp_path = pack_path(dir_, setup ? ".setup.tmp" : ".tmp");
-    const std::wstring tmp = widen(tmp_path), out = widen(pack_path(dir_, ".new"));
-    NXLOG_I("nvn", "shader pack: writing preload.pack.new (%zu shaders: %zu of the order file%s; %zu not in preload.pack yet)", pack_list_.size(),
+    const char* name = setup ? "preload.pack" : "preload.pack.new";
+    const std::wstring tmp = widen(tmp_path), out = widen(pack_path(dir_, setup ? "" : ".new"));
+    NXLOG_I("nvn", "shader pack: writing %s (%zu shaders: %zu of the order file%s; %zu not in preload.pack yet)", name, pack_list_.size(),
             pre_list_.size(), pack_list_.size() > pre_list_.size() ? ", then the rest of the cache" : "", missing);
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
@@ -1329,7 +1330,7 @@ bool ShaderCache::pack_write(bool setup, size_t missing) {
     PackHeader h = {};
     std::memcpy(h.magic, kPackMagic, sizeof h.magic);
     h.version = kPackVersion;
-    if (setup && pre_list_.empty()) h.flags = kPackNeedsOrder;
+    if (pre_list_.empty() && (setup || pack_needs_order_)) h.flags = kPackNeedsOrder;
     bool ok = put(&h, sizeof h);     // count and index_offset are filled in at the end
     uint64_t off = sizeof h, raw_total = 0;
     std::vector<PackDiskEntry> idx;
@@ -1401,19 +1402,24 @@ bool ShaderCache::pack_write(bool setup, size_t missing) {
     }
     ok = ok && FlushFileBuffers(f);   // on the card before the rename: a card pulled early leaves the old pack, never half a new one
     CloseHandle(f);
+    // Set up publishes straight to preload.pack. Drop the pending pack from play so the next open does not put it back.
+    if (ok && setup && !DeleteFileW(widen(pack_path(dir_, ".new")).c_str())) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND) {
+            DeleteFileW(tmp.c_str());
+            NXLOG_W("nvn", "shader pack: cannot delete stale preload.pack.new (error %lu)", static_cast<unsigned long>(error));
+            return false;
+        }
+    }
     if (!ok || !MoveFileExW(tmp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         const auto error = static_cast<unsigned long>(GetLastError());
         DeleteFileW(tmp.c_str());
-        if (!pack_stop_.load()) NXLOG_W("nvn", "shader pack: writing preload.pack.new failed (error %lu)", error);
+        if (!pack_stop_.load()) NXLOG_W("nvn", "shader pack: writing %s failed (error %lu)", name, error);
         return false;
     }
     {
         std::ofstream sk(pack_path(dir_, ".skip"), std::ios::binary | std::ios::trunc);
         if (sk) sk << unreadable;
-    }
-    if (setup && !MoveFileExW(out.c_str(), widen(pack_path(dir_, "")).c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        NXLOG_W("nvn", "shader pack: preload.pack.new could not replace preload.pack (error %lu)", static_cast<unsigned long>(GetLastError()));
-        return false;
     }
     NXLOG_I("nvn", "shader pack: wrote %s in %.1f s: %zu shaders (%zu from preload.pack, %zu compressed, %zu skipped), "
                    "%llu MiB of SPIR-V in %llu MiB", setup ? "preload.pack" : "preload.pack.new for the next start",
