@@ -163,7 +163,7 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     // A new release runs this step again: when the game in the folder is already built for it, there is nothing to do but the paths.
-    if setup::complete(&p) {
+    if setup::complete(&p) && setup::shader_pack_ok(&p) {
         if let Err(e) = play_paths(&p) {
             return fail(&e);
         }
@@ -208,7 +208,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         last.lock().unwrap().2 = Instant::now();
     };
-    let end = setup::run(&shared, &p, jobs_of(&cfg), &emit, &emit_log);
+    let end = setup::run(&shared, &p, jobs_of(&cfg), &cfg.runner, &emit, &emit_log);
     if end.state == "cancelled" {
         // in the window this is a pause the player chose; here nothing asked for it
         return fail("Set up stopped before it finished. See setup.log in the game's folder.");

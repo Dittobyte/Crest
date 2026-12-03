@@ -8,7 +8,8 @@
 //   5. enter rtld at offset 0 with x0 = 0, x1 = the main thread handle.
 //
 //   fefw [--exefs DIR] [--main FILE] [--romfs DIR] [--ini FILE] [--log FILE] [--max-seconds N] [--link rtld|host] [--no-nvn] [--headless|--window]
-//        [--build-pipelines [--force] [--threads N] [--status FILE]]
+//        [--build-shader-pack] [--build-pipelines [--force] [--threads N] [--status FILE]]
+// --build-shader-pack ([boot] build_shader_pack): pack the translated shaders and exit without starting graphics or the game.
 // --build-pipelines (S1, [boot] build_pipelines): no game runs. The graphics device starts as for play (a hidden window), every pipeline of
 // the player's own key file is built into the pipeline cache on most of the cores, the cache is written and the process ends (exit 0, 1 on
 // an error, 5 when stopped). Progress on stdout and in a status file (fefw_build_pipelines.h); the launcher runs it before play.
@@ -548,6 +549,7 @@ int fefw_run(int argc, char** argv) {
     std::string exefs_arg, main_arg, romfs_arg;
     const char* ini = nullptr;
     const char* logp = nullptr;
+    bool build_shader_pack = false;
     std::vector<std::pair<std::string, std::string>> boot_opts;   // [boot] keys from the command line, applied after nxrt::init() loads the ini
     for (int i = 1; i < argc; i++) {
         auto arg = [&](const char* n) { return !std::strcmp(argv[i], n) && i + 1 < argc; };
@@ -561,11 +563,31 @@ int fefw_run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--no-nvn")) boot_opts.emplace_back("nvn", "0");
         else if (!std::strcmp(argv[i], "--headless")) boot_opts.emplace_back("gfx", "headless");
         else if (!std::strcmp(argv[i], "--window")) boot_opts.emplace_back("gfx", "window");
+        else if (!std::strcmp(argv[i], "--build-shader-pack")) build_shader_pack = true;
         else if (!std::strcmp(argv[i], "--build-pipelines")) boot_opts.emplace_back("build_pipelines", "1");
         else if (!std::strcmp(argv[i], "--force")) boot_opts.emplace_back("build_pipelines_force", "1");
         else if (arg("--threads")) boot_opts.emplace_back("build_pipelines_threads", argv[++i]);
         else if (arg("--status")) boot_opts.emplace_back("build_pipelines_status", argv[++i]);
         else { std::fprintf(stderr, "fefw: unknown argument %s\n", argv[i]); return 2; }
+    }
+    if (!ini && !std::getenv("NXRT_INI")) adopt_old_ini(nxrt::game::info().game_ini);
+    if (!ini && !std::getenv("NXRT_INI") && file_exists(nxrt::game::info().game_ini)) ini = nxrt::game::info().game_ini;
+    const char* ini_file = ini ? ini : std::getenv("NXRT_INI");
+    nxrt::config_load_file(ini_file && *ini_file ? ini_file : "nxrt.ini");
+    // Packing only needs the config and log. Do not start the watchdog, reserve guest memory or open the dump or graphics device.
+    if (build_shader_pack || nxrt::config_get_bool("boot", "build_shader_pack", false)) {
+        if (!std::getenv("NXRT_LOG")) {
+#if defined(_WIN32)
+            _putenv_s("NXRT_LOG", logp ? logp : "shader_pack_build.log");
+#else
+            setenv("NXRT_LOG", logp ? logp : "shader_pack_build.log", 0);
+#endif
+        }
+        nxrt::log_init({});
+        const bool ok = nxrt::nvn::build_shader_pack();
+        say_build(ok ? "build-shader-pack: done" : "build-shader-pack: failed (see the log)");
+        nxrt::log_shutdown();
+        return ok ? kBuildOk : kBuildError;
     }
     // --build-pipelines logs to its own file (--log, else pipeline_build.log), so Crest.log keeps the last play session: the
     // ini's [log] path would win over --log, the environment wins over both
@@ -575,11 +597,8 @@ int fefw_run(int argc, char** argv) {
 #else
         if (kv.first == "build_pipelines") setenv("NXRT_LOG", logp ? logp : "pipeline_build.log", 0);
 #endif
-    if (!ini && !std::getenv("NXRT_INI")) adopt_old_ini(nxrt::game::info().game_ini);
-    if (!ini && !std::getenv("NXRT_INI") && file_exists(nxrt::game::info().game_ini)) ini = nxrt::game::info().game_ini;
-
     nxrt::InitOptions opt;
-    opt.ini_path = ini;
+    opt.config_loaded = true;
     // No --log and no [log] path in the ini: Crest.log, the name the launcher's reports and the F1 page look for. Before, only an
     // ini the launcher created had [log] path set, so a run folder with an older or hand-made ini wrote the runtime's nxrt.log.
     opt.log_path = logp ? logp : "Crest.log";

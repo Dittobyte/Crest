@@ -291,6 +291,8 @@ export const en = {
     'setup.step.exe': 'Build Crest.exe',
     'setup.step.harness': 'Shader translator',
     'setup.step.shaders': 'Translate the shaders',
+    'setup.step.shader_pack': 'Build the shader preload pack',
+    'setup.progress.shader_pack': 'Building the shader preload pack',
     'setup.step.ini': 'Write Crest.ini',
     'setup.check.decrypted': 'exefs/main is decrypted',
     'setup.check.version': 'supported version ({version})',

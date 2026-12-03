@@ -400,6 +400,67 @@ NXTEST(preload_pack_all_shaders) {
     fs::remove_all(dir.parent_path(), ec);
 }
 
+NXTEST(setup_pack_without_recorded_order) {
+    const fs::path dir = fs::temp_directory_path() / "nxrt_test_setup_pack" / "spirv";
+    const fs::path order = dir.parent_path() / "order.txt", pack = dir.parent_path() / "spirv.preload.pack";
+    const fs::path fresh = dir.parent_path() / "spirv.preload.pack.new";
+    std::error_code ec;
+    fs::remove_all(dir.parent_path(), ec);
+    fs::create_directories(dir);
+    nxrt::config_set("nvn", "shader_order", order.string().c_str());
+    const std::string first = "ffffffffffffffff", second = "0000000000000000";
+    const auto tsv = [&](const char* revision, const char* newline) {
+        std::ofstream(dir / "results.tsv", std::ios::binary) << "hash\tresources\trevision" << newline
+            << first << "\t\t1" << newline << second << "\t\t" << revision << newline;
+    };
+    // A compute entry point with no bindings, enough for the cache's reflection.
+    const uint32_t spv[] = {0x07230203u, 0x00010300u, 0, 2, 0, 0x0005000fu, 5, 1, 0x6e69616du, 0};
+    for (const std::string& hash : {first, second})
+        std::ofstream(dir / (hash + ".spv"), std::ios::binary).write(reinterpret_cast<const char*>(spv), sizeof spv);
+    tsv("1", "\r\n");
+    {
+        ShaderCache c;
+        CHECK(c.build_pack(dir.generic_string()));
+    }
+    CHECK(fs::exists(pack) && !fs::exists(fresh) && !fs::exists(order));
+    const auto first_in_pack = [](const fs::path& path) -> std::string {
+        std::ifstream f(path, std::ios::binary);
+        uint64_t index = 0;
+        char hash[16] = {};
+        f.seekg(16);  // index_offset in the pack header
+        f.read(reinterpret_cast<char*>(&index), sizeof index);
+        f.seekg(static_cast<std::streamoff>(index));
+        if (!f.read(hash, sizeof hash)) return {};
+        return std::string(hash, sizeof hash);
+    };
+    CHECK_EQ(first_in_pack(pack), first);
+    for (const std::string& hash : {first, second}) fs::remove(dir / (hash + ".spv"));
+    tsv("1", "\n");   // changing just the line ending does not invalidate either entry
+    {
+        ShaderCache c;
+        CHECK(c.open(dir.generic_string()));
+        CHECK(c.load_stub(second));    // out-of-order lookup with no order file and no loose SPIR-V
+        CHECK(c.load_stub(first));
+    }
+    std::ofstream(order, std::ios::binary) << second << '\n';
+    {
+        ShaderCache c;
+        CHECK(c.open(dir.generic_string()));
+        for (int i = 0; i < 50 && !fs::exists(fresh); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    CHECK_EQ(first_in_pack(fresh), second);  // rewrite for the recorded order even though no entries were missing
+    tsv("2", "\n");
+    {
+        ShaderCache c;
+        CHECK(c.open(dir.generic_string()));
+        CHECK(!c.load_stub(second));    // a changed TSV record cannot use its stale frame
+        CHECK(c.load_stub(first));
+    }
+    CHECK(!fs::exists(fresh));
+    nxrt::config_set("nvn", "shader_order", "shader_order.txt");
+    fs::remove_all(dir.parent_path(), ec);
+}
+
 // Reflection of written / atomic storage (fefw-recomp e218e54 and ebdb5a1, metrist38): the SPIR-V opcode numbers of the pointer
 // instructions, image atomics through OpImageTexelPointer, float atomics, and pointers chosen by OpSelect.
 NXTEST(reflect_storage_written_and_atomic) {

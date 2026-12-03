@@ -12,6 +12,7 @@
 //!   exe      game-build/fefw/build/release/Crest.exe (game-build/scripts/build_fefw.ps1)
 //!   harness  the shader translator (tools/shaders: Ryujinx sources staged, dotnet build)
 //!   shaders  work/shaders/spirv: shaders found in the romfs and main, translated to SPIR-V
+//!   shader_pack  pack the translated shaders for the first run (optional)
 //!   ini      Crest.ini in the run folder (settings.rs)
 //! Pause kills the running step's process tree; the build tools keep finished work (ninja, the harness's results.tsv).
 
@@ -25,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub const STEPS: [(&str, &str); 8] = [
+pub const STEPS: [(&str, &str); 9] = [
     ("python", "Python environment"),
     ("exefs", "Game code from your dump"),
     ("lift", "Recompile the game code"),
@@ -33,13 +34,15 @@ pub const STEPS: [(&str, &str); 8] = [
     ("exe", "Build Crest.exe"),
     ("harness", "Shader translator"),
     ("shaders", "Translate the shaders"),
+    ("shader_pack", "Build the shader preload pack"),
     ("ini", "Write Crest.ini"),
 ];
 
 /// The steps of the release package (the bundled Python and Zig build the selected executable).
-pub const PACKAGE_STEPS: [(&str, &str); 3] = [
+pub const PACKAGE_STEPS: [(&str, &str); 4] = [
     ("build", "Recompile the game code from your dump"),
     ("shaders", "Translate the shaders"),
+    ("shader_pack", "Build the shader preload pack"),
     ("ini", "Write Crest.ini"),
 ];
 
@@ -589,6 +592,55 @@ fn lighting_step(r: &Runner, p: &Paths, cwd: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+// Set up's stamp tracks the translation, not the pack: play may rewrite the pack in the player's shader order.
+fn shader_pack_marker(p: &Paths) -> Option<String> {
+    let m = fs::metadata(p.spirv().join("results.tsv")).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}\n", m.len(), t.as_nanos()))
+}
+
+fn shader_pack_stamp(p: &Paths) -> PathBuf {
+    p.spirv().with_extension("preload.pack.setup")
+}
+
+pub fn shader_pack_ok(p: &Paths) -> bool {
+    p.spirv().with_extension("preload.pack").is_file()
+        && shader_pack_marker(p).is_some_and(|m| fs::read_to_string(shader_pack_stamp(p)).is_ok_and(|s| s == m))
+}
+
+fn shader_pack_step(r: &Runner, p: &Paths) -> bool {
+    if r.shared.cancel.load(Ordering::SeqCst) {
+        return false;
+    }
+    if shader_pack_ok(p) {
+        return true;
+    }
+    let result = (|| {
+        let marker = shader_pack_marker(p).ok_or("results.tsv is missing")?;
+        fs::create_dir_all(&p.game_dir).map_err(|e| e.to_string())?;
+        let runner = crate::play::runner(r.runner_setting)?;
+        let mut cmd = crate::play::game_command(&p.exe(), &p.game_dir, &crate::exe_dir(), &runner, p.native);
+        cmd.arg("--build-shader-pack")
+            .env("NXRT_NVN_SHADER_CACHE", crate::dump::game_path(&p.spirv(), p.native))
+            .env("NXRT_LOG", "shader_pack_build.log");
+        if !r.run("shader_pack", "Building the shader preload pack", cmd, &p.game_dir)? {
+            return Ok(false);
+        }
+        if !p.spirv().with_extension("preload.pack").is_file() {
+            return Err("the game did not write the pack".into());
+        }
+        crate::settings::write_atomic(&shader_pack_stamp(p), &marker)?;
+        Ok::<bool, String>(true)
+    })();
+    match result {
+        Ok(go) => go,
+        Err(e) => {
+            r.log(vec![format!("Shader preload pack skipped: {e} The game can run without it. See shader_pack_build.log in the game folder for runtime details.")]);
+            !r.shared.cancel.load(Ordering::SeqCst)
+        }
+    }
+}
+
 /// What is done already, step by step (the page's checklist).
 pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
     let list: &[(&str, &str)] = if p.package.is_some() { &PACKAGE_STEPS } else { &STEPS };
@@ -601,6 +653,7 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
         "textures" => textures_ok(p),
         "harness" => p.harness().is_file() && shaders_ok(p),
         "shaders" => shaders_ok(p) && lighting_ok(p),
+        "shader_pack" => shader_pack_ok(p),
         "ini" => crate::settings::play_paths_ok(&p.game_dir, p),
         _ => false,
     };
@@ -629,7 +682,11 @@ fn missing_sites_detail(p: &Paths) -> String {
 }
 
 pub fn complete(p: &Paths) -> bool {
-    steps(p, None).iter().all(|s| s.state == "done")
+    steps_complete(&steps(p, None))
+}
+
+pub fn steps_complete(steps: &[StepState]) -> bool {
+    !steps.is_empty() && steps.iter().all(|s| s.id == "shader_pack" || s.state == "done")
 }
 
 /// A program started from the AppImage gets the host's environment, not the AppImage's: its AppRun points PYTHONHOME, GTK_*,
@@ -728,6 +785,7 @@ fn tool_progress(line: &str) -> Option<(u64, u64)> {
 
 pub struct Runner<'a> {
     pub shared: &'a Arc<Shared>,
+    runner_setting: &'a str,
     pub emit: &'a (dyn Fn(Progress) + Sync),
     pub emit_log: &'a (dyn Fn(Vec<String>) + Sync),
     pub log_file: Mutex<Option<fs::File>>,
@@ -951,8 +1009,7 @@ fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result
         }
         *BUILD_CHECK.lock().unwrap() = None;
     }
-    shader_steps(r, p, jobs, game)?;
-    if r.shared.cancel.load(Ordering::SeqCst) {
+    if !shader_steps(r, p, jobs, game)? || !shader_pack_step(r, p) {
         return Ok(false);
     }
     r.progress("ini", 0, 0, "Writing Crest.ini");
@@ -1148,7 +1205,7 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
             return Ok(false);
         }
     }
-    if !shader_steps(r, p, jobs, repo)? {
+    if !shader_steps(r, p, jobs, repo)? || !shader_pack_step(r, p) {
         return Ok(false);
     }
     r.progress("ini", 0, 0, "Writing Crest.ini");
@@ -1223,10 +1280,10 @@ fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
 }
 
 /// Runs the whole setup on this thread. Returns the final progress (done, cancelled or error).
-pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
+pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, runner_setting: &str, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
     let _ = fs::create_dir_all(p.repo.join("work"));
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
-    let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
+    let r = Runner { shared, runner_setting, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
     let end = match check_romfs(&r, p).and_then(|go| if go { run_steps(&r, p, jobs) } else { Ok(false) }) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },
@@ -1243,6 +1300,46 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_pack_stamp_tracks_translation_not_pack_rewrites() {
+        let root = std::env::temp_dir().join(format!("crest-pack-stamp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p = Paths {
+            repo: root.clone(),
+            exefs: root.join("dump/exefs"),
+            romfs: root.join("dump/romfs"),
+            dlc: None,
+            game_dir: root.join("play"),
+            package: Some(root.join("tools")),
+            native: false,
+            lighting_edit: false,
+        };
+        fs::create_dir_all(p.spirv()).unwrap();
+        let results = p.spirv().join("results.tsv");
+        let pack = p.spirv().with_extension("preload.pack");
+        fs::write(&results, "translation one").unwrap();
+        fs::write(&pack, "pack from play").unwrap();
+        assert!(!shader_pack_ok(&p));
+        fs::write(shader_pack_stamp(&p), shader_pack_marker(&p).unwrap()).unwrap();
+        assert!(shader_pack_ok(&p));
+        fs::write(&pack, "pack rewritten in play order").unwrap();
+        assert!(shader_pack_ok(&p));
+        fs::remove_file(&pack).unwrap();
+        assert!(!shader_pack_ok(&p));
+        fs::write(&pack, "pack restored").unwrap();
+        fs::write(&results, "a different translation").unwrap();
+        assert!(!shader_pack_ok(&p));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_shader_pack_does_not_block_play() {
+        let step = |id: &str, state: &str| StepState { id: id.into(), title: String::new(), state: state.into(), detail: String::new() };
+        assert!(steps_complete(&[step("shaders", "done"), step("shader_pack", "todo")]));
+        assert!(!steps_complete(&[step("shaders", "todo"), step("shader_pack", "todo")]));
+        assert!(!steps_complete(&[]));
+    }
 
     #[cfg(target_os = "linux")]
     fn setup_check_fixture(name: &str, target: &str) -> Paths {

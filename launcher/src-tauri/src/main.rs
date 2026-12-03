@@ -467,7 +467,7 @@ fn setup_status(app: AppHandle, state: State<Arc<setup::Shared>>) -> SetupStatus
     let running = (progress.state == "running").then(|| progress.step.clone());
     let steps = paths(&cfg).map(|p| setup::steps(&p, running.as_deref())).unwrap_or_default();
     SetupStatus {
-        complete: !steps.is_empty() && steps.iter().all(|s| s.state == "done"),
+        complete: progress.state != "running" && setup::steps_complete(&steps),
         steps,
         progress,
         tools: setup::check_tools(package_tools().is_some(), host::native_game(&cfg.runner)),
@@ -505,7 +505,7 @@ fn start_setup(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), S
         let emit_log = move |lines: Vec<String>| {
             let _ = a2.emit("setup-log", lines);
         };
-        let end = setup::run(&shared, &p, jobs, &emit, &emit_log);
+        let end = setup::run(&shared, &p, jobs, &cfg.runner, &emit, &emit_log);
         let _ = app.emit("setup-status", end);
     });
     Ok(())
