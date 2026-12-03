@@ -1,20 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""First-run game build of the release package: turns the player's own dump into Crest.exe on their PC.
+"""First-run game build of the release package: turns the player's own dump into Crest.exe or Crest on their PC.
 
     python -I tools/build/fefw_build.py --exefs <dump>/updates/<v>/exefs --game <install folder> [--jobs N] [--keep] [--cpu V]
     python -I tools/build/fefw_build.py --check --game <install folder> [--cpu V]
 
 --cpu picks the build for the processor (CPU_VARIANTS): fma (FMA3 + AVX, the default and faster one) or compat (no FMA3: Sandy
 Bridge, Ivy Bridge, Xeon E5 v1/v2, AMD Bulldozer, ...; issue 33). auto (the default; the launcher passes the one it detected) asks the
-bundled Zig what this processor has. The variant is part of the build stamp, so a Crest.exe built for the other one is rebuilt.
+bundled Zig what this processor has. The target and variant are part of the build stamp. Linux builds Crest by default,
+or Crest.exe for Proton/Wine with --target windows.
 
 The package ships no game code. This script
   1. verifies the dump's ExeFS against dump_hashes.json (the supported build: sha256 of every module + main's build ID) and writes
      <game>/exefs: the same NSOs with main uncompressed (the console's main is ZBIC-compressed; tools/build/nso_unpack.py),
   2. lifts the six NSOs with the bundled lifter (recomp/nxrecomp) into <game>/build/lift,
-  3. compiles the generated C++ with the bundled Zig (zig c++, mingw target) into <game>/build/objcache, in parallel; an object
+  3. compiles the generated C++ with the bundled Zig (zig c++, for Windows or native Linux) into <game>/build/objcache, in parallel; an object
      an earlier build made from the same inputs is reused (fefw-recomp #208, metrist38),
-  4. links Crest.exe = sdk/fefw_stub.cpp + the lifted objects + sdk/fefw_rt.lib (the runtime, fefw_rt.dll in the package),
+  4. links sdk/fefw_stub.cpp and the lifted objects against sdk/fefw_rt.lib (Windows) or sdk/libfefw_rt.so (Linux),
   5. deletes the generated sources and other build files, keeping the lifted code's objects (all of build/ with --keep), and
      records the result in <game>/build/done.json.
 
@@ -46,8 +47,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RECOMP = os.path.join(HERE, 'recomp')
 SDK = os.path.join(HERE, 'sdk')
 WINDOWS = os.name == 'nt'
-# the same Windows target from either host: on Linux the launcher starts Crest.exe through Wine/Proton
 ZIG = os.path.join(HERE, 'zig', 'zig.exe' if WINDOWS else 'zig')
+# After Recompia (Dittobyte/Recompia, game-build/release_b/pkp_build.py at cc422cb3).
+LINUX = sys.platform.startswith('linux')
+LINUX_TRIPLE = 'x86_64-linux-gnu.2.35'
+WINDOWS_TRIPLE = 'x86_64-windows-gnu'
+TARGET = LINUX_TRIPLE if LINUX else WINDOWS_TRIPLE
 FORMAT = 2          # bump when the build layout or the stamp changes: older builds (partial or done) are then started over
 # the lifter as game-build/scripts/make-release.ps1 ships it: paths under RECOMP, the same in the zip (tools/build/recomp/...)
 # and in the repo (recomp/...)
@@ -56,6 +61,7 @@ LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fe
 SITES = 'games/fefw/main.sites'
 # what the link takes from sdk/ besides the lifted objects and fefw_rt.lib (stamped on its own, as 'runtime')
 SDK_FILES = ['fefw_stub.cpp', 'fefw_rt_api.h', 'fefw_fma.c', 'fefw.rc', 'fefw.manifest', 'fefw.ico', 'fefw_hle.cpp', 'zstd']
+LINUX_SDK_FILES = [f for f in SDK_FILES if f not in ('fefw.rc', 'fefw.manifest', 'fefw.ico')] + ['fefw_pgo_posix.cpp']
 # fefw_hle.cpp: native routines the lifted code calls (GameConfig.inline_replace); zstd/: zstd 1.5.7's decoder sources (lib/zstd.h,
 # lib/common, lib/decompress; BSD), which fefw_hle.cpp uses. Both are compiled into fefw.exe at the link step.
 
@@ -95,6 +101,20 @@ CPU_VARIANTS = {
 CXXFLAGS_COMMON = ['-std=c++20', '-O1', '-g0', '-fomit-frame-pointer', '-w', '-fno-exceptions', '-fno-rtti', '-fno-strict-aliasing', '-ffp-contract=off', '-fno-math-errno',
                    '-fno-threadsafe-statics', '-DNX_INLINE_INDIRECT',
                    '-DNX_NOESCAPE_CTX', '-mllvm', '-capture-tracking-max-uses-to-explore=100000']
+
+# After Recompia (Dittobyte/Recompia, recomp/nxrecomp/compile_flags.py at cc422cb3).
+# Match the native build in NxRecomp.cmake, but keep the variant's CPU flags. Read the runtime's external data
+# through the GOT so the flat-table symbols stay in the shared object rather than getting ELF copy relocations.
+LINUX_PIE = ['-fPIE', '-fno-direct-access-external-data']
+LINUX_LIFTED_FLAGS = LINUX_PIE + ['-fno-stack-protector', '-mcx16']
+
+
+def exe_name():
+    return 'Crest' if TARGET == LINUX_TRIPLE else 'Crest.exe'
+
+
+def runtime_lib():
+    return 'libfefw_rt.so' if TARGET == LINUX_TRIPLE else 'fefw_rt.lib'
 
 
 # ---- build tuning (<game>/build_options.json) -------------------------------------------------------------------------------
@@ -212,7 +232,7 @@ def cxxflags(variant):
                   '-mllvm', '-enable-ext-tsp-block-placement']   # profile-driven block order (ext-TSP) for the instruction cache
     if variant == 'compat' and TUNE['fast_fma'] and not TUNE['cpu']:
         extra += ['-DNX_FAST_FMA']   # recomp fpexact.h / cxx.h / neon.h: fused multiply-adds as a multiply and an add (no FMA3 here)
-    return ['-target', 'x86_64-windows-gnu', '-mcpu=' + mcpu(variant)] + common + extra
+    return ['-target', TARGET, '-mcpu=' + mcpu(variant)] + common + (LINUX_LIFTED_FLAGS if TARGET == LINUX_TRIPLE else []) + extra
 CREATE_NO_WINDOW = 0x08000000
 # subprocess's creationflags exist on Windows only: elsewhere a non-zero value raises ValueError (fefw-recomp #172, metrist38)
 NO_WINDOW = {'creationflags': CREATE_NO_WINDOW} if WINDOWS else {}
@@ -270,13 +290,15 @@ SHADER_TRANSLATOR_VERSION = 4
 
 
 def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
-    """The part of the build stamp this package decides: a release that changes any of it rebuilds Crest.exe. The processor
-    variant is in it as well, so a Crest.exe built for the other one is rebuilt (the lift is kept: see main). The exefs patches of
-    the installed mods (exefs_patch_stamp) and their hook sites (mod_sites_stamp) are in it only when there are any, so a build without
-    them keeps its old stamp."""
-    stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, SDK_FILES),
-             'runtime': sha256(os.path.join(SDK, 'fefw_rt.lib')), 'cxxflags': cxxflags(variant), 'cpu': variant,
+    """The package's part of the build stamp, including the target and CPU variant. The exefs patches of installed mods
+    (exefs_patch_stamp) and their hook sites (mod_sites_stamp) are in it only when there are any."""
+    sdk_files = LINUX_SDK_FILES if TARGET == LINUX_TRIPLE else SDK_FILES
+    stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, sdk_files),
+             'runtime': sha256(os.path.join(SDK, runtime_lib())), 'cxxflags': cxxflags(variant), 'cpu': variant,
              'modules': [list(m) for m in MODULES]}
+    if TARGET == LINUX_TRIPLE:
+        # Windows records predate the target field and already imply the Windows triple.
+        stamp['target'] = TARGET
     if patch_stamp:
         stamp['exefs_patches'] = patch_stamp
     if sites_stamp:
@@ -332,14 +354,17 @@ def pick_variant(want):
 
 
 def check(game, variant):
-    """Whether Crest.exe and <game>/build/done.json were built with this package's tools for this processor: (current, reason)."""
-    if not os.path.isfile(os.path.join(game, 'Crest.exe')):
-        return False, 'Crest.exe is not built yet'
+    """Whether the executable and <game>/build/done.json match the target, tools and processor: (current, reason)."""
+    exe = exe_name()
+    if not os.path.isfile(os.path.join(game, exe)):
+        return False, '%s is not built yet' % exe
     done = read_json(os.path.join(game, 'build', 'done.json'))
     if not isinstance(done, dict):
-        return False, 'Crest.exe has no finished build record'
+        return False, '%s has no finished build record' % exe
     if done.get('format') != FORMAT or not isinstance(done.get('tools'), dict):
-        return False, 'Crest.exe was built by an older release'
+        return False, '%s was built by an older release' % exe
+    if done['tools'].get('target', WINDOWS_TRIPLE) != TARGET:
+        return False, 'the build target changed (Set up builds %s)' % exe
     try:
         load_tune(game, quiet=True)
         bid = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))['main_build_id']
@@ -349,6 +374,10 @@ def check(game, variant):
     except Fail as e:
         return False, str(e)
     want = tool_stamp(variant, patch_stamp, sites_stamp)
+    if TARGET == LINUX_TRIPLE:
+        installed_rt = os.path.join(game, runtime_lib())
+        if not os.path.isfile(installed_rt) or sha256(installed_rt) != want['runtime']:
+            return False, '%s next to %s does not match this release' % (runtime_lib(), exe)
     changed = [k for k in sorted(set(want) | set(done['tools'])) if done['tools'].get(k) != want.get(k)]
     if changed == ['mod_sites'] and mod_sites_lifted(game, collect_mod_sites(game, bid), bid):
         changed = []                     # mods only took sites away: the build still has every site the installed mods need
@@ -359,14 +388,14 @@ def check(game, variant):
     if changed and set(changed) <= {'tune', 'cxxflags'}:
         return False, 'build_options.json changed (Set up builds with it)'
     if 'cpu' in changed and done['tools'].get('cpu') in CPU_VARIANTS:
-        return False, ('Crest.exe was built for processors with FMA3; this one needs the compatible build' if variant == 'compat'
-                       else 'Crest.exe is the compatible build; this processor runs the faster FMA3 build')
+        return False, ('%s was built for processors with FMA3; this one needs the compatible build' % exe if variant == 'compat'
+                       else '%s is the compatible build; this processor runs the faster FMA3 build' % exe)
     if changed:
         return False, 'this release changes ' + ', '.join(changed)
     shaders = read_json(os.path.join(game, 'shader_cache', 'setup.json'))
     if isinstance(shaders, dict) and shaders.get('translator_version') != SHADER_TRANSLATOR_VERSION:
         return False, 'this release changes the shader translator (shaders are translated again)'
-    return True, 'Crest.exe matches this release'
+    return True, '%s matches this release' % exe
 
 
 def read_json(path):
@@ -1170,7 +1199,7 @@ def write_lifted_sites(game, sites, build_id):
     dst = os.path.join(game, 'Crest.sites')
     tmp = dst + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
-        f.write('# The hook sites Crest.exe was built with (written by Set up)\n@nsobid %s\n' % build_id)
+        f.write('# The hook sites %s was built with (written by Set up)\n@nsobid %s\n' % (exe_name(), build_id))
         f.write(open(sites, encoding='utf-8').read())
     os.replace(tmp, dst)
 
@@ -1486,8 +1515,11 @@ def clear_high_entropy_va(exe):
 
 
 def link(runner, objects, obj, game, env, variant):
-    """Crest.exe from the lifted code's objects (compile_all) and the SDK; the archives and other objects go to obj."""
-    progress('link', 0, 1, 'Linking Crest.exe')
+    """Link the lifted code's objects (compile_all) and the SDK; the archives and other objects go to obj."""
+    exe = exe_name()
+    linux = TARGET == LINUX_TRIPLE
+    pie = LINUX_PIE if linux else []
+    progress('link', 0, 1, 'Linking %s' % exe)
     os.makedirs(obj, exist_ok=True)
     libs = []
     for name, _, _, _, _ in MODULES:
@@ -1512,8 +1544,8 @@ def link(runner, objects, obj, game, env, variant):
                                                        for f in sorted(os.listdir(os.path.join(zdir, sub))) if f.endswith('.c')]
     for src, lang in hle:
         o = os.path.join(obj, 'hle_' + os.path.basename(src) + '.o')
-        cmd = [ZIG, lang, '-target', 'x86_64-windows-gnu', '-mcpu=' + CPU_VARIANTS[variant]['mcpu'], '-O2', '-g0', '-w', '-DZSTD_DISABLE_ASM',
-               '-DZSTD_LEGACY_SUPPORT=0', '-I', zdir, '-I', os.path.join(RECOMP, 'include')]
+        cmd = [ZIG, lang, '-target', TARGET, '-mcpu=' + CPU_VARIANTS[variant]['mcpu'], '-O2', '-g0', '-w', '-DZSTD_DISABLE_ASM',
+               '-DZSTD_LEGACY_SUPPORT=0', '-I', zdir, '-I', os.path.join(RECOMP, 'include')] + pie
         if lang == 'c++':
             cmd += ['-std=c++20', '-fno-exceptions', '-fno-rtti']
             if variant == 'compat' and TUNE['fast_fma'] and not TUNE['cpu']:
@@ -1524,28 +1556,47 @@ def link(runner, objects, obj, game, env, variant):
         extra.append(o)
     for src in CPU_VARIANTS[variant]['link']:
         o = os.path.join(obj, os.path.splitext(src)[0] + '.o')
-        rc, tail = runner.run([ZIG, 'cc', '-target', 'x86_64-windows-gnu', '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off',
-                               '-fno-math-errno', '-c', os.path.join(SDK, src), '-o', o], env=env)
+        rc, tail = runner.run([ZIG, 'cc', '-target', TARGET, '-mcpu=' + mcpu(variant), '-O1', '-ffp-contract=off',
+                               '-fno-math-errno'] + pie + ['-c', os.path.join(SDK, src), '-o', o], env=env)
         if rc != 0:
             raise Fail('Compiling %s failed (exit %d):\n%s' % (src, rc, tail))
         extra.append(o)
-    tmp = os.path.join(obj, 'Crest.exe')
+    tmp = os.path.join(obj, exe)
     # FEFW_CPU_NEEDS: what fefw_rt.dll checks the processor for before the game starts (fefw_rt_api.h)
-    cmd = ([ZIG, 'c++', '-target', 'x86_64-windows-gnu', '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
-            '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']] + (['-DFEFW_PGO_GEN'] if PGO['gen'] else []) +
-           [os.path.join(SDK, 'fefw_stub.cpp'), os.path.join(SDK, 'fefw.rc')] + extra + libs + ([PGO['gen']] if PGO['gen'] else []) +
-           [os.path.join(SDK, 'fefw_rt.lib'), '-o', tmp, '-Wl,--stack,134217728', '-Wl,--subsystem,windows'])
+    if linux:
+        platform_sources = [os.path.join(SDK, 'fefw_pgo_posix.cpp')] if PGO['gen'] else []
+    else:
+        platform_sources = [os.path.join(SDK, 'fefw.rc')]
+    cmd = ([ZIG, 'c++', '-target', TARGET, '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
+            '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']] + (['-DFEFW_PGO_GEN'] if PGO['gen'] and not linux else []) + pie +
+           [os.path.join(SDK, 'fefw_stub.cpp')] + platform_sources +
+           extra + libs + ([PGO['gen']] if PGO['gen'] else []) + [os.path.join(SDK, runtime_lib()), '-o', tmp])
+    if linux:
+        # After Recompia (Dittobyte/Recompia, game-build/release_b/pkp_build.py at cc422cb3).
+        # The runtime raises RLIMIT_STACK itself (os_posix_thread.cpp).
+        cmd += ['-pie', '-Wl,-rpath,$ORIGIN', '-Wl,--strip-debug']
+    else:
+        cmd += ['-Wl,--stack,134217728', '-Wl,--subsystem,windows']
     rc, tail = runner.run(cmd, env=env, cwd=SDK)
     if rc != 0:
-        raise Fail('Linking Crest.exe failed (exit %d):\n%s' % (rc, tail))
-    clear_high_entropy_va(tmp)
-    dst = os.path.join(game, 'Crest.exe')
+        raise Fail('Linking %s failed (exit %d):\n%s' % (exe, rc, tail))
+    if linux:
+        src_rt = os.path.join(SDK, runtime_lib())
+        dst_rt = os.path.join(game, runtime_lib())
+        if not os.path.isfile(dst_rt) or sha256(dst_rt) != sha256(src_rt):
+            tmp_rt = os.path.join(obj, runtime_lib())
+            shutil.copyfile(src_rt, tmp_rt)
+            replace_retry(tmp_rt, dst_rt)
+    else:
+        clear_high_entropy_va(tmp)
+    dst = os.path.join(game, exe)
     replace_retry(tmp, dst)
-    progress('link', 1, 1, 'Crest.exe built')
+    progress('link', 1, 1, '%s built' % exe)
     return dst
 
 
 def main():
+    global TARGET
     ap = argparse.ArgumentParser()
     ap.add_argument('--exefs')
     ap.add_argument('--game')
@@ -1553,11 +1604,16 @@ def main():
     ap.add_argument('--keep', action='store_true', help='keep the generated sources and all build files')
     ap.add_argument('--check', action='store_true', help='only say whether <game>/build/done.json matches these tools')
     ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat or auto (CPU_VARIANTS)')
+    if LINUX:
+        ap.add_argument('--target', choices=('linux', 'windows'), default='linux',
+                        help='native Linux (default) or Windows for Proton/Wine')
     ap.add_argument('--pgo-gen', help='developer: build instrumented for a profile, linking this profile runtime library (.a)')
     ap.add_argument('--pgo-use', help='developer: build with this profile (.profdata)')
     ap.add_argument('--mcpu', help='developer: -mcpu for the lifted code instead of the variant one (e.g. znver2: this PC only)')
     ap.add_argument('--lift-one', help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if LINUX:
+        TARGET = LINUX_TRIPLE if a.target == 'linux' else WINDOWS_TRIPLE
     PGO['gen'] = os.path.abspath(a.pgo_gen) if a.pgo_gen else None
     PGO['use'] = os.path.abspath(a.pgo_use) if a.pgo_use else None
     PGO['mcpu'] = a.mcpu
@@ -1598,6 +1654,8 @@ def main():
                        'Rename the folder so it has no ":" and run Set up again.' % game)
         if not os.path.isfile(ZIG):
             raise Fail('The bundled compiler is missing (%s). Extract the release zip again.' % ZIG)
+        if TARGET == LINUX_TRIPLE and not os.path.isfile(os.path.join(SDK, runtime_lib())):
+            raise Fail('The package is missing %s in %s. Extract the release archive again.' % (runtime_lib(), SDK))
         variant, why = pick_variant(a.cpu)
         if not variant:
             raise Fail(why)
@@ -1657,7 +1715,7 @@ def main():
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
         done = dict(stamp, exe_sha256=sha256(exe), seconds=times, finished=time.strftime('%Y-%m-%d %H:%M:%S'))
         write_json(os.path.join(build, 'done.json'), done)
-        progress('finish', 1, 1, 'Crest.exe is ready (%d s)' % (time.time() - t0))
+        progress('finish', 1, 1, '%s is ready (%d s)' % (exe_name(), time.time() - t0))
         return 0
     except Cancelled:
         say('cancelled', 'Build paused. Set up again continues where it stopped.')

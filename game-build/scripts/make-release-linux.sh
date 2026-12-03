@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Packs the Linux player package from the Windows one: no game code or data in it. Crest.exe stays a Windows program; on Linux the
-# launcher builds it with Linux Zig (same x86_64-windows-gnu target) and starts it through Proton (umu-run) or Wine.
+# Packs the Linux player package from the Windows one and a native Linux runtime. No game code or data in either input.
 #
-#   game-build/scripts/make-release-linux.sh work/release/Crest-0.1.7-win64.zip
+#   bash game-build/scripts/make-release-linux.sh work/release/Crest-0.1.7-win64.zip --runtime build/linux-player-rt/libfefw_rt.so
 #
-# Input: the zip game-build/scripts/make-release.ps1 made. Kept from it as they are: fefw_rt.dll and tools/build/sdk (fefw_rt.lib
-# and what links against it), the lifter, dump_hashes.json, fonts, locales, licences. Replaced: the launcher (built here as an
+# Kept from the zip made by make-release.ps1: the Windows runtime and SDK, the lifter, dump_hashes.json, fonts, locales and
+# licences. libfefw_rt.so goes next to fefw_rt.dll and in tools/build/sdk for the player link. Replaced: the launcher (built here as an
 # AppImage), the bundled Python (a relocatable CPython from python-build-standalone with the lifter's packages), Zig (the Linux
 # build of the same version) and the shader translator (dotnet publish -r linux-x64). fefw_build.py and extract_corpus.py are
 # taken from this checkout.
@@ -20,21 +19,30 @@
 # Output: <out>/Crest-<version>-linux-x64.tar.gz (a tarball, so the executable bits survive).
 set -euo pipefail
 
-usage() { echo "usage: $0 <Crest-<version>-win64.zip> [--out DIR] [--version NAME]" >&2; exit 2; }
+usage() { echo "usage: $0 <Crest-<version>-win64.zip> [--runtime FILE] [--out DIR] [--version NAME]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 WIN_ZIP=$(realpath "$1"); shift
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT="$ROOT/work/release"
+RUNTIME="$ROOT/build/linux-player-rt/libfefw_rt.so"
 VERSION=$(basename "$WIN_ZIP" | sed -n 's/^Crest-\(.*\)-win64\.zip$/\1/p')
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT=$(realpath -m "$2"); shift 2 ;;
+        --runtime) RUNTIME=$(realpath -m "$2"); shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
         *) usage ;;
     esac
 done
 [ -n "$VERSION" ] || { echo "cannot tell the version from $(basename "$WIN_ZIP"): pass --version" >&2; exit 2; }
 [ "$(uname -m)" = x86_64 ] || { echo "build on x86_64 Linux: the AppImage and the Python packages are for the machine they are built on" >&2; exit 2; }
+[ -f "$RUNTIME" ] || { echo "missing $RUNTIME: build the Linux fefw_rt target with FEFW_RT_DLL=ON, or pass --runtime" >&2; exit 1; }
+# The Zig target pins the executable's floor, not the prebuilt runtime's. Check that the library can load there too.
+glibc=$(objdump -T "$RUNTIME" | awk 'match($0, /\(GLIBC_[0-9.]+\)/) {print substr($0, RSTART + 7, RLENGTH - 8)}' | sort -V | tail -1)
+if [ -z "$glibc" ] || [ "$(printf '%s\n' "$glibc" 2.35 | sort -V | tail -1)" != 2.35 ]; then
+    echo "$RUNTIME must target glibc 2.35 or earlier (found ${glibc:-no glibc imports})" >&2
+    exit 1
+fi
 
 # WSL appends the Windows PATH; linuxdeploy (the AppImage step) crashes on an unreadable entry among them (WindowsApps)
 if grep -qi microsoft /proc/version 2>/dev/null; then
@@ -69,6 +77,11 @@ rm -rf "$STAGE/win" "$PKG/Crest-launcher.exe" "$PKG/tools/python" "$PKG/tools/bu
 # recomplauncher.json describes the Windows package (Crest-launcher.exe --prepare); the Linux one is not tried with
 # RecompLauncher yet, so this package goes without it until it is
 rm -f "$PKG/recomplauncher.json"
+
+echo "--- native runtime and SDK"
+cp "$RUNTIME" "$PKG/libfefw_rt.so"
+cp "$RUNTIME" "$PKG/tools/build/sdk/libfefw_rt.so"
+cp "$ROOT/game-build/fefw/src/fefw_pgo_posix.cpp" "$PKG/tools/build/sdk/"
 
 echo "--- launcher (AppImage)"
 (
@@ -145,7 +158,7 @@ cp "$PKG/tools/python/lib/python$PYTHON_MINOR/LICENSE.txt" "$PKG/licenses/LICENS
 echo "--- checks"
 # never ship anything from a game dump, a shader cache built from the game, saves or keys
 bad=$(find "$PKG" \( -iname '*.nso' -o -iname '*.nro' -o -iname '*.nca' -o -iname '*.nsp' -o -iname '*.xci' -o -iname '*.nup' \
-    -o -iname '*.nsz' -o -iname '*.xcz' -o -iname '*.spv' -o -iname '*.keys' -o -iname '*.sav' -o -name Crest.exe -o -name Crest.ini -o -name fefw.exe -o -name fefw.ini \
+    -o -iname '*.nsz' -o -iname '*.xcz' -o -iname '*.spv' -o -iname '*.keys' -o -iname '*.sav' -o -name Crest -o -name Crest.exe -o -name Crest.ini -o -name fefw.exe -o -name fefw.ini \
     -o -name controls.ini -o -name exefs -o -name romfs -o -name shader_cache -o -name save -o -name saves \) -print)
 [ -z "$bad" ] || { echo "game-derived or private files in the package:"; echo "$bad"; exit 1; } >&2
 # and nothing that names the machine it was built on: the home folder or the checkout, also inside the AppImage (compressed)

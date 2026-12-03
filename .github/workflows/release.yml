@@ -1,12 +1,13 @@
 name: Release
 
 # Builds the two player packages on GitHub's runners and makes the GitHub release. No game files are involved: the packages carry the
-# runtime (fefw_rt.dll), the launcher, the lifter, the shader translator and a toolchain; the player's PC lifts and links Crest.exe from
+# runtime (fefw_rt.dll or libfefw_rt.so), the launcher, the lifter, the shader translator and a toolchain; the player's PC lifts and links from
 # their own dump at Set up.
 #
 #   windows  fefw_rt.dll, the launcher and the translator built here, packed by game-build/scripts/make-release.ps1
 #            -> Crest-<version>-win64.zip
-#   linux    the Windows zip repacked by game-build/scripts/make-release-linux.sh (AppImage launcher, Linux Zig, Python and translator)
+#   linux_runtime  libfefw_rt.so built against glibc 2.35
+#   linux    the Windows zip repacked with that runtime, the AppImage launcher, Linux Zig, Python and translator
 #            -> Crest-<version>-linux-x64.tar.gz
 #   publish  a draft release with both files and docs/releases/<version>.md as its notes; the sizes GitHub lists are checked, then
 #            it is published, which creates the tag v<version> on the commit that was built.
@@ -179,8 +180,49 @@ jobs:
           path: work/pgo/
           if-no-files-found: ignore
 
+  linux_runtime:
+    runs-on: ubuntu-24.04
+    # Noble's glibc is newer than the player target. Build the runtime in Jammy's userspace.
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update -q
+          apt-get install -y --no-install-recommends ca-certificates curl gnupg git build-essential ninja-build nasm pkg-config python3-pip
+          apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libpipewire-0.3-dev
+          apt-get install -y --no-install-recommends libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev
+          apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev libdrm-dev libgbm-dev libudev-dev
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/llvm.asc
+          gpg --dearmor -o /usr/share/keyrings/llvm.gpg /tmp/llvm.asc
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main' > /etc/apt/sources.list.d/llvm.list
+          apt-get update -q
+          apt-get install -y --no-install-recommends clang-18 lld-18
+          python3 -m pip install --no-cache-dir cmake==3.31.6
+
+      - uses: actions/checkout@v6
+
+      - name: Texture transcoder sources
+        run: bash tools/textures/scripts/fetch_third_party.sh
+
+      - name: libfefw_rt.so
+        run: |
+          # The runtime's C ABI does not require the player's libstdc++ to match the build container's.
+          cmake -S game-build/fefw -B build/linux-player-rt -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 \
+            -DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ \
+            -DNXRT_LINUX_NATIVE=ON -DNXRT_BUILD_GFX=ON -DNXRT_BUILD_GAMES=ON \
+            -DFEFW_RT_DLL=ON -DNXRT_DAV1D_ASM=ON
+          cmake --build build/linux-player-rt --target fefw_rt -j 4
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-runtime
+          path: build/linux-player-rt/libfefw_rt.so
+          if-no-files-found: error
+
   linux:
-    needs: [version, windows]
+    needs: [version, windows, linux_runtime]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -200,8 +242,14 @@ jobs:
         with:
           name: windows
           path: win
+      - uses: actions/download-artifact@v7
+        with:
+          name: linux-runtime
+          path: linux-rt
       - name: Package
-        run: bash game-build/scripts/make-release-linux.sh "win/Crest-${{ needs.version.outputs.version }}-win64.zip" --out work/release
+        run: >
+          bash game-build/scripts/make-release-linux.sh "win/Crest-${{ needs.version.outputs.version }}-win64.zip"
+          --runtime linux-rt/libfefw_rt.so --out work/release
       - uses: actions/upload-artifact@v7
         with:
           name: linux
@@ -219,6 +267,7 @@ jobs:
         with:
           path: assets
           merge-multiple: true
+          pattern: '{windows,linux,pgo}'
       - name: Draft, attach, check, publish
         env:
           GH_TOKEN: ${{ github.token }}
