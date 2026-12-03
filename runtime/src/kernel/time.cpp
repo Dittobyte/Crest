@@ -84,15 +84,19 @@ void short_wait(RtlWaitOnAddressFn wait, int64_t ns) {
         QueryPerformanceCounter(&n);
         const int64_t rem = ns - since(n);
         if (rem <= 0) return;
-        if (rem <= kWaitSpinMaxNs) {
+        const int64_t late = g_wait_late.load(std::memory_order_relaxed);
+        // too little left to wait without overshooting by the learned lateness: spin the rest, as before. A lateness raised by one
+        // preempted wait would keep every later sleep spinning, so each such spin lets it decay a little.
+        const bool too_late = rem - late < kWaitMinNs;
+        if (rem <= kWaitSpinMaxNs || too_late) {
+            if (too_late) g_wait_late.store(late - late / 64, std::memory_order_relaxed);
             do {
                 YieldProcessor();
                 QueryPerformanceCounter(&n);
             } while (since(n) < ns);
             return;
         }
-        const int64_t late = g_wait_late.load(std::memory_order_relaxed);
-        const int64_t ask = std::max(rem - late, kWaitMinNs);
+        const int64_t ask = rem - late;
         uint32_t expected = 0;
         LARGE_INTEGER span;
         span.QuadPart = -((ask + 99) / 100);
