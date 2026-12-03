@@ -230,10 +230,10 @@ mod tests {
 
     #[test]
     fn prepare_writes_the_paths_inside_the_game_folder_relative() {
-        let dir = std::env::temp_dir().join(format!("oc_relpaths_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crest_relpaths_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let elsewhere = std::env::temp_dir().join("oc_relpaths_dump");
+        let elsewhere = std::env::temp_dir().join("crest_relpaths_dump");
         let p = Paths {
             repo: dir.clone(),
             exefs: elsewhere.join("exefs"),

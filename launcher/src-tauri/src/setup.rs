@@ -382,7 +382,7 @@ fn package_build_ok(p: &Paths) -> bool {
     }
     let mut cmd = Command::new(p.python());
     cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
-    // the build for this processor (cpu.rs): an Crest.exe built for the other one is not current, so Set up rebuilds it
+    // the build for this processor (cpu.rs): a Crest.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
         cmd.args(["--cpu", v]);
     }
