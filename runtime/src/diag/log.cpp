@@ -354,7 +354,13 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
 #endif
     std::string note;   // a repeat-limit summary that goes before this line
     // the start-up settings dump ("config" lines, all from one format) is always kept whole
+#if !defined(_WIN32)
+    // The Linux deadline report also uses one format for all service counts.
+    if (g_repeat_limit > 0 && li > static_cast<int>(LogLevel::Warn) && fmt &&
+        !(tag && (std::strcmp(tag, "config") == 0 || std::strcmp(tag, "boot-summary") == 0))) {
+#else
     if (g_repeat_limit > 0 && li > static_cast<int>(LogLevel::Warn) && fmt && !(tag && std::strcmp(tag, "config") == 0)) {
+#endif
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         Site& st = g_sites[fmt];

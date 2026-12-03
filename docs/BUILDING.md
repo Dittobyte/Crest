@@ -94,6 +94,17 @@ or one `NX_TOOLCHAIN` folder for the runtime (see `runtime\scripts\env.cmd`), an
 
 Runtime tests: `pwsh -File runtime\scripts\build.ps1 -Test`.
 
+For the native Linux developer build, use CMake 3.29 or newer, Clang, LLD and Ninja. Point `FEFW_LIB_DIR` at the
+folder containing the six ELF archives and `main.sites` from your own lift.
+
+```sh
+env FEFW_LIB_DIR=/path/to/lifted/archives bash game-build/scripts/build_fefw.sh
+```
+
+Run `game-build/fefw/build/linux/Crest` from a separate run folder with the same `Crest.ini` layout and native paths.
+For a service boot test with no Vulkan device, set `[boot] gfx = none` and `max_seconds = 60`. The deadline writes a
+service summary and exits with code 124. There are no GPU replay counters in this mode.
+
 FSR 3 in a source build: put AMD's DLLs in `upscalers\fsr` next to `Crest.exe` or in the run folder (or name the folder in
 `[upscale] fsr_dll`): `amd_fidelityfx_upscaler_vk.dll` and `amd_fidelityfx_loader_vk.dll` from `Kits/FidelityFX/signedbin` of the
 [FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) tag v2.4.0 for upscaling, and `amd_fidelityfx_vk.dll` from

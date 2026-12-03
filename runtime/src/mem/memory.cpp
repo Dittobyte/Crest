@@ -613,7 +613,11 @@ bool heap_create(uint64_t reserve_bytes) {
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version");
 #else
-    constexpr bool wine = false;  // A native build uses the section in auto mode.
+    // Native Linux takes the private heap in auto mode, as under Wine and for the same reason: the Linux GPU drivers import host
+    // memory only when it is anonymous. Measured on RADV (RX 9070 XT, 2026-12-03, two 80 s boots of the same dump): with the memfd
+    // section 16 pool imports failed (VK_ERROR_INVALID_EXTERNAL_HANDLE) and 10 pools fell back to copies; private memory, none.
+    // heap_section = 1 still gives the section (alias views), for an A/B.
+    constexpr bool wine = true;
 #endif
     if (mode == "0" || (mode != "1" && wine)) {
         void* p = VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE, PAGE_NOACCESS);
@@ -628,7 +632,12 @@ bool heap_create(uint64_t reserve_bytes) {
         g_heap_cls.assign(static_cast<size_t>(size / kPage), 0);
         g_committed = 0;
         NXLOG_I(kTag, "heap: private memory of %llu MiB at %llx, no section (%s): no alias views, pools import at their own address",
-                static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(kHeapBase), wine ? "Wine" : "[memory] heap_section = 0");
+                static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(kHeapBase),
+#if defined(_WIN32)
+                wine ? "Wine" : "[memory] heap_section = 0");
+#else
+                mode == "0" ? "[memory] heap_section = 0" : "native Linux: GPU drivers import anonymous memory only");
+#endif
         return true;
     }
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,

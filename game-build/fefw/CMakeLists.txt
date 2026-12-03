@@ -13,6 +13,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 get_filename_component(FEFW_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(FEFW_LIB_DIR "${FEFW_ROOT}/work/build/fefw" CACHE PATH "folder with libfefw_*.a (recomp/scripts/build_game.sh fefw)")
+endif()
 set(FEFW_LIB_DIR "${FEFW_ROOT}/work/build/fefw" CACHE PATH "folder with fefw_{main,sdk,subsdk0,subsdk1,subsdk2,rtld}.lib (recomp scripts build_game.cmd fefw)")
 # Defaults only: Crest.ini ([fs] exefs / main / romfs, written by the launcher) says where the dump is. game/dump/exefs is the copy
 # tools/nso/prepare_exefs.py makes from the dump (main uncompressed), so [fs] main can stay empty.
@@ -26,7 +29,12 @@ add_custom_target(fefw_build_id
     BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/fefw_build_id.h"
     COMMENT "Build id (version and git describe)")
 
+if(WIN32)
 add_compile_options("-clang:-fmacro-prefix-map=${FEFW_ROOT}=.")
+else()
+    add_compile_options("-fmacro-prefix-map=${FEFW_ROOT}=.")
+    set(CMAKE_LINKER_TYPE LLD)
+endif()
 set(FEFW_RUNTIME_DIR "${FEFW_ROOT}/runtime" CACHE PATH "runtime source tree compiled into Crest.exe")
 set(NXRT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NXRT_GAMES "Crest" CACHE STRING "" FORCE)  # runtime/games/Crest only
@@ -79,6 +87,9 @@ add_subdirectory("${FEFW_RUNTIME_DIR}" runtime)
 option(FEFW_THINLTO "the lifted libraries hold ThinLTO bitcode (-flto=thin): link options for lld-link's ThinLTO" OFF)
 set(FEFW_LTO_JOBS "" CACHE STRING "ThinLTO back-end jobs of the Crest.exe link (empty: lld-link's default, one per physical core)")
 option(FEFW_RT_DLL "build the runtime as fefw_rt.dll for the release package" OFF)
+if(NOT WIN32 AND FEFW_RT_DLL)
+    message(FATAL_ERROR "The Linux developer build is static. The shared player runtime belongs to L9.")
+endif()
 if(FEFW_RT_DLL AND NOT NXRT_ASTC2BC7)
     message(FATAL_ERROR "FEFW_RT_DLL=ON needs the ASTC transcoder (NXRT_ASTC2BC7=ON): without it desktop GPUs render most textures black")
 endif()
@@ -135,22 +146,33 @@ endif()
 set(FEFW_LIBS "")
 foreach(m main sdk subsdk0 subsdk1 subsdk2 rtld)
     add_library(fefw_${m} STATIC IMPORTED GLOBAL)
+    if(WIN32)
     set_target_properties(fefw_${m} PROPERTIES IMPORTED_LOCATION "${FEFW_LIB_DIR}/fefw_${m}.lib")
+    else()
+        set_target_properties(fefw_${m} PROPERTIES IMPORTED_LOCATION "${FEFW_LIB_DIR}/libfefw_${m}.a")
+    endif()
     list(APPEND FEFW_LIBS fefw_${m})
 endforeach()
 
 # src/fefw_hle.cpp: native routines the lifted code calls (recomp/games/fefw/config.py inline_replace, e.g. nx_hle_zstd_multiframe).
 # The release package compiles it at its own link step (game-build/release/fefw_build.py); this build needs it here too, with the
 # runtime's zstd (nxrt_zstd) for its decoder.
+if(WIN32)
 add_executable(fefw src/fefw_main.cpp src/fefw_hle.cpp res/fefw.rc)
+else()
+    add_executable(fefw src/fefw_main.cpp src/fefw_hle.cpp)
+endif()
 # fefw_hle.cpp's culling tests follow the lifted code's fused multiply-adds: the lifted libraries of this build are compiled with -mfma
 # (recomp/games/fefw/CMakeLists.txt), so this file is too; without it each of them would be a call into the CRT's fmaf.
 set_source_files_properties(src/fefw_hle.cpp PROPERTIES COMPILE_OPTIONS "-mfma")
 # The target and this folder keep the name fefw (build scripts and build folders point at them); the program is Crest.exe.
 set_target_properties(fefw PROPERTIES OUTPUT_NAME "Crest")
+if(WIN32)
 set_source_files_properties(res/fefw.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.manifest;${CMAKE_CURRENT_SOURCE_DIR}/res/fefw.ico")
+endif()
 target_include_directories(fefw PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_dependencies(fefw fefw_build_id)
+if(WIN32)
 target_link_libraries(fefw PRIVATE ${FEFW_LIBS} nxrt_game_Crest nxrt_gfx nxrt nxrt_zstd)
 # As pkp.exe: a linker map next to the exe (host frames get names), a big main stack (lifted code nests deeply), low host allocations so
 # the guest ranges at 0x71_0000_0000 and up stay free. res/fefw.rc carries the manifest (UTF-8 code page).
@@ -178,8 +200,24 @@ foreach(d ${_fefw_clang_rt_dirs})
         target_link_directories(fefw PRIVATE "${d}")
     endif()
 endforeach()
+else()
+    # main names the module tables, which reference all lifted functions. LLD can resolve backreferences between
+    # the archives, so neither whole-archive nor an explicit rescan group is needed.
+    target_link_libraries(fefw PRIVATE ${FEFW_LIBS} nxrt_game_Crest nxrt_gfx nxrt nxrt_zstd)
+    set_target_properties(fefw PROPERTIES BUILD_WITH_INSTALL_RPATH YES INSTALL_RPATH "$ORIGIN")
+    if(FEFW_THINLTO OR FEFW_RT_FLAGS MATCHES "-flto")
+        target_link_options(fefw PRIVATE "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache")
+        if(FEFW_LTO_JOBS)
+            target_link_options(fefw PRIVATE "-Wl,--thinlto-jobs=${FEFW_LTO_JOBS}")
+        endif()
+    endif()
+    if(FEFW_RT_FLAGS MATCHES "profile-instr-generate")
+        target_link_options(fefw PRIVATE -fprofile-instr-generate)
+    endif()
+endif()
 
 # The shared-font fallback (runtime src/services/pl.cpp looks in fonts\ next to the exe) and the ASTC decoder DLLs when the transcoder is in.
+if(WIN32)
 add_custom_command(TARGET fefw POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw>/fonts/DejaVuSans.ttf")
 # The site list the libraries were lifted with (recomp/games/fefw/CMakeLists.txt), for the runtime's hook checks.
@@ -190,3 +228,17 @@ endif()
 foreach(dll ${NXRT_A2B_DLLS})
     add_custom_command(TARGET fefw POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:fefw>")
 endforeach()
+else()
+    # Refresh the font and site list even when the executable does not need to be relinked.
+    set(_fefw_sites_copy "")
+    if(EXISTS "${FEFW_LIB_DIR}/main.sites")
+        list(APPEND _fefw_sites_copy COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FEFW_LIB_DIR}/main.sites" "$<TARGET_FILE_DIR:fefw>/Crest.sites")
+    endif()
+    add_custom_target(fefw_assets
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw>/fonts/DejaVuSans.ttf"
+        ${_fefw_sites_copy}
+        VERBATIM)
+    add_dependencies(fefw fefw_assets)
+endif()

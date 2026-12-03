@@ -75,6 +75,8 @@ void nx_os_wake64_one(std::atomic<uint64_t>* value, NxWait64* seq_word);
 #define nx_os_image_base() reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))   // a macro: the expression dispatch.cpp had
 #else
 uintptr_t nx_os_image_base();
+// The soft stack limit after the shim's pre-main constructor. Unlimited is UINT64_MAX.
+bool nx_os_main_stack_limit(uint64_t& bytes);
 #endif
 
 // ---- thread context: the registers a fault handler, the sampler and the stack walk read ---------------------------------------------

@@ -20,6 +20,12 @@
 #define _CRT_SECURE_NO_WARNINGS      // fopen and getenv are used as standard C intends
 #endif
 #include <windows.h>
+#if !defined(_WIN32)
+#include <SDL3/SDL_messagebox.h>
+#include <SDL3/SDL_error.h>
+#include <sstream>
+#include "nx_os_crest.h"
+#endif
 
 #include <chrono>
 #include <cstddef>
@@ -89,16 +95,31 @@ GameModule kModules[6] = {{"rtld"}, {"main"}, {"subsdk0"}, {"subsdk1"}, {"subsdk
 std::unique_ptr<nxrt::gfx::Device> g_gfx_device;
 std::unique_ptr<nxrt::gfx::Renderer> g_gfx_renderer;
 
+#if !defined(_WIN32)
+void show_error(const char* title, const char* message) {
+    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message, nullptr)) {
+        NXLOG_W("boot", "cannot show the error dialog: %s", SDL_GetError());
+        nxrt::log_flush();
+    }
+}
+#endif
+
 [[noreturn]] void die(const char* fmt, const char* a = "", const char* b = "") {
     NXLOG_E("boot", fmt, a, b);
     nxrt::log_flush();
     std::fprintf(stderr, "fefw: ");
     std::fprintf(stderr, fmt, a, b);
     std::fprintf(stderr, "\n");
+#if defined(_WIN32)
 #ifdef FEFW_RT_DLL
     char msg[1024];
     std::snprintf(msg, sizeof msg, fmt, a, b);
     MessageBoxA(nullptr, msg, "fefw", MB_OK | MB_ICONERROR);
+#endif
+#else
+    char msg[1024];
+    std::snprintf(msg, sizeof msg, fmt, a, b);
+    show_error("fefw", msg);
 #endif
     TerminateProcess(GetCurrentProcess(), 1);
     for (;;) {}
@@ -125,6 +146,7 @@ bool dir_exists(const std::string& p) {
 // the usual cause is Steam's container (the Steam Linux Runtime), which sees only the home folder, /mnt, /media, /run/media and the
 // Steam libraries: a dump elsewhere does not exist inside it.
 [[noreturn]] void die_romfs(const std::string& romfs) {
+#if defined(_WIN32)
     const bool wine = GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
     std::string shown = romfs, top;
     if (wine && shown.size() > 2 && (shown[0] == 'Z' || shown[0] == 'z') && shown[1] == ':') {
@@ -141,13 +163,22 @@ bool dir_exists(const std::string& p) {
                "one of those and run Set up again, or put STEAM_COMPAT_MOUNTS=" + (top.empty() ? std::string("<the dump's top folder>") : top) +
                " %command% in the game's launch options in Steam.";
     NXLOG_E("boot", "RomFS folder '%s' cannot be read (wine: %s)", romfs.c_str(), wine ? "yes" : "no");
+#else
+    const std::string msg = "The game's files (the RomFS folder of your dump) cannot be read:\n  " + romfs +
+                            "\n\nSet [fs] romfs in Crest.ini to the dump's romfs folder.";
+    NXLOG_E("boot", "RomFS folder '%s' cannot be read", romfs.c_str());
+#endif
     nxrt::log_flush();
     std::fprintf(stderr, "fefw: %s\n", msg.c_str());
     if (FILE* f = std::fopen("Crest_fatal.txt", "w")) {
         std::fprintf(f, "fefw cannot find the game's files.\n\n%s\n", msg.c_str());
         std::fclose(f);
     }
+#if defined(_WIN32)
     MessageBoxW(nullptr, widen_utf8(msg).c_str(), L"fefw: the game's files cannot be read", MB_OK | MB_ICONERROR);
+#else
+    show_error("fefw: the game's files cannot be read", msg.c_str());
+#endif
     TerminateProcess(GetCurrentProcess(), 1);
     for (;;) {}
 }
@@ -236,7 +267,15 @@ DWORD WINAPI deadline_thread(LPVOID p) {
                 (unsigned long long)b.textures_failed, (unsigned long long)b.unsupported_ops);
         NXLOG_I("boot", "nvn unsupported operations: %s", nxrt::nvn::backend_unsupported_report().c_str());
     }
+#if defined(_WIN32)
     NXLOG_I("boot", "state at the deadline:\n%s", nxrt::summary().c_str());
+#else
+    // The logger flattens and truncates long messages. Write each service's counts on their own line.
+    NXLOG_I("boot", "state at the deadline:");
+    std::istringstream report(nxrt::summary());
+    for (std::string line; std::getline(report, line);)
+        if (!line.empty()) NXLOG_I("boot-summary", "%s", line.c_str());
+#endif
     nxrt::profile_flush();     // profile-guided builds: a timed run ([boot] max_seconds) keeps its counters
     nxrt::log_flush();
     TerminateProcess(GetCurrentProcess(), 124);
@@ -263,6 +302,10 @@ void check_cpu_or_exit(uint32_t needs) {
     const fefw_cpu::Report r = fefw_cpu::probe();
     if (!r.missing(needs)) return;
     const std::string msg = fefw_cpu::message(r, needs);
+#if !defined(_WIN32)
+    NXLOG_E("boot", "%s", msg.c_str());
+    nxrt::log_flush();
+#endif
     std::fprintf(stderr, "fefw: %s\n", msg.c_str());
     if (FILE* f = std::fopen("Crest_fatal.txt", "w")) {
         auto yes = [&](uint32_t bit) { return (r.have & bit) ? "yes" : "NO"; };
@@ -271,7 +314,11 @@ void check_cpu_or_exit(uint32_t needs) {
                      yes(FEFW_CPU_CX16));
         std::fclose(f);
     }
+#if defined(_WIN32)
     MessageBoxA(nullptr, msg.c_str(), "fefw: this processor is too old", MB_OK | MB_ICONERROR);
+#else
+    show_error("fefw: this processor is too old", msg.c_str());
+#endif
     TerminateProcess(GetCurrentProcess(), 4);
     for (;;) {}
 }
@@ -330,7 +377,11 @@ void adopt_old_ini(const char* new_name) {
 // The status file is written to a temporary name and renamed, so the launcher never reads half of it.
 void write_build_status(const std::string& path, const fefw_build::Status& st) {
     if (path.empty()) return;
+#if defined(_WIN32)
     const std::filesystem::path p = std::filesystem::u8path(path);
+#else
+    const std::filesystem::path p(path);
+#endif
     std::filesystem::path tmp = p;
     tmp += ".tmp";
     {
@@ -365,7 +416,11 @@ constexpr int kBuildOk = 0, kBuildError = 1, kBuildStopped = 5;
 // process with TerminateProcess, as play does.
 [[noreturn]] void build_pipelines_mode() {
     const std::string status_path = nxrt::config_get_str("boot", "build_pipelines_status", "pipeline_build.txt");
+#if defined(_WIN32)
     const std::filesystem::path stop_path = std::filesystem::u8path(status_path + ".stop");
+#else
+    const std::filesystem::path stop_path(status_path + ".stop");
+#endif
     std::error_code ec;
     std::filesystem::remove(stop_path, ec);                     // a request left from an earlier run is not this run's
     fefw_build::Status st;
@@ -515,7 +570,11 @@ int fefw_run(int argc, char** argv) {
     // --build-pipelines logs to its own file (--log, else pipeline_build.log), so Crest.log keeps the last play session: the
     // ini's [log] path would win over --log, the environment wins over both
     for (const auto& kv : boot_opts)
+#if defined(_WIN32)
         if (kv.first == "build_pipelines" && !std::getenv("NXRT_LOG")) _putenv_s("NXRT_LOG", logp ? logp : "pipeline_build.log");
+#else
+        if (kv.first == "build_pipelines") setenv("NXRT_LOG", logp ? logp : "pipeline_build.log", 0);
+#endif
     if (!ini && !std::getenv("NXRT_INI")) adopt_old_ini(nxrt::game::info().game_ini);
     if (!ini && !std::getenv("NXRT_INI") && file_exists(nxrt::game::info().game_ini)) ini = nxrt::game::info().game_ini;
 
@@ -526,6 +585,14 @@ int fefw_run(int argc, char** argv) {
     opt.log_path = logp ? logp : "Crest.log";
     opt.app_build = FEFW_BUILD_ID;   // the log's first line and the crash reports name the build
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
+#if !defined(_WIN32)
+    uint64_t stack_bytes = 0;
+    if (!nx_os_main_stack_limit(stack_bytes)) NXLOG_W("boot", "could not read the host main stack limit");
+    else if (stack_bytes == UINT64_MAX) NXLOG_I("boot", "host main stack limit: unlimited (needs 128 MiB)");
+    else if (stack_bytes < (128ull << 20)) NXLOG_W("boot", "host main stack limit: %llu MiB (needs 128 MiB)",
+                                                   static_cast<unsigned long long>(stack_bytes >> 20));
+    else NXLOG_I("boot", "host main stack limit: %llu MiB", static_cast<unsigned long long>(stack_bytes >> 20));
+#endif
     for (const auto& kv : boot_opts) nxrt::config_set("boot", kv.first.c_str(), kv.second.c_str());
     const std::string exefs = fs_path("exefs", exefs_arg, FEFW_EXEFS_DEFAULT);
     const std::string main_nso = fs_path("main", main_arg, FEFW_MAIN_DEFAULT);
@@ -590,6 +657,9 @@ int fefw_run(int argc, char** argv) {
             nxrt::play::start(po);
             play_started = true;
         }
+#if !defined(_WIN32)
+        else nxrt::nvn::install_cpu_frontend();
+#endif
     }
     if (!play_started) {
         nxrt::play::StartOptions po;           // no graphics: play mode still turns scripted keys into pad input
@@ -600,7 +670,11 @@ int fefw_run(int argc, char** argv) {
     // 1. map, 2. register
     for (const GameModule& g : kModules) {
         const bool is_main = !std::strcmp(g.file, "main");
+#if defined(_WIN32)
         const std::string path = is_main && !main_nso.empty() ? main_nso : exefs + "\\" + g.file;
+#else
+        const std::string path = is_main && !main_nso.empty() ? main_nso : (std::filesystem::path(exefs) / g.file).string();
+#endif
         if (!file_exists(path)) die("module file %s not found (set [fs] exefs, and [fs] main for the uncompressed main)", path.c_str());
         const uint32_t flags = nso_flags(path);
         if (flags != 0xFFFFFFFFu && (flags & 0x80u))

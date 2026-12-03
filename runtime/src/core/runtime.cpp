@@ -94,6 +94,9 @@ std::string summary() {
     std::string s;
     s += svc_summary() + "\n";
     s += ipc::ipc_summary();
+#if !defined(_WIN32)
+    if (s.back() != '\n') s += '\n';
+#endif
     s += "audio: " + audio::stats_report() + "\n";
     size_t stubs = 0, called_stubs = 0;
     for (auto& h : hle_list()) {

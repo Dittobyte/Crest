@@ -765,6 +765,9 @@ void set_compile_thread_priority(bool background) {
 
 bool gpl_active() {
     if (!g_on.load(std::memory_order_acquire)) {
+#if !defined(_WIN32)
+        if (!active()) return false;   // the CPU-only NVN front end can bind programs without a Vulkan device
+#endif
         {
             std::lock_guard<std::mutex> lk(g_mu);
             if (g_inited) return false;

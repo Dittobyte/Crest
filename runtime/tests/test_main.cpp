@@ -7,6 +7,10 @@
 #include <cstring>
 #include <set>
 
+#if !defined(_WIN32)
+#include "nxrt/config.h"
+#endif
+
 #ifdef NXRT_TEST_GAME_REGISTER
 void NXRT_TEST_GAME_REGISTER();     // the test game (CMakeLists.txt NXRT_TEST_GAME): the tests run with its tables registered (docs/GAME_BOUNDARY.md)
 #endif
@@ -48,6 +52,12 @@ int main(int argc, char** argv) {
     if (!std::getenv("NXRT_LOG_REPEAT_LIMIT")) NXTEST_SETENV("NXRT_LOG_REPEAT_LIMIT", "0");
     // The memory tests check what heap_commit commits: the heap is committed eagerly unless a test turns [memory] heap_lazy_commit on.
     if (!std::getenv("NXRT_MEMORY_HEAP_LAZY_COMMIT")) NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+#if !defined(_WIN32)
+    // The memory tests check the section heap (alias and private views), which [memory] heap_section = auto picks on Windows; native
+    // Linux picks private memory in auto mode (src/mem/memory.cpp heap_create), so the tests ask for the section. A config value, not
+    // the environment: the tests that check the private heap set their own value and restore this one.
+    nxrt::config_set("memory", "heap_section", "1");
+#endif
     if (argc >= 2 && !std::strcmp(argv[1], "--list")) {
         std::set<std::string> groups;
         for (auto& c : cases()) groups.insert(c.group);

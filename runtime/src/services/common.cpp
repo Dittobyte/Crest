@@ -319,7 +319,11 @@ TitleProfile load_profile() {
         if (want.empty() || lower(want) == "auto") want = controls_language(), from = "controls.ini [tweaks] language";
         Language l = Language::AmericanEnglish, pick;
         bool named = !want.empty() && lower(want) != "auto" && parse_language(want, l);
+#if defined(_WIN32)
         if (!named) from = windows_language(l) ? "Windows" : "default";
+#else
+        if (!named) from = windows_language(l) ? "host locale" : "default";
+#endif
         if (supported_or_sibling(l, p.supported_languages, pick)) p.language = pick;
         else p.language = Language::AmericanEnglish;
         if (!named && !want.empty() && lower(want) != "auto") NXLOG_W("services", "language '%s' is not a language name; using %s", want.c_str(), from.c_str());

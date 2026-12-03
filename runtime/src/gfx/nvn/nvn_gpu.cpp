@@ -1608,6 +1608,16 @@ int presents_since(uint64_t serial) {
 // presents are still pending on the render thread (the frame limiter and the swapchain's frame slots pace the render thread). 1 keeps the
 // render thread one present behind the game at most (2 let a second finished frame wait in the queue: one more frame between input and screen).
 void present(Window* window, int index) {
+#if !defined(_WIN32)
+    if (!g && window) {
+        // A guest present request is progress for the watchdog, not a rendered frame.
+        static std::atomic<bool> first{true};
+        if (first.load(std::memory_order_relaxed) && first.exchange(false, std::memory_order_relaxed))
+            NXLOG_I("boot", "first guest present request (no Vulkan frame)");
+        nxrt::diag_progress();
+        return;
+    }
+#endif
     if (!g || !window) return;
     NXFT("present.call");
     nxrt::hitch_note_game_present();

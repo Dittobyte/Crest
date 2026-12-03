@@ -427,6 +427,7 @@ NXTEST(heap_offset_of_primary_alias_and_unrelated) {
 // [memory] heap_section = 0 (what auto picks under Wine): private memory at kHeapBase, commit/decommit as with the section, no views.
 NXTEST(heap_private_memory_without_section) {
     mem::shutdown();
+    const std::string prev_section = nxrt::config_get_str("memory", "heap_section", "auto");
     nxrt::config_set("memory", "heap_section", "0");
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -442,7 +443,7 @@ NXTEST(heap_private_memory_without_section) {
     CHECK(mem::heap_private_view(0, kGr) == nullptr);
     mem::shutdown();
     CHECK(!mem::heap_exists());
-    nxrt::config_set("memory", "heap_section", "auto");
+    nxrt::config_set("memory", "heap_section", prev_section.c_str());
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));                         // the region was released: a section fits again
     CHECK(mem::heap_has_section());
