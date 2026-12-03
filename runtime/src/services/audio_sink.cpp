@@ -84,6 +84,7 @@ std::shared_ptr<AudioSink> sink() {
         if (want == "paced") {
             chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
         } else if (want == "xaudio2" || want == "auto") {
+#if defined(_WIN32)
             chosen = make_xaudio2_sink();
             if (!chosen) {
                 NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
@@ -93,6 +94,13 @@ std::shared_ptr<AudioSink> sink() {
             } else {
                 chosen->close();
             }
+#else
+            // Until the SDL3 sink (L7), the usual null sink fallback handles both settings.
+            static std::once_flag no_host_sink;
+            std::call_once(no_host_sink, [] {
+                NXLOG_W("audio", "no host audio sink on native Linux yet: using the null sink (no sound)");
+            });
+#endif
         } else if (want != "null") {
             NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
         }

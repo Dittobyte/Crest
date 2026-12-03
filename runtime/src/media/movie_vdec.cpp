@@ -72,7 +72,7 @@
 
 #if NXRT_HAVE_DAV1D
 #include <dav1d/dav1d.h>
-extern "C" void (*dav1d_nxrt_thread_hook)(int begin);   // third_party/dav1d/src/win32/thread.c
+extern "C" void (*dav1d_nxrt_thread_hook)(int begin);   // the platform thread wrapper in third_party/dav1d
 #endif
 
 namespace nxrt::nvn::be::gpu {   // gfx/nvn/nvn_gpu.h (its header needs the NVN include path)
@@ -158,11 +158,13 @@ void decoder_thread_begin(const char* name) {
     diag_register_thread(name, nullptr);
     if (g_priority == THREAD_PRIORITY_NORMAL) return;
     SetThreadPriority(GetCurrentThread(), g_priority);
+#if defined(_WIN32)
     THREAD_POWER_THROTTLING_STATE st = {};
     st.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
     st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
     st.StateMask = 0;   // explicitly not throttled
     SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
+#endif
 }
 
 void dav1d_thread_hook(int begin) {
@@ -1008,7 +1010,11 @@ bool install_movie_decoder_hle() {
         NXLOG_I(kTag, "movie::VideoDecoder on the host: AV1 through dav1d %s, %s (%d threads at %s priority, frame delay %d, %zu pictures ahead%s), %zu imports routed",
                 dav1d_version(), kDav1dBuild, g_threads, prio_name, eff_delay, g_ahead, g_movie_clock ? ", movie_clock on" : "", sizeof kImports / sizeof kImports[0]);
 #if !NXRT_DAV1D_ASM_BUILT
+#if defined(_WIN32)
         NXLOG_W(kTag, "dav1d was built without its assembly: 1440p movies may fall behind their sound (a runtime built with NASM fixes it)");
+#else
+        NXLOG_W(kTag, "dav1d uses its C decoder on native Linux until L8: 1440p movies may fall behind their sound");
+#endif
 #endif
     });
     return g_enabled;

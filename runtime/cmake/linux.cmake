@@ -22,6 +22,7 @@ set(NXRT_LINUX_EXCLUDES
     "src/media/movie_mf.cpp"                # Media Foundation; the AV1 path (movie_vdec) plays the movies
     "tests/test_movie_mf.cpp"
     "src/services/audio_xaudio2.cpp"        # XAudio2 sink; Linux: the SDL3 sink (L7)
+    "tests/test_svc_xaudio2.cpp"             # tests the Windows XAudio2 implementation directly
     "src/services/audio_devices.cpp"        # WASAPI device list; Linux: SDL3 (L7)
     # until a step brings it back
     "src/mem/unmapped.cpp"                  # needs an x86-64 CONTEXT with write-back and single step (L3: stays out, unmapped_access = crash)
@@ -48,6 +49,10 @@ set_target_properties(nxrt_miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The runtime library's Linux settings.
 function(nxrt_linux_target tgt)
+    # Called after NXRT_BUILD_GFX is declared. The graphics shell supplies these symbols when built (L4).
+    if(NOT NXRT_BUILD_GFX)
+        target_sources(${tgt} PRIVATE "${PROJECT_SOURCE_DIR}/cmake/linux_no_gfx.cpp")
+    endif()
     # `<windows.h>` and the other Win32 SDK headers resolve to src/os/compat/, which forward to the shim. Only on this target, so the
     # Windows build keeps the real SDK headers.
     target_include_directories(${tgt} PUBLIC "${PROJECT_SOURCE_DIR}/src/os" "${PROJECT_SOURCE_DIR}/src/os/compat")
@@ -61,8 +66,3 @@ function(nxrt_linux_target tgt)
     target_link_libraries(${tgt} PRIVATE nxrt_miniz)
     target_link_options(${tgt} PUBLIC "-Wl,--no-dependent-libraries")
 endfunction()
-
-# dav1d's build is Windows-only so far (win32 thread source, MSVC flags, NASM -f win64): off until step L5 gives it a POSIX C build.
-if(NOT DEFINED NXRT_DAV1D)
-    set(NXRT_DAV1D OFF CACHE BOOL "Build dav1d for AV1 movies (Linux: off until docs/LINUX_NATIVE_PLAN.md step L5)")
-endif()
