@@ -3,6 +3,7 @@
 #include "nx_os_internal.h"
 #include "nxrt/cpu_info.h"
 
+#include <cpuid.h>
 #include <dirent.h>
 #include <sys/sysinfo.h>
 #include <time.h>
@@ -68,7 +69,9 @@ nxrt::cpu::Static nx_os_cpu_info() {
     // The feature tests include the OS support for saving extended vector registers.
     s.sse42 = __builtin_cpu_supports("sse4.2");
     s.popcnt = __builtin_cpu_supports("popcnt");
-    s.cx16 = __builtin_cpu_supports("cx16");
+    // Clang 18 does not expose CMPXCHG16B through __builtin_cpu_supports.
+    unsigned eax, ebx, ecx, edx;
+    s.cx16 = __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_CMPXCHG16B);
     s.avx = __builtin_cpu_supports("avx");
     s.avx2 = __builtin_cpu_supports("avx2");
     s.fma = __builtin_cpu_supports("fma");

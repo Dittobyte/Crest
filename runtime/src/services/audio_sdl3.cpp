@@ -153,17 +153,20 @@ private:
 
     bool start_stream(SDL_AudioDeviceID device) {
         const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate_)};
-        stream_ = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
-        if (!stream_) return false;
+        auto* next = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
+        if (!next) return false;
+        if (!SDL_ResumeAudioStreamDevice(next)) {
+            SDL_DestroyAudioStream(next);
+            return false;
+        }
+        // Keep a working fallback until its replacement has opened and started.
+        stop_stream();
+        stream_ = next;
         // The default stream follows system default changes without losing its SDL queue.
         const SDL_AudioDeviceID physical = device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ? 0 : device;
         physical_id_.store(physical);
         logical_id_.store(SDL_GetAudioStreamDevice(stream_));
         watching_ = SDL_AddEventWatch(device_event, this);
-        if (!SDL_ResumeAudioStreamDevice(stream_)) {
-            stop_stream();
-            return false;
-        }
         const char* name = physical ? SDL_GetAudioDeviceName(physical) : nullptr;
         NXLOG_I("audio", "SDL3: opened %u Hz, %u channels, %s", rate_, channels_, name ? name : "system default");
         return true;
@@ -179,7 +182,13 @@ private:
         // The physical list also detects a lost named device when no window is pumping SDL events.
         const SDL_AudioDeviceID physical = physical_id_.load();
         const bool lost = stream_ && (!has_device_clock() || (physical && !sdl3_output_device_present(physical)));
-        if (!changed && stream_ && !lost) return;
+        if (!changed && stream_ && !lost) {
+            if (!physical) {
+                const SDL_AudioDeviceID preferred = find_sdl3_output_device(want);
+                if (preferred && preferred != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) start_stream(preferred);
+            }
+            return;
+        }
         if (changed || lost) NXLOG_I("audio", "SDL3: %s, reopening the output", changed ? "another device was chosen" : "device lost");
         stop_stream();
         open_output(want, changed || lost);

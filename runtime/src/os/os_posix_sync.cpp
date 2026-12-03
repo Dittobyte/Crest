@@ -8,6 +8,8 @@
 
 #if !defined(_WIN32)
 
+#include "os_posix_wait_timer.h"
+
 #include <errno.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -131,16 +133,8 @@ OwnedNames& owned_names() {
     return owned;
 }
 
-timespec named_deadline(DWORD ms) {
-    timespec t{};
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    t.tv_sec += ms / 1000;
-    t.tv_nsec += static_cast<long>(ms % 1000) * 1000000L;
-    if (t.tv_nsec >= 1000000000L) {
-        ++t.tv_sec;
-        t.tv_nsec -= 1000000000L;
-    }
-    return t;
+timespec as_timespec(uint64_t ns) {
+    return {static_cast<time_t>(ns / kNsPerSecond), static_cast<long>(ns % kNsPerSecond)};
 }
 
 DWORD take_named(NamedMutexObj* m, DWORD ms, const timespec& deadline) {
@@ -173,102 +167,6 @@ bool release_named(NamedMutexObj* m, bool abandoned) {
     return true;
 }
 
-DWORD wait_with_named(Obj* const* objs, DWORD count, BOOL all, DWORD ms) {
-    const timespec deadline = ms != INFINITE ? named_deadline(ms) : timespec{};
-    if (count == 1) return take_named(as_named(objs[0]), ms, deadline);
-
-    // POSIX has no wait on several robust mutexes. Probe without blocking, undoing tentative ownership on wait-all.
-    for (;;) {
-        DWORD acquired[MAXIMUM_WAIT_OBJECTS]{};
-        DWORD first_abandoned = count;
-        DWORD i = 0;
-        for (; i < count; ++i) {
-            auto* m = as_named(objs[i]);
-            const DWORD r = m ? take_named(m, 0, deadline) : signaled_of(objs[i]) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
-            if (r == WAIT_FAILED || (all && r == WAIT_TIMEOUT)) {
-                if (all) while (i != 0) {
-                    --i;
-                    if (auto* taken = as_named(objs[i])) release_named(taken, acquired[i] == WAIT_ABANDONED);
-                }
-                if (r == WAIT_FAILED) return r;
-                break;
-            }
-            if (!all && r != WAIT_TIMEOUT) {
-                if (!m) consume(objs[i]);
-                return r + i;
-            }
-            acquired[i] = r;
-            if (r == WAIT_ABANDONED && first_abandoned == count) first_abandoned = i;
-        }
-        if (all && i == count) {
-            for (DWORD j = 0; j < count; ++j)
-                if (!as_named(objs[j])) consume(objs[j]);
-            return first_abandoned == count ? WAIT_OBJECT_0 : WAIT_ABANDONED_0 + first_abandoned;
-        }
-        if (ms == 0) return WAIT_TIMEOUT;
-        const auto at_or_after = [](timespec a, timespec b) {
-            return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec >= b.tv_nsec);
-        };
-        if (ms != INFINITE && at_or_after(named_deadline(0), deadline)) return WAIT_TIMEOUT;
-        timespec wake = named_deadline(1);
-        if (ms != INFINITE && at_or_after(wake, deadline)) wake = deadline;
-        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake, nullptr);
-    }
-}
-
-DWORD wait_with_timers(Obj* const* objs, DWORD count, BOOL all, DWORD ms) {
-    const uint64_t timeout = ms == INFINITE ? UINT64_MAX : monotonic_now_ns() + ms * 1000000ull;
-    pthread_mutex_lock(&g_wait_mu);
-    for (;;) {
-        const uint64_t now = monotonic_now_ns();
-        uint64_t wake_at = timeout;
-        DWORD hit = count;
-        bool all_ready = true;
-        for (DWORD i = 0; i < count; ++i) {
-            bool ready;
-            if (objs[i]->kind == Kind::Timer) {
-                auto* t = static_cast<TimerObj*>(objs[i]);
-                timer_update(t, now);
-                // A late scheduler wake must not let a timer due after the caller's timeout win the wait.
-                ready = t->signaled_ns != 0 && t->signaled_ns <= timeout;
-                if (!ready && t->due_ns != 0) wake_at = std::min(wake_at, t->due_ns);
-            } else {
-                ready = signaled_of(objs[i]);
-            }
-            if (!ready) all_ready = false;
-            else if (!all) {
-                hit = i;   // wait-any returns the lowest ready index
-                break;
-            }
-        }
-        if (all ? all_ready : hit != count) {
-            const DWORD first = all ? 0 : hit;
-            const DWORD end = all ? count : hit + 1;
-            // Check and consume under the same lock so one auto-reset expiration can't satisfy two waiters.
-            for (DWORD i = first; i < end; ++i) {
-                if (objs[i]->kind != Kind::Timer) continue;
-                auto* t = static_cast<TimerObj*>(objs[i]);
-                if (!t->manual) t->signaled_ns = 0;
-            }
-            pthread_mutex_unlock(&g_wait_mu);
-            // The existing non-timer consumers may take an object lock, so run those outside the wait lock.
-            for (DWORD i = first; i < end; ++i)
-                if (objs[i]->kind != Kind::Timer) consume(objs[i]);
-            return WAIT_OBJECT_0 + first;
-        }
-        if (now >= timeout) {
-            pthread_mutex_unlock(&g_wait_mu);
-            return WAIT_TIMEOUT;
-        }
-        if (wake_at == UINT64_MAX) {
-            pthread_cond_wait(&g_wait_cv, &g_wait_mu);
-        } else {
-            const timespec deadline{static_cast<time_t>(wake_at / kNsPerSecond), static_cast<long>(wake_at % kNsPerSecond)};
-            pthread_cond_clockwait(&g_wait_cv, &g_wait_mu, CLOCK_MONOTONIC, &deadline);
-        }
-    }
-}
-
 DWORD wait_any(const HANDLE* handles, DWORD count, BOOL all, DWORD ms) {
     if (!handles || count == 0 || count > MAXIMUM_WAIT_OBJECTS) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -276,60 +174,105 @@ DWORD wait_any(const HANDLE* handles, DWORD count, BOOL all, DWORD ms) {
     }
     Obj* objs[MAXIMUM_WAIT_OBJECTS];
     bool named = false;
-    bool has_timer = false;
-    for (DWORD i = 0; i < count; i++) {
+    for (DWORD i = 0; i < count; ++i) {
         objs[i] = as_obj(handles[i]);
         if (!objs[i]) {
             SetLastError(ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         }
+        for (DWORD j = 0; j < i; ++j) {
+            if (objs[j] == objs[i]) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return WAIT_FAILED;
+            }
+        }
         named |= as_named(objs[i]) != nullptr;
-        has_timer |= objs[i]->kind == Kind::Timer;
     }
-    if (named) return wait_with_named(objs, count, all, ms);
-    if (has_timer) return wait_with_timers(objs, count, all, ms);
+    const uint64_t timeout = ms == INFINITE ? UINT64_MAX : monotonic_now_ns() + ms * 1000000ull;
+    if (named && count == 1) {
+        const timespec deadline = ms != INFINITE ? as_timespec(timeout) : timespec{};
+        return take_named(as_named(objs[0]), ms, deadline);
+    }
 
-    struct timespec dl{};
-    const bool timed = ms != INFINITE;
-    if (timed) make_deadline(&dl, ms);
-
+    pthread_mutex_lock(&g_wait_mu);
     for (;;) {
-        bool ready = all != FALSE;
-        DWORD hit = 0;
-        bool any = false;
-        for (DWORD i = 0; i < count; i++) {
-            const bool s = signaled_of(objs[i]);
-            if (s) {
-                any = true;
-                hit = i;
+        const uint64_t now = monotonic_now_ns();
+        uint64_t mono_wake = timeout;
+        uint64_t wall_wake = UINT64_MAX;
+        uint64_t wall_now = 0;
+        bool have_wall = false;
+        DWORD acquired[MAXIMUM_WAIT_OBJECTS]{};
+        DWORD first_abandoned = count;
+        bool all_ready = true;
+        bool failed = false;
+        for (DWORD i = 0; i < count; ++i) {
+            Obj* o = objs[i];
+            auto* m = as_named(o);
+            DWORD r = WAIT_TIMEOUT;
+            if (m) {
+                // There is no POSIX multi-wait on robust mutexes. Never block with g_wait_mu held.
+                r = take_named(m, 0, {});
+                if (r == WAIT_FAILED) {
+                    failed = true;
+                    break;
+                }
+                if (r != WAIT_TIMEOUT) {
+                    acquired[i] = r == WAIT_ABANDONED ? 2 : 1;
+                    if (r == WAIT_ABANDONED && first_abandoned == count) first_abandoned = i;
+                }
+            } else if (o->kind == Kind::Timer) {
+                auto* t = static_cast<WaitTimerObj*>(o);
+                if (t->wall_due_ns && !have_wall) {
+                    wall_now = realtime_now_ns();
+                    have_wall = true;
+                }
+                timer_update_at(t, now, wall_now);
+                // A late scheduler wake must not let a timer due after the caller's timeout win the wait.
+                if (t->signaled_ns != 0 && (ms == 0 || t->signaled_ns <= timeout)) r = WAIT_OBJECT_0;
+                else {
+                    if (t->wall_due_ns) wall_wake = std::min(wall_wake, t->wall_due_ns);
+                    if (t->due_ns) mono_wake = std::min(mono_wake, t->due_ns);
+                }
+            } else if (signaled_of(o)) {
+                r = WAIT_OBJECT_0;
             }
-            if (all) ready = ready && s;
-        }
-        if (all ? ready : any) {
-            if (all) {
-                for (DWORD i = 0; i < count; i++) consume(objs[i]);
-                return WAIT_OBJECT_0;
-            }
-            consume(objs[hit]);
-            return WAIT_OBJECT_0 + hit;
-        }
-        if (timed && past(dl)) return WAIT_TIMEOUT;
 
-        pthread_mutex_lock(&g_wait_mu);
-        // Re-check under the mutex: a signal that landed between the check above and this lock broadcast before we
-        // took it, so the predicate read here is the one that broadcast belongs to.
-        ready = all != FALSE;
-        any = false;
-        for (DWORD i = 0; i < count; i++) {
-            const bool s = signaled_of(objs[i]);
-            if (all) ready = ready && s;
-            else if (s) any = true;
+            if (r == WAIT_TIMEOUT) all_ready = false;
+            else if (!all) {
+                if (!m) consume(o);
+                pthread_mutex_unlock(&g_wait_mu);
+                return r + i;   // the lowest ready index
+            }
         }
-        if (!(all ? ready : any)) {
-            if (timed) pthread_cond_timedwait(&g_wait_cv, &g_wait_mu, &dl);
-            else pthread_cond_wait(&g_wait_cv, &g_wait_mu);
+
+        if (all && all_ready && !failed) {
+            for (DWORD i = 0; i < count; ++i)
+                if (!acquired[i]) consume(objs[i]);
+            pthread_mutex_unlock(&g_wait_mu);
+            return first_abandoned == count ? WAIT_OBJECT_0 : WAIT_ABANDONED_0 + first_abandoned;
         }
-        pthread_mutex_unlock(&g_wait_mu);
+        // A failed wait-all must leave the named mutexes and their abandoned state as it found them.
+        for (DWORD i = 0; i < count; ++i)
+            if (acquired[i]) release_named(as_named(objs[i]), acquired[i] == 2);
+        if (failed || ms == 0 || now >= timeout) {
+            pthread_mutex_unlock(&g_wait_mu);
+            return failed ? WAIT_FAILED : WAIT_TIMEOUT;
+        }
+
+        // A mutex released in another process cannot signal this process's condition variable.
+        if (named) mono_wake = std::min(mono_wake, now + 1000000);
+        if (wall_wake != UINT64_MAX && mono_wake == UINT64_MAX) {
+            const timespec deadline = as_timespec(wall_wake);
+            pthread_cond_clockwait(&g_wait_cv, &g_wait_mu, CLOCK_REALTIME, &deadline);
+        } else if (mono_wake != UINT64_MAX) {
+            // With deadlines from both clocks, bound the resampling interval so wall-clock jumps still take effect.
+            if (wall_wake != UINT64_MAX)
+                mono_wake = std::min(mono_wake, now + std::min<uint64_t>(wall_wake - wall_now, 10000000));
+            const timespec deadline = as_timespec(mono_wake);
+            pthread_cond_clockwait(&g_wait_cv, &g_wait_mu, CLOCK_MONOTONIC, &deadline);
+        } else {
+            pthread_cond_wait(&g_wait_cv, &g_wait_mu);
+        }
     }
 }
 
@@ -361,9 +304,11 @@ BOOL SetEvent(HANDLE h) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    pthread_mutex_lock(&g_wait_mu);
     w->signaled.store(true, std::memory_order_release);
     w->epoch.fetch_add(1);
-    wait_note();
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_wait_mu);
     return TRUE;
 }
 
@@ -373,8 +318,10 @@ BOOL ResetEvent(HANDLE h) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    pthread_mutex_lock(&g_wait_mu);
     w->signaled.store(false, std::memory_order_release);
     w->epoch.fetch_add(1);
+    pthread_mutex_unlock(&g_wait_mu);
     return TRUE;
 }
 
@@ -425,7 +372,6 @@ HANDLE nxos_create_mutex(const char* name, BOOL initial_owner) {
     }
     auto* m = new MutexObj();
     if (initial_owner) {
-        pthread_mutex_lock(&m->mu);
         m->owner = self_tid();
         m->depth = 1;
         m->signaled.store(false, std::memory_order_release);
@@ -446,18 +392,14 @@ BOOL ReleaseMutex(HANDLE h) {
         SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    if (m->owner == self_tid()) {
-        if (m->depth > 1) {
-            --m->depth;   // one of the recursive acquisitions
-            return TRUE;
-        }
+    pthread_mutex_lock(&g_wait_mu);
+    if (m->owner == self_tid() && --m->depth == 0) {
         m->owner = 0;
-        m->depth = 0;
-        pthread_mutex_unlock(&m->mu);
         m->signaled.store(true, std::memory_order_release);
         m->epoch.fetch_add(1);
-        wait_note();   // wake the threads blocked on it: the cv is the only wake-up path
+        pthread_cond_broadcast(&g_wait_cv);
     }
+    pthread_mutex_unlock(&g_wait_mu);
     return TRUE;
 }
 
@@ -474,11 +416,11 @@ BOOL ReleaseSemaphore(HANDLE h, LONG release, PLONG previous) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    pthread_mutex_lock(&s->mu);
+    pthread_mutex_lock(&g_wait_mu);
     if (previous) *previous = s->count;
     s->count = std::min<long>(s->count + release, s->max);
-    pthread_mutex_unlock(&s->mu);
-    wait_note();
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_wait_mu);
     return TRUE;
 }
 

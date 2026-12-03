@@ -36,8 +36,10 @@ namespace {
 std::mutex g_lock;
 bool g_done = false;
 SchedInfo g_info;
+#if defined(_WIN32)
 HANDLE g_slot_mutex = nullptr;
-#if !defined(_WIN32)
+#else
+std::vector<HANDLE> g_slot_cores;
 std::mutex g_native_apply_lock;
 #endif
 
@@ -113,10 +115,37 @@ int lowest_bit(uint64_t m) {
     return 0;
 }
 
+#if !defined(_WIN32)
+bool reserve_slot_cores(uint64_t mask) {
+    uint64_t ids = mask;
+    for (const auto& core : nx_os_sched_cores()) {
+        if (!(mask & core.mask)) continue;
+        // Use the full topology, not the CPUs this process can see in its affinity mask. SMT siblings share a claim.
+        ids = (ids & ~core.mask) | (1ull << lowest_bit(core.mask));
+    }
+
+    std::vector<HANDLE> claims;
+    for (; ids; ids &= ids - 1) {
+        const std::string name = "Local\\nxrt_linux_physical_core_" + std::to_string(lowest_bit(ids));
+        HANDLE h = CreateMutexA(nullptr, FALSE, name.c_str());
+        if (!h || GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (h) CloseHandle(h);
+            for (HANDLE claim : claims) CloseHandle(claim);
+            return false;
+        }
+        claims.push_back(h);   // Hold the name for the lifetime of the slot, regardless of which thread reserved it.
+    }
+    g_slot_cores.swap(claims);
+    for (HANDLE claim : claims) CloseHandle(claim);
+    return true;
+}
+#endif
+
 // Slot k = the n fastest cores not taken by a lower slot (a named mutex per slot, held while the process lives). Slots of 3 and of 6
 // cores have separate names, so a Switch 1 and a Switch 2 process side by side may overlap; two of one kind never do.
 uint64_t take_core_slot(const std::vector<uint64_t>& cores, size_t n, int* slot_out) {
     for (size_t k = 0; k + n <= cores.size(); k += n) {
+#if defined(_WIN32)
         char name[64];
         if (n == 3) snprintf(name, sizeof name, "Local\\nxrt_core_slot_%zu", k / n);
         else snprintf(name, sizeof name, "Local\\nxrt_core_slot%zu_%zu", n, k / n);
@@ -127,6 +156,11 @@ uint64_t take_core_slot(const std::vector<uint64_t>& cores, size_t n, int* slot_
         g_slot_mutex = m;
         uint64_t mask = 0;
         for (size_t i = 0; i < n; ++i) mask |= cores[k + i];
+#else
+        uint64_t mask = 0;
+        for (size_t i = 0; i < n; ++i) mask |= cores[k + i];
+        if (!reserve_slot_cores(mask)) continue;
+#endif
         *slot_out = static_cast<int>(k / n);
         NXLOG_I("sched", "console cores: slot %zu of %zu, the %zu-th to %zu-th fastest physical cores (mask %llx); other nxrt processes take other slots", k / n, cores.size() / n, k + 1, k + n, (unsigned long long)mask);
         return mask;
@@ -142,6 +176,7 @@ uint64_t take_slot(uint64_t proc, int* slot_out) {
         if (proc >> b & 1) bits[nb++] = b;
     const int per = 2 * (game::info().platform == game::Platform::Switch2 ? 6 : 3);   // two hardware threads per console core
     for (int k = 0; k < nb / per; k++) {
+#if defined(_WIN32)
         char name[64];
         snprintf(name, sizeof name, "Local\\nxrt_console_cores_%d", k);
         HANDLE m = CreateMutexA(nullptr, FALSE, name);
@@ -151,6 +186,11 @@ uint64_t take_slot(uint64_t proc, int* slot_out) {
         g_slot_mutex = m;
         uint64_t mask = 0;
         for (int i = per * k; i < per * k + per; i++) mask |= 1ull << bits[i];
+#else
+        uint64_t mask = 0;
+        for (int i = per * k; i < per * k + per; i++) mask |= 1ull << bits[i];
+        if (!reserve_slot_cores(mask)) continue;
+#endif
         *slot_out = k;
         NXLOG_I("sched", "console cores in processor slot %d of %d (mask %llx); other nxrt processes take other slots", k, nb / per, (unsigned long long)mask);
         return mask;
@@ -320,7 +360,12 @@ void sched_reset_for_tests() {
     std::lock_guard<std::mutex> lk(g_lock);
     g_done = false;
     g_info = SchedInfo{};
+#if defined(_WIN32)
     if (g_slot_mutex) { CloseHandle(g_slot_mutex); g_slot_mutex = nullptr; }     // so the next sched_info() can take the same slot again
+#else
+    for (HANDLE claim : g_slot_cores) CloseHandle(claim);
+    g_slot_cores.clear();
+#endif
 }
 
 // nn::os priorities run 0 (highest) .. 31 (lowest); HOS priority = nn::os + 28. Six bands under the model:

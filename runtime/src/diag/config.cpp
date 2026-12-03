@@ -2,6 +2,10 @@
 #include "nxrt/config.h"
 
 #include "nxrt/log.h"
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#include <string_view>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -60,6 +64,27 @@ std::string canon_id(const std::string& section, const std::string& key) {
     id += lower(trim(key));
     return id;
 }
+
+#if !defined(_WIN32)
+bool is_path_setting(std::string id) {
+    // Only path-valued settings use drive mappings; free text (user names, device names, etc.) is literal.
+    using namespace std::string_view_literals;
+    static constexpr std::string_view paths[] = {
+        "album.dir"sv, "aoc.dir"sv, "audio.wav_dump"sv, "boot.build_pipelines_status"sv,
+        "diag.soak_csv"sv, "dlss.frame_gen_dll"sv, "fatal.report_path"sv, "fefw.prompt_dump"sv, "fefw.step_csv"sv,
+        "fs.exefs"sv, "fs.main"sv, "fs.mods"sv, "fs.romfs"sv, "fs.save_dir"sv,
+        "gfx.screenshot"sv, "gfx.ui_font"sv, "log.path"sv,
+        "nvn.astc_gpu_probe"sv, "nvn.bc7_cache"sv, "nvn.dump_astc"sv, "nvn.dump_missing"sv, "nvn.edited_shaders_dir"sv, "nvn.frame_csv"sv,
+        "nvn.pipeline_cache"sv, "nvn.pipeline_keys"sv, "nvn.shader_cache"sv, "nvn.shader_order"sv, "nvn.shader_replace_dir"sv,
+        "nvn.shading_rate_file"sv, "nvn.shot_dir"sv, "nvn.skip_fs_file"sv, "nvn.trace_dump_tex"sv,
+        "pl.font_dir"sv, "play.controls"sv, "play.selftest"sv, "prof.sample_out"sv, "prof.trace"sv, "prompts.dir"sv,
+        "test.live"sv, "test.out"sv, "test.record"sv, "test.regions"sv, "test.replay"sv, "test.script"sv, "test.shot_dir"sv, "test.trace"sv,
+        "time.csv"sv, "upscale.dlss_dll"sv, "upscale.fsr_dll"sv, "upscale.xess_dll"sv,
+    };
+    id[id.find('\x1f')] = '.';   // canon_id separates the section and key with a unit separator
+    return std::find(std::begin(paths), std::end(paths), id) != std::end(paths);
+}
+#endif
 
 struct Found {
     bool found;
@@ -303,6 +328,11 @@ std::string config_get_str(const char* section, const char* key, const char* def
     std::string sec = S(section), k = S(key);
     Found f = lookup(sec, k);
     std::string v = f.found ? f.value : S(def);
+#if !defined(_WIN32)
+    if (v.size() >= 2 && v[1] == ':' && ((v[0] >= 'A' && v[0] <= 'Z') || (v[0] >= 'a' && v[0] <= 'z')) &&
+        is_path_setting(canon_id(sec, k)))
+        nx_os_resolve_config_path(v, sec.c_str(), k.c_str());
+#endif
     record(sec, k, v, f.source);
     return v;
 }

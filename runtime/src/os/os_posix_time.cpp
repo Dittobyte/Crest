@@ -9,9 +9,12 @@
 
 #if !defined(_WIN32)
 
+#include "os_posix_wait_timer.h"
+
 #include <pthread.h>
 #include <time.h>
 
+#include <algorithm>
 #include <cstdint>
 
 using namespace nxos;
@@ -152,21 +155,32 @@ constexpr uint64_t kTimerLimitNs = INT64_MAX;
 
 }  // namespace
 
-void nxos::timer_update(TimerObj* t, uint64_t now) {
+void nxos::timer_update_at(WaitTimerObj* t, uint64_t now, uint64_t wall) {
+    if (t->wall_due_ns) {
+        if (wall < t->wall_due_ns) return;
+        // Keep the first expiration's phase when a wake is late, without underflow on a large clock jump.
+        t->due_ns = now > 1 ? now - std::min(now - 1, wall - t->wall_due_ns) : 1;
+        t->wall_due_ns = 0;
+    }
     if (t->due_ns == 0 || t->due_ns > now) return;
     if (t->signaled_ns == 0) t->signaled_ns = t->due_ns;
     // Keep the original phase when waits are late. Do not return one signal per missed period.
     t->due_ns = t->period_ns ? now + t->period_ns - (now - t->due_ns) % t->period_ns : 0;
 }
 
+void nxos::timer_update(TimerObj* t, uint64_t now) {
+    auto* timer = static_cast<WaitTimerObj*>(t);
+    timer_update_at(timer, now, timer->wall_due_ns ? realtime_now_ns() : 0);
+}
+
 HANDLE nxos_create_waitable_timer(const char* name, DWORD flags, DWORD) {
     (void)name;
     // Both resolutions can use the native deadline. Waiters block directly on it instead of waking a worker first.
-    return new TimerObj((flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0);
+    return new WaitTimerObj((flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0);
 }
 
 BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER* due, LONG period, void*, void*, BOOL) {
-    auto* t = as<TimerObj>(h, Kind::Timer);
+    auto* t = as<WaitTimerObj>(h, Kind::Timer);
     if (!t) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -178,18 +192,25 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER* due, LONG period, void*, vo
 
     pthread_mutex_lock(&g_wait_mu);
     const int64_t q = due->QuadPart;
-    uint64_t delta_100ns = 0;
-    if (q < 0) {
-        delta_100ns = 0 - static_cast<uint64_t>(q);
-    } else {
-        // Absolute inputs are UTC FILETIMEs. Sample wall time first so preemption between the clocks cannot make a wait end early.
-        timespec wall{};
-        clock_gettime(CLOCK_REALTIME, &wall);
-        const uint64_t utc = filetime_of(wall);
-        if (static_cast<uint64_t>(q) > utc) delta_100ns = static_cast<uint64_t>(q) - utc;
-    }
     const uint64_t now = monotonic_now_ns();
-    t->due_ns = delta_100ns > (kTimerLimitNs - now) / 100 ? kTimerLimitNs : now + delta_100ns * 100;
+    t->wall_due_ns = 0;
+    t->due_ns = now;
+    if (q < 0) {
+        const uint64_t delta_100ns = 0 - static_cast<uint64_t>(q);
+        t->due_ns = delta_100ns > (kTimerLimitNs - now) / 100 ? kTimerLimitNs : now + delta_100ns * 100;
+    } else {
+        // Absolute inputs are UTC FILETIMEs. Keep the UTC deadline so pending timers follow wall-clock changes.
+        constexpr int64_t unix_epoch_100ns = 11644473600LL * 10000000;
+        const uint64_t wall = realtime_now_ns();
+        if (q > unix_epoch_100ns) {
+            const uint64_t unix_100ns = q - unix_epoch_100ns;
+            const uint64_t wall_due = unix_100ns > kTimerLimitNs / 100 ? kTimerLimitNs : unix_100ns * 100;
+            if (wall_due > wall) {
+                t->wall_due_ns = wall_due;
+                t->due_ns = 0;
+            }
+        }
+    }
     t->period_ns = period > 0 ? static_cast<uint64_t>(period) * 1000000ull : 0;
     t->signaled_ns = 0;
     pthread_cond_broadcast(&g_wait_cv);
@@ -205,7 +226,7 @@ BOOL SetWaitableTimerEx(HANDLE h, const LARGE_INTEGER* due, LONG period, void* r
 }
 
 BOOL CancelWaitableTimer(HANDLE h) {
-    auto* t = as<TimerObj>(h, Kind::Timer);
+    auto* t = as<WaitTimerObj>(h, Kind::Timer);
     if (!t) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -213,6 +234,7 @@ BOOL CancelWaitableTimer(HANDLE h) {
     pthread_mutex_lock(&g_wait_mu);
     // Cancel disarms future expirations but does not clear a signal that has already arrived.
     timer_update(t, monotonic_now_ns());
+    t->wall_due_ns = 0;
     t->due_ns = 0;
     t->period_ns = 0;
     pthread_cond_broadcast(&g_wait_cv);

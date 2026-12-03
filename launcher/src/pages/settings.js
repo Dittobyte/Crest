@@ -286,12 +286,15 @@ export async function render(el, ctx) {
   const native = () => nativeGame(model.runner);
   const runnerMode = () => native() ? NATIVE_RUNNER : model.runner ? 'custom' : 'auto';
   let mode = runnerMode();
-  let customRunner = mode === 'custom' ? model.runner : '';
+  const savedCustomRunner = mode === 'custom' ? model.runner : String(cfg.runner_custom || '').trim();
+  let customRunner = savedCustomRunner;
+  const customRunnerValue = () => (mode === 'custom' ? model.runner : customRunner).trim();
   const upscalerValue = (x) => {
     const value = x.trim().toLowerCase();
     return value === 'spatial' ? 'bilinear' : NATIVE_UPSCALERS.includes(value) ? value : 'taau';
   };
-  const dirtyFields = () => all.filter((f) => f.type !== 'preset' && JSON.stringify(model[f.id]) !== orig[f.id]);
+  const dirtyFields = () => all.filter((f) => f.type !== 'preset' &&
+    (JSON.stringify(model[f.id]) !== orig[f.id] || (f.id === 'runner' && customRunnerValue() !== savedCustomRunner)));
   const monitor = monitorSize();
 
   // ----- markup -----
@@ -601,7 +604,7 @@ export async function render(el, ctx) {
   const revert = () => {
     for (const f of all) model[f.id] = JSON.parse(orig[f.id]);
     mode = runnerMode();
-    customRunner = mode === 'custom' ? model.runner : '';
+    customRunner = savedCustomRunner;
     draw();
   };
 
@@ -617,6 +620,9 @@ export async function render(el, ctx) {
   async function save() {
     const edits = [];
     const cfgNew = { ...cfg };
+    if (IS_LINUX && (model.runner !== JSON.parse(orig.runner) || customRunnerValue() !== savedCustomRunner)) {
+      cfgNew.runner_custom = customRunnerValue();
+    }
     for (const f of dirtyFields()) {
       for (const [sec, key, value] of WRITE[f.type](f, model[f.id])) {
         if (f.file === 'config') {

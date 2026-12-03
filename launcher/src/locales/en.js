@@ -530,7 +530,7 @@ export const en = {
     'settings.runner.auto': 'Automatic (Proton / Wine)',
     'settings.runner.native': 'Native (no Proton)',
     'settings.runner.custom': 'Custom command',
-    'settings.runner.modeHint': 'Automatic uses Steam’s Proton, then umu-run, then Wine. Run Set up again after switching to or from native.',
+    'settings.runner.modeHint': 'Automatic uses Steam’s Proton, then umu-run, then Wine. Run Set up if the selected game build is missing or out of date.',
 
     // ----- about -----
     'about.launcherWord': 'launcher',

@@ -41,6 +41,8 @@ inline bool nx_os_is_regular_file(const char* path) {
 }
 #else
 bool nx_os_is_regular_file(const char* path);
+// Resolve a drive-qualified config path. Absolute Z: paths map to the Linux root.
+void nx_os_resolve_config_path(std::string& path, const char* section, const char* key);
 // Sample the page at each stride in a mapped range. Returns false if the range could not be sampled.
 bool nx_os_sample_resident_pages(uintptr_t base, size_t stride, size_t count, uint8_t* resident);
 // Sum RSS for mappings wholly outside the given range.

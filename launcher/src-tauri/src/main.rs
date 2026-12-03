@@ -48,6 +48,9 @@ struct Config {
     /// Linux: "native" starts Crest directly. Otherwise this is the command that starts Crest.exe (e.g. `umu-run` or `wine`).
     /// Empty: Steam's own Proton if it is installed, else umu-run, else wine. Unused on Windows.
     runner: String,
+    /// The last custom command, kept even when Automatic or Native is selected.
+    #[cfg(target_os = "linux")]
+    runner_custom: String,
     /// The launcher's own interface language ("en", "zh", or the code of a language pack in locales/). Empty: English.
     lang: String,
     /// Draw the launcher with the game's own menu art, read from the dump when the launcher starts (read_game_layout).
@@ -323,7 +326,7 @@ fn save_dump(app: AppHandle, path: String) -> Result<dump::DumpReport, String> {
 #[tauri::command]
 fn read_settings(app: AppHandle) -> Result<settings::SettingsDump, String> {
     let cfg = load_config(&app);
-    Ok(settings::read(&game_dir_of(&cfg, &need_repo(&cfg)?)))
+    settings::read(&game_dir_of(&cfg, &need_repo(&cfg)?))
 }
 
 #[tauri::command]

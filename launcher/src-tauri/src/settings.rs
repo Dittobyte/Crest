@@ -8,6 +8,7 @@ use crate::setup::Paths;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 pub const GAME_INI: &str = "Crest.ini";
@@ -18,9 +19,11 @@ const OLD_GAME_INI: &str = "fefw.ini";
 /// path renamed with it, so the player's settings carry over; the old file is left where it is. The game does the same at start.
 pub fn game_ini(dir: &Path) -> PathBuf {
     let new = dir.join(GAME_INI);
-    if !new.exists() {
+    if matches!(fs::symlink_metadata(&new), Err(e) if e.kind() == ErrorKind::NotFound) {
         if let Ok(text) = fs::read_to_string(dir.join(OLD_GAME_INI)) {
-            let _ = fs::write(&new, text.replace("fefw.log", "Crest.log"));
+            if let Ok(mut file) = fs::File::create_new(&new) {
+                let _ = file.write_all(text.replace("fefw.log", "Crest.log").as_bytes());
+            }
         }
     }
     new
@@ -45,9 +48,16 @@ pub struct Edit {
     pub value: String,
 }
 
-fn load(path: &Path) -> Option<Ini> {
-    let bytes = fs::read(path).ok()?;
-    Some(Ini::parse(&String::from_utf8_lossy(&bytes)))
+fn load(path: &Path) -> Result<Option<Ini>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(Ini::parse(&String::from_utf8_lossy(&bytes)))),
+        Err(e) if e.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            // A dangling symlink is an existing entry, not permission to replace it.
+            _ => Err(format!("cannot read {}: {e}", path.display())),
+        },
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
 }
 
 fn map_of(ini: &Option<Ini>) -> HashMap<String, String> {
@@ -62,16 +72,16 @@ fn file_for(dir: &Path, which: &str) -> Result<PathBuf, String> {
     }
 }
 
-pub fn read(dir: &Path) -> SettingsDump {
-    let game = load(&game_ini(dir));
-    let controls = load(&dir.join(CONTROLS_INI));
-    SettingsDump {
+pub fn read(dir: &Path) -> Result<SettingsDump, String> {
+    let game = load(&game_ini(dir))?;
+    let controls = load(&dir.join(CONTROLS_INI))?;
+    Ok(SettingsDump {
         game_dir: crate::dump::fwd(dir),
         game_exists: game.is_some(),
         controls_exists: controls.is_some(),
         game: map_of(&game),
         controls: map_of(&controls),
-    }
+    })
 }
 
 pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
@@ -94,7 +104,7 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
             continue;
         }
         let path = file_for(dir, which)?;
-        let mut ini = match load(&path) {
+        let mut ini = match load(&path)? {
             Some(i) => i,
             None if which == "game" => Ini::empty(),
             None => return Err(format!("{CONTROLS_INI} does not exist yet. Start the game once so it creates it.")),
@@ -110,7 +120,8 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
 /// The ini values setup owns: where the game code, the romfs, the dumped add-on content, the mods, the shader cache and the texture
 /// cache are. With no dlc/ in the dump, [aoc] dir is empty: no add-on content.
 fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
-    let game_path = |dir: &Path| crate::dump::game_path(dir, p.native);
+    // Both Linux runners read the same Crest.ini. The native runtime also understands Wine's root drive.
+    let game_path = |dir: &Path| crate::dump::game_path(dir, false);
     vec![
         ("fs", "exefs", game_path(&p.plain_exefs())),
         ("fs", "main", String::new()),
@@ -129,8 +140,8 @@ fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
 /// as they are. This launcher writes them absolute again before its own Play (play_paths_ok), which is harmless.
 pub fn relative_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = game_ini(dir);
-    let Some(mut ini) = load(&path) else { return Ok(()) };
-    let prefix = format!("{}/", crate::dump::game_path(dir, p.native).trim_end_matches('/'));
+    let Some(mut ini) = load(&path)? else { return Ok(()) };
+    let prefix = format!("{}/", crate::dump::game_path(dir, false).trim_end_matches('/'));
     let mut changed = false;
     for (s, k, _) in owned(p) {
         let v = ini.get(s, k).unwrap_or_default().replace('\\', "/");
@@ -148,7 +159,7 @@ pub fn relative_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
 }
 
 pub fn play_paths_ok(dir: &Path, p: &Paths) -> bool {
-    let Some(ini) = load(&game_ini(dir)) else { return false };
+    let Ok(Some(ini)) = load(&game_ini(dir)) else { return false };
     owned(p).iter().all(|(s, k, v)| ini.get(s, k).unwrap_or_default().replace('\\', "/") == *v)
 }
 
@@ -193,8 +204,9 @@ pub fn install_locales(dir: &Path, p: &Paths) {
 /// Writes Crest.ini's paths (kept: every other key, and a save folder the player chose). Used by setup and before every Play.
 pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = game_ini(dir);
-    let new = !path.exists();
-    let mut ini = load(&path).unwrap_or_else(|| {
+    let existing = load(&path)?;
+    let new = existing.is_none();
+    let mut ini = existing.unwrap_or_else(|| {
         Ini::parse(&format!("; Crest.ini: settings of {}. Every key is described in runtime/docs/CONFIG.md. The launcher writes [fs], [aoc] and [nvn] paths.\n", crate::host::game_exe_name(p.native)))
     });
     let mut changed = new;
@@ -247,7 +259,7 @@ mod tests {
         };
         ensure_play_paths(&dir, &p).unwrap();
         relative_play_paths(&dir, &p).unwrap();
-        let ini = load(&game_ini(&dir)).unwrap();
+        let ini = load(&game_ini(&dir)).unwrap().unwrap();
         assert_eq!(ini.get("fs", "exefs").unwrap_or_default(), "exefs");
         assert_eq!(ini.get("fs", "romfs").unwrap_or_default(), "nup_dump/base/romfs");
         assert_eq!(ini.get("fs", "mods").unwrap_or_default(), "mods");
@@ -282,28 +294,63 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn setup_rewrites_only_owned_ini_paths_when_the_runner_changes() {
+    fn setup_shares_ini_paths_between_runners_without_rewriting() {
+        use std::os::unix::fs::MetadataExt;
+
         let dir = tmp("runner");
         let mut p = paths_with(&dir, &dir);
         p.package = Some(dir.join("tools"));
         p.dlc = Some(dir.join("dlc"));
         fs::write(game_ini(&dir), "[fs]\nsave_dir = my saves\n[dlss]\nupscaler = dlss\n").unwrap();
-        for runner in ["", "native", "wine"] {
+        assert!(!play_paths_ok(&dir, &p));
+        ensure_play_paths(&dir, &p).unwrap();
+        let original = fs::read(game_ini(&dir)).unwrap();
+        let inode = fs::metadata(game_ini(&dir)).unwrap().ino();
+        for runner in ["native", "wine", ""] {
             p.native = crate::host::native_game(runner);
-            assert!(!play_paths_ok(&dir, &p));
-            ensure_play_paths(&dir, &p).unwrap();
             assert!(play_paths_ok(&dir, &p));
-            let ini = load(&game_ini(&dir)).unwrap();
-            let prefix = if p.native { "" } else { "Z:" };
+            ensure_play_paths(&dir, &p).unwrap();
+            assert_eq!(fs::read(game_ini(&dir)).unwrap(), original);
+            assert_eq!(fs::metadata(game_ini(&dir)).unwrap().ino(), inode);
+            let ini = load(&game_ini(&dir)).unwrap().unwrap();
             for (s, k, sub) in [
                 ("fs", "exefs", "exefs"), ("fs", "romfs", "romfs"), ("fs", "mods", "mods"), ("aoc", "dir", "dlc"),
                 ("nvn", "shader_cache", "shader_cache/spirv"), ("nvn", "bc7_cache", "shader_cache/bc7"),
             ] {
-                assert_eq!(ini.get(s, k).unwrap(), format!("{prefix}{}", dir.join(sub).display()));
+                assert_eq!(ini.get(s, k).unwrap(), format!("Z:{}", dir.join(sub).display()));
             }
             assert_eq!(ini.get("fs", "save_dir").unwrap(), "my saves");
             assert_eq!(ini.get("dlss", "upscaler").unwrap(), "dlss");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mode_zero_ini_is_not_replaced() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tmp("unreadable-ini");
+        let p = paths_with(&dir, &dir);
+        let path = dir.join(GAME_INI);
+        let original = "[fs]\nsave_dir = existing saves\n";
+        fs::write(&path, original).unwrap();
+        fs::write(dir.join(OLD_GAME_INI), "legacy settings\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let denied = fs::read(&path).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        if denied {
+            let edit = Edit { file: "game".into(), section: "fs".into(), key: "save_dir".into(), value: "other".into() };
+            for result in [ensure_play_paths(&dir, &p), apply(&dir, &[edit])] {
+                let error = result.unwrap_err();
+                assert!(error.contains("cannot read") && error.contains(GAME_INI), "{error}");
+            }
+        }
+        let unchanged = fs::metadata(&path).unwrap();
+        assert_eq!(unchanged.ino(), inode);
+        assert_eq!(unchanged.permissions().mode() & 0o777, 0);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
         fs::remove_dir_all(&dir).unwrap();
     }
 

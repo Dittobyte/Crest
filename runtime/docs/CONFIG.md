@@ -42,6 +42,8 @@ Rules:
 ## Files, folders and the log
 
 Where the game, its mods, saves and caches live, and what gets logged. The launcher writes the folder keys at Set up.
+Native Linux also accepts Wine's `Z:/...` and `Z:\...` paths in path settings, including lower-case `z:`. They resolve
+from the Linux root, so a Proton and native run can use the same INI. Other drive letters are left unchanged and reported once.
 
 | Section | Key | Kind | Default | Environment variable | Read by | Meaning |
 |---|---|---|---|---|---|---|

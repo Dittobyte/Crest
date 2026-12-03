@@ -12,11 +12,9 @@
 // GetCurrentProcess()/GetCurrentThread() are the two Win32 pseudo-handles ((HANDLE)-1 / (HANDLE)-2) and are
 // recognised before the tag check; (HANDLE)-1 is also INVALID_HANDLE_VALUE, exactly as on Windows.
 //
-// Waiting follows one rule: every waitable holds an atomic predicate, and every state change broadcasts a single
-// process-wide condition variable that every waiter re-checks after each wakeup. One condition variable for the whole
-// process costs a broadcast per signal, and the runtime signals tens of times per frame, not millions; a condition
-// variable per object plus a hand-rolled multi-object wait buys nothing here and gets the lost-wakeup cases wrong.
-// The fast path for waits without timers -- an already-signalled object -- takes no wait lock.
+// Waiters check and consume local objects under one process-wide mutex. Local state changes signal the shared
+// condition variable, so no waiter can miss a state change or consume an auto-reset signal twice. Named mutexes also
+// have process-shared state: mixed waits probe them without blocking under the wait mutex.
 #include "nx_os_internal.h"
 
 #if !defined(_WIN32)
@@ -104,13 +102,7 @@ bool signaled_of(Obj* o) {
     switch (o->kind) {
         case Kind::Thread: return static_cast<ThreadObj*>(o)->exited.load(std::memory_order_acquire);
         case Kind::Process: return false;   // a foreign pid cannot be waited on; see OpenProcess
-        case Kind::Semaphore: {
-            auto* s = static_cast<SemaphoreObj*>(o);
-            pthread_mutex_lock(&s->mu);
-            const bool free_slot = s->count > 0;
-            pthread_mutex_unlock(&s->mu);
-            return free_slot;
-        }
+        case Kind::Semaphore: return static_cast<SemaphoreObj*>(o)->count > 0;
         case Kind::Event: return static_cast<Waitable*>(o)->signaled.load(std::memory_order_acquire);
         case Kind::Mutex: {
             // A mutex is available when nobody owns it, and a thread that already owns it re-acquires it (Win32 mutexes are
@@ -123,6 +115,7 @@ bool signaled_of(Obj* o) {
     }
 }
 
+// Only called with g_wait_mu held after all objects needed by the wait have been checked.
 void consume(Obj* o) {
     if (o->kind == Kind::Event) {
         auto* e = static_cast<EventObj*>(o);
@@ -130,9 +123,7 @@ void consume(Obj* o) {
         e->epoch.fetch_add(1);
     } else if (o->kind == Kind::Semaphore) {
         auto* s = static_cast<SemaphoreObj*>(o);
-        pthread_mutex_lock(&s->mu);
-        if (s->count > 0) --s->count;
-        pthread_mutex_unlock(&s->mu);
+        --s->count;
         s->epoch.fetch_add(1);
     } else if (o->kind == Kind::Mutex) {
         auto* m = static_cast<MutexObj*>(o);
@@ -140,11 +131,13 @@ void consume(Obj* o) {
             ++m->depth;   // recursive: the owner takes it again
             return;
         }
-        if (pthread_mutex_trylock(&m->mu) != 0) pthread_mutex_lock(&m->mu);   // lost the race: wait for the owner
         m->owner = self_tid();
         m->depth = 1;
         m->signaled.store(false, std::memory_order_release);
         m->epoch.fetch_add(1);
+    } else if (o->kind == Kind::Timer) {
+        auto* t = static_cast<TimerObj*>(o);
+        if (!t->manual) t->signaled_ns = 0;
     }
 }
 

@@ -126,9 +126,11 @@ The build command links the executable only. For rendering, translate your dump'
 to the SPIR-V folder as in the developer build above.
 
 In the Linux release AppImage, choose **Settings → Launcher → Runner → Native (no Proton)**, save, then run **Set up**.
-The default is still Proton or Wine. Run Set up again after switching targets, including before using the matching Steam shortcut.
+The default is still Proton or Wine. Run Set up for each target whose game build is missing or out of date.
+Once both builds are ready, their Steam shortcuts can use the same run folder and `Crest.ini` without rewriting it. The launcher
+writes shared paths using Wine's root drive, which native Crest also understands. For a custom save folder shared between
+runners, use a relative path or a path like `Z:/home/deck/saves`.
 The native shortcut starts `Crest` directly. Windows code mods (`exefs/*.dll`), vendor upscalers and frame generation require the Windows build.
-If you set a custom save folder with a Wine drive path such as `Z:/home/deck/saves`, set it to the equivalent Linux path before native play.
 
 To manually build `Crest.exe` for an external Proton or Wine runner, pass `--target windows` instead. The Windows runtime and SDK
 remain in the Linux package. To update a manual install, extract the new tarball over it and rerun the same build command.
