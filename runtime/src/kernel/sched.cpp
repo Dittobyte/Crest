@@ -26,6 +26,9 @@
 #include "nxrt/game.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
 
 namespace nxrt::kernel {
 namespace {
@@ -34,12 +37,32 @@ std::mutex g_lock;
 bool g_done = false;
 SchedInfo g_info;
 HANDLE g_slot_mutex = nullptr;
+#if !defined(_WIN32)
+std::mutex g_native_apply_lock;
+#endif
 
 // The physical cores of processor group 0 inside `proc`, fastest first (a hybrid CPU reports a higher EfficiencyClass for its performance cores), each
 // as the mask of ONE hardware thread of the core (its lowest): a guest thread never shares a core with another guest thread, and never lands on an
 // efficiency core while a performance core is free. Empty when the system call fails.
 std::vector<uint64_t> cores_fastest_first(uint64_t proc, bool full = false) {
     std::vector<uint64_t> out;
+#if !defined(_WIN32)
+    if (g_info.linux_affinity) {
+        std::vector<NxOsSchedCore> cores;
+        for (auto core : nx_os_sched_cores()) {
+            core.mask &= proc;
+            if (core.mask) cores.push_back(core);
+        }
+        std::stable_sort(cores.begin(), cores.end(), [](const auto& a, const auto& b) {
+            if (a.capacity != b.capacity) return a.capacity > b.capacity;
+            // Inside a performance class, keep each shared L3 domain together when choosing slots.
+            if (a.l3_first_cpu != b.l3_first_cpu) return a.l3_first_cpu < b.l3_first_cpu;
+            return (a.mask & (~a.mask + 1)) < (b.mask & (~b.mask + 1));
+        });
+        for (const auto& c : cores) out.push_back(full ? c.mask : c.mask & (~c.mask + 1));
+        return out;
+    }
+#endif
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     if (!len) return out;
@@ -62,6 +85,13 @@ std::vector<uint64_t> cores_fastest_first(uint64_t proc, bool full = false) {
 
 // The processors of the physical core that holds processor 0 of group 0 (processor 0 and its SMT siblings). 1 when the call fails.
 uint64_t cpu0_core_mask() {
+#if !defined(_WIN32)
+    if (g_info.linux_affinity) {
+        for (const auto& core : nx_os_sched_cores())
+            if (core.mask & 1) return core.mask;
+        return 1;
+    }
+#endif
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     if (!len) return 1;
@@ -148,6 +178,11 @@ void init_locked() {
     if (g_done) return;
     g_done = true;
     g_info = SchedInfo{};
+#if !defined(_WIN32)
+    g_info.linux_affinity = config_get_bool("sched", "linux_affinity", false);
+    g_info.linux_nice = config_get_bool("sched", "linux_nice", false);
+    if (g_info.linux_nice) g_info.linux_nice_floor = nx_os_sched_nice_floor();
+#endif
     g_info.cores = app_core_count();            // 3 / 6, or [sched] app_cores
     const int nc = g_info.cores;
     if (!config_get_bool("sched", "console_cores", true)) {
@@ -159,6 +194,15 @@ void init_locked() {
     if (aff != "soft" && aff != "strict") NXLOG_W("sched", "[sched] affinity = %s is not soft or strict: soft", aff.c_str());
     g_info.soft = aff != "strict";
     DWORD_PTR proc = 0, sys = 0;
+#if !defined(_WIN32)
+    if (g_info.linux_affinity) {
+        proc = nx_os_sched_process_mask();
+        if (!proc) {
+            NXLOG_W("sched", "Linux console core model needs an allowed CPU ID below 64");
+            return;
+        }
+    } else
+#endif
     GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
     uint64_t usable = proc;
     std::string cpus = config_get_str("sched", "host_cpus", "");
@@ -241,6 +285,37 @@ SchedInfo sched_info() {
     return g_info;
 }
 
+#if !defined(_WIN32)
+void sched_log_native() {
+    const bool affinity = config_get_bool("sched", "linux_affinity", false);
+    const bool nice = config_get_bool("sched", "linux_nice", false);
+    std::string cores = "unchanged";
+    if (affinity) {
+        const SchedInfo si = sched_info();
+        cores = "inactive";
+        if (si.active) {
+            cores = si.soft ? "soft (pool, no ideal-CPU hint)" : "strict";
+            char buf[64];
+            std::snprintf(buf, sizeof buf, " pool=0x%llx guest cores 0..%d -> Linux CPUs",
+                          static_cast<unsigned long long>(si.pool), si.cores - 1);
+            cores += buf;
+            for (int i = 0; i < si.cores; ++i) cores += " " + std::to_string(lowest_bit(si.host_masks[i]));
+        }
+    }
+    std::string bands = "unchanged";
+    if (nice) {
+        bands = "critical/highest/above/normal/below/lowest=";
+        const int floor = nx_os_sched_nice_floor();
+        for (int band : {THREAD_PRIORITY_TIME_CRITICAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_ABOVE_NORMAL,
+                         THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST})
+            bands += " " + std::to_string(nx_os_sched_nice_for_band(band, floor));
+        bands += (floor == 20 ? " (raising unavailable)" : " (raise floor " + std::to_string(floor) + ")");
+    }
+    NXLOG_I("sched", "Linux scheduling: linux_affinity=%s (%s), linux_nice=%s (%s)",
+            affinity ? "on" : "off", cores.c_str(), nice ? "on" : "off", bands.c_str());
+}
+#endif
+
 void sched_reset_for_tests() {
     std::lock_guard<std::mutex> lk(g_lock);
     g_done = false;
@@ -277,6 +352,9 @@ void sched_set_process_priority(bool interactive) {
     else if (v == "auto") cls = interactive ? HIGH_PRIORITY_CLASS : 0;
     else NXLOG_W("sched", "[sched] priority_class = %s is not auto, high, above_normal or normal: left alone", v.c_str());
     if (!cls) return;
+#if !defined(_WIN32)
+    if (config_get_bool("sched", "linux_nice", false)) return;   // Linux has per-thread nice, not a process priority class
+#endif
     if (SetPriorityClass(GetCurrentProcess(), cls)) NXLOG_I("sched", "process priority class: %s", cls == HIGH_PRIORITY_CLASS ? "high" : cls == ABOVE_NORMAL_PRIORITY_CLASS ? "above normal" : "normal");
     else NXLOG_W("sched", "SetPriorityClass failed, error %lu", static_cast<unsigned long>(GetLastError()));
 }
@@ -296,11 +374,18 @@ int sched_current_core() {
         return t->core_mask ? lowest_bit(t->core_mask) : 0;
     }
     if (si.active) {
+#if defined(_WIN32)
         PROCESSOR_NUMBER pn{};
         GetCurrentProcessorNumberEx(&pn);
         if (pn.Group == 0)
             for (int i = 0; i < si.cores; i++)
                 if (si.host_masks[i] >> pn.Number & 1) return i;
+#else
+        const int cpu = nx_os_sched_current_cpu();
+        if (cpu >= 0 && cpu < 64)
+            for (int i = 0; i < si.cores; i++)
+                if (si.host_masks[i] >> cpu & 1) return i;
+#endif
     }
     return t ? (t->ideal_core >= 0 ? t->ideal_core : 0) : 0;
 }
@@ -309,11 +394,22 @@ void sched_apply(KThread& t) {
     HANDLE h = static_cast<HANDLE>(t.host_handle);
     if (!h) return;
     SchedInfo si = sched_info();
+#if !defined(_WIN32)
+    std::unique_lock<std::mutex> native_lock(g_native_apply_lock, std::defer_lock);
+    if (si.linux_affinity || si.linux_nice) native_lock.lock();
+#endif
     if (si.active && si.soft) {
         // The pool as affinity, the console core's processor as the ideal one: Windows runs the thread there when it is free and on any idle
         // processor of the pool otherwise, instead of leaving it ready behind whatever holds that one processor.
         const int c = t.ideal_core >= 0 && (t.core_mask >> t.ideal_core & 1) ? t.ideal_core : (t.core_mask ? lowest_bit(t.core_mask) : 0);
         const DWORD_PTR m = static_cast<DWORD_PTR>(si.pool);
+#if !defined(_WIN32)
+        if (si.linux_affinity) {
+            // Linux has no equivalent ideal-processor hint. Pinning to it would turn soft into strict.
+            t.linux_guest_affinity = m;
+            if (nx_os_sched_set_affinity(h, m)) t.host_affinity.store(m, std::memory_order_relaxed);
+        } else {
+#endif
         SetThreadAffinityMask(h, m);
         PROCESSOR_NUMBER pn{};
         pn.Group = 0;
@@ -321,16 +417,71 @@ void sched_apply(KThread& t) {
         SetThreadIdealProcessorEx(h, &pn, nullptr);
         SetThreadPriorityBoost(h, TRUE);            // Windows' dynamic boost off
         t.host_affinity.store(m, std::memory_order_relaxed);
+#if !defined(_WIN32)
+        }
+#endif
     } else if (si.active) {
         DWORD_PTR m = 0;
         for (int i = 0; i < 16; i++)                // a core the model lacks (core 3..5 under a 3-core model) shares a host processor
             if (t.core_mask >> i & 1) m |= static_cast<DWORD_PTR>(si.host_masks[i % si.cores]);
         if (!m) m = static_cast<DWORD_PTR>(si.host_masks[0]);
+#if !defined(_WIN32)
+        if (si.linux_affinity) {
+            t.linux_guest_affinity = m;
+            if (t.linux_widened) m = si.pool;
+            if (nx_os_sched_set_affinity(h, m)) t.host_affinity.store(m, std::memory_order_relaxed);
+        } else {
+#endif
         SetThreadAffinityMask(h, m);
         SetThreadPriorityBoost(h, TRUE);            // Windows' dynamic boost off
         t.host_affinity.store(m, std::memory_order_relaxed);
+#if !defined(_WIN32)
+        }
+#endif
     }
+#if !defined(_WIN32)
+    if (si.linux_nice) {
+        const int nice = nx_os_sched_nice_for_band(sched_host_priority(t.prio), si.linux_nice_floor);
+        if (!t.linux_raised) nx_os_sched_set_nice(h, nice, si.linux_nice_floor);
+        else if (t.linux_guest_nice != nice) t.linux_restore_nice = nice;
+        t.linux_guest_nice = nice;
+        return;
+    }
+#endif
     SetThreadPriority(h, sched_host_priority(t.prio));
 }
+
+#if !defined(_WIN32)
+bool sched_age_native(KThread& t, void* host, bool age) {
+    const SchedInfo si = sched_info();
+    std::lock_guard<std::mutex> lock(g_native_apply_lock);
+    if (age) {
+        if (t.exited.load(std::memory_order_acquire)) return false;
+        const uint64_t normal = t.linux_guest_affinity;
+        if (si.linux_affinity && si.active && !si.soft && normal && normal != si.pool &&
+            nx_os_sched_set_affinity(host, si.pool)) {
+            t.linux_widened = true;
+            t.host_affinity.store(si.pool, std::memory_order_relaxed);
+        }
+        int current;
+        const int top = std::max(si.linux_nice_floor, nx_os_sched_nice_for_band(THREAD_PRIORITY_TIME_CRITICAL, si.linux_nice_floor));
+        if (si.linux_nice && nx_os_sched_get_nice(host, current) && top < current &&
+            nx_os_sched_set_nice(host, top, si.linux_nice_floor)) {
+            t.linux_raised = true;
+            t.linux_restore_nice = current;
+        }
+        const bool changed = t.linux_widened || t.linux_raised;
+        t.aged.store(changed, std::memory_order_relaxed);
+        return changed;
+    }
+
+    if (t.linux_widened && nx_os_sched_set_affinity(host, t.linux_guest_affinity))
+        t.host_affinity.store(t.linux_guest_affinity, std::memory_order_relaxed);
+    if (t.linux_raised) nx_os_sched_set_nice(host, t.linux_restore_nice, si.linux_nice_floor);
+    t.linux_widened = t.linux_raised = false;
+    t.aged.store(false, std::memory_order_relaxed);
+    return true;
+}
+#endif
 
 }  // namespace nxrt::kernel

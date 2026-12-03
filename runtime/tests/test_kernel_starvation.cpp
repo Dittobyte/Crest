@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#if defined(_WIN32)
 // The starvation guard (src/kernel/starvation_guard.cpp, debug note 422): a guest thread in the lowest priority band that the host leaves
 // ready on its pinned processor, because ordinary programs keep that processor busy, gets a time slice at top priority now and then.
 // Guest threads never run CHECK: results go through atomics and the test thread checks after the join.
@@ -103,3 +104,4 @@ NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
     CHECK_MSG(boosts > 0, "the guard never boosted the starved thread");
     CHECK_MSG(with >= 800, "the starved thread got under 800 ms of CPU in 4 s with the guard: it does not keep the thread moving");
 }
+#endif

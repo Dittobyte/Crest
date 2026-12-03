@@ -49,6 +49,9 @@ bool init(const InitOptions& opt) {
     if (*app_build()) NXLOG_I("runtime", "%s starting (ABI %s)", app_build(), abi_source());
     else NXLOG_I("runtime", "nxrt starting (ABI %s)", abi_source());
     cpu_limit_apply();          // [sched] cpu_limit (potato mode): before any thread pool sizes itself
+#if !defined(_WIN32)
+    kernel::sched_log_native();
+#endif
     if (opt.load_symbols) {
         size_t n = symbols_load_map();
 #if defined(_WIN32)

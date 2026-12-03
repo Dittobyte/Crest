@@ -19,6 +19,7 @@
 #include <wchar.h>
 #include <wctype.h>
 #include <string>
+#include <vector>
 #endif
 
 // ---- C library names that differ (the CRT's underscore names on Windows) -----------------------------------------------------------
@@ -104,6 +105,31 @@ std::string nx_os_cpu_power();
 uint64_t nx_os_cpu_wall_ns();
 bool nx_os_cpu_times(uint64_t& process_ns, uint64_t& idle_ticks, uint64_t& total_ticks);
 bool nx_os_thread_cpu_ns(void* thread, uint64_t& cpu_ns);
+
+// Linux scheduling masks use CPU IDs as bit numbers, like group 0 of the shim (IDs 0..63).
+struct NxOsSchedCore {
+    uint64_t mask;
+    int capacity;
+    int l3_first_cpu;
+};
+const std::vector<NxOsSchedCore>& nx_os_sched_cores();
+uint64_t nx_os_sched_process_mask();
+bool nx_os_sched_limit_process(uint64_t mask);
+void nx_os_sched_reset_inherited_affinity();
+bool nx_os_sched_set_affinity(void* thread, uint64_t mask);
+uint64_t nx_os_sched_thread_mask(void* thread);
+int nx_os_sched_current_cpu();
+int nx_os_sched_nice_floor();
+int nx_os_sched_nice_for_band(int band, int floor);
+bool nx_os_sched_get_nice(void* thread, int& nice);
+bool nx_os_sched_set_nice(void* thread, int nice, int floor);
+
+struct NxOsSchedSample {
+    unsigned long long runtime_ns;
+    unsigned long long slices;
+    bool runnable;
+};
+bool nx_os_sched_sample(void* thread, NxOsSchedSample& sample);
 
 namespace nxrt {
 struct SymbolInfo;

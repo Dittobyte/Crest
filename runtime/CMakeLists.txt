@@ -97,6 +97,7 @@ add_custom_command(OUTPUT "${NXRT_CONFIG_KEYS}"
             "-DDOC=${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md\;${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG_DEV.md" "-DOUT=${NXRT_CONFIG_KEYS}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_keys.cmake"
     DEPENDS ${NXRT_CONFIG_KEY_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG.md" "${CMAKE_CURRENT_SOURCE_DIR}/docs/CONFIG_DEV.md"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_keys.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_keys.cmake"
     COMMENT "Listing the known ini keys" VERBATIM)
 set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/diag/config.cpp" PROPERTIES OBJECT_DEPENDS "${NXRT_CONFIG_KEYS}")
 target_sources(nxrt PRIVATE "${NXRT_CONFIG_KEYS}")

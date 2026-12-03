@@ -38,10 +38,14 @@
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
 
 namespace nxrt::kernel {
 namespace {
 
+#if defined(_WIN32)
 // The parts of the NtQuerySystemInformation(SystemProcessInformation) records that are used (stable since Windows Vista, x64 layout).
 struct ThreadRec {
     LARGE_INTEGER kernel_time, user_time, create_time;
@@ -63,6 +67,7 @@ constexpr ULONG kStateStandby = 3;
 constexpr int kSystemProcessInformation = 5;
 
 using NtQuery = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+#endif
 
 struct Guard {
     std::mutex m;
@@ -77,6 +82,7 @@ Guard& guard() {
     return *g;
 }
 
+#if defined(_WIN32)
 struct Seen {
     ULONG switches = 0;
     int ready_polls = 0;
@@ -305,6 +311,94 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms, in
         }
     }
 }
+#else
+constexpr int kBoostMs = 450;
+
+struct NativeSeen {
+    std::weak_ptr<KThread> guest;
+    NxOsSchedSample last{};
+    std::chrono::steady_clock::time_point ready_since{}, boost_until{};
+};
+
+void loop_native(Guard* g, int poll_ms, int starvation_ms, bool lean, int idle_poll_ms) {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::milliseconds;
+    log_set_thread_name("starve-guard");
+    const auto si = sched_info();
+    if (si.linux_nice)
+        nx_os_sched_set_nice(GetCurrentThread(), nx_os_sched_nice_for_band(THREAD_PRIORITY_HIGHEST, si.linux_nice_floor),
+                             si.linux_nice_floor);
+
+    std::unordered_map<uint64_t, NativeSeen> seen;
+    auto next_log = Clock::time_point{};
+    bool watching = true;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(g->m);
+            if (g->cv.wait_for(lk, Ms(lean && !watching ? idle_poll_ms : poll_ms), [g] { return g->stop; })) break;
+        }
+        watching = false;
+        std::erase_if(seen, [](const auto& entry) {
+            const auto t = entry.second.guest.lock();
+            return !t || t->exited.load(std::memory_order_acquire);
+        });
+        const auto guests = threads();
+        auto records = diag_threads_dup();
+        for (const auto& r : records) {
+            if (!r.guest_tid || !r.host_handle) continue;
+            const auto it = std::find_if(guests.begin(), guests.end(), [&](const auto& t) { return t->id == r.guest_tid; });
+            if (it == guests.end() || (*it)->exited.load(std::memory_order_acquire)) continue;
+            auto& t = **it;
+            auto& s = seen[t.id];
+            s.guest = *it;
+            const auto now = Clock::now();
+            if (s.boost_until != Clock::time_point{}) {
+                if (now >= s.boost_until) {
+                    sched_age_native(t, r.host_handle, false);
+                    s.boost_until = {};
+                    s.ready_since = {};
+                } else {
+                    watching = true;
+                }
+                continue;
+            }
+            NxOsSchedSample sample{};
+            if (!nx_os_sched_sample(r.host_handle, sample) || !sample.runnable) {
+                s.ready_since = {};
+                continue;
+            }
+            // /proc says 'R' for both running and ready. Demand unchanged CPU time and dispatches across the window.
+            if (s.ready_since == Clock::time_point{} || sample.runtime_ns != s.last.runtime_ns || sample.slices != s.last.slices)
+                s.ready_since = now;
+            s.last = sample;
+            if (now - s.ready_since < Ms(starvation_ms)) {
+                watching |= s.ready_since != now;
+                continue;
+            }
+            if (!sched_age_native(t, r.host_handle, true)) {
+                s.ready_since = now;
+                continue;
+            }
+            watching = true;
+            s.boost_until = now + Ms(kBoostMs);
+            const uint64_t n = ++g->boosts;
+            if (now >= next_log) {
+                next_log = now + Ms(1000);
+                NXLOG_W("sched", "starved: %s was runnable without CPU time for %lld ms on Linux, aged for %d ms (boost %llu)",
+                        r.name.c_str(), static_cast<long long>(std::chrono::duration_cast<Ms>(now - s.ready_since).count()),
+                        kBoostMs, static_cast<unsigned long long>(n));
+            }
+        }
+        diag_threads_release(records);
+    }
+
+    // Shutdown may interrupt a boost. The registry published the guest's handle before it could be aged.
+    for (const auto& [id, s] : seen)
+        if (s.boost_until != Clock::time_point{})
+            if (auto t = s.guest.lock(); t && !t->exited.load(std::memory_order_acquire))
+                sched_age_native(*t, t->host_handle, false);
+}
+#endif
 
 }  // namespace
 
@@ -316,6 +410,36 @@ void starvation_guard_start() {
     Guard& g = guard();
     std::lock_guard<std::mutex> lk(g.m);
     if (g.th.joinable()) return;
+#if !defined(_WIN32)
+    if (!(config_get_bool("sched", "linux_affinity", false) || config_get_bool("sched", "linux_nice", false))) {
+        static std::once_flag once;
+        std::call_once(once, [] { NXLOG_I("sched", "Linux starvation guard needs native affinity or reversible nice (L6)"); });
+        return;
+    }
+    const SchedInfo si = sched_info();
+    const bool can_widen = si.linux_affinity && si.active && !si.soft;
+    const bool can_raise = si.linux_nice && si.linux_nice_floor < nx_os_sched_nice_for_band(THREAD_PRIORITY_LOWEST, si.linux_nice_floor);
+    if (!can_widen && !can_raise) {
+        static std::once_flag once;
+        std::call_once(once, [] { NXLOG_I("sched", "Linux starvation guard off: no strict placement to widen or nice headroom (L6)"); });
+        return;
+    }
+    NxOsSchedSample sample{};
+    if (!nx_os_sched_sample(GetCurrentThread(), sample)) {
+        static std::once_flag once;
+        std::call_once(once, [] { NXLOG_W("sched", "Linux starvation guard off: /proc task scheduling data is unavailable (L6)"); });
+        return;
+    }
+    const int ms = static_cast<int>(std::clamp<int64_t>(config_get_int("sched", "starvation_ms", 100), 1, INT32_MAX));
+    const int poll = static_cast<int>(std::clamp<int64_t>(config_get_int("sched", "starvation_poll_ms", 50), 10, 1000));
+    const int idle = static_cast<int>(std::clamp<int64_t>(config_get_int("sched", "starvation_idle_poll_ms", 200), poll, 1000));
+    const bool lean = config_get_bool("sched", "starvation_lean", true);
+    g.stop = false;
+    g.th = std::thread(loop_native, &g, poll, ms, lean, idle);
+    NXLOG_I("sched", "Linux starvation guard on: after %d ms runnable without CPU time, %s%s%s for %d ms",
+            ms, can_widen ? "widen strict affinity" : "", can_widen && can_raise ? " and " : "",
+            can_raise ? "raise nice priority where permitted" : "", kBoostMs);
+#else
     // A thread counts as starved when it was ready at `need` polls in a row with no context switch in between: proven ready for (need - 1)
     // polls. The old 150 ms poll with two polls let a starved game thread sit 150..300 ms (the ~230 ms hitches of the p1 soak line up with
     // boosts of main and guest-89); a 50 ms poll and 100 ms catch it after 100..150 ms.
@@ -329,6 +453,7 @@ void starvation_guard_start() {
     g.th = std::thread(loop, &g, poll, need, lean, idle, probe);
     NXLOG_I("sched", "starvation guard on: a guest thread ready for %d ms without running (polled every %d ms%s) is boosted to top priority on the whole processor pool for %d ms (debug note 422)",
             (need - 1) * poll, poll, lean ? ", every starvation_idle_poll_ms while nothing is ready: [sched] starvation_lean" : "", kBoostMs);
+#endif
 }
 
 void starvation_guard_stop() {

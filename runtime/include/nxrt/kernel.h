@@ -107,6 +107,13 @@ struct KThread : KObject {
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
+#if !defined(_WIN32)
+    // The guest placement and the settings to restore after native aging. Protected by the native sched apply lock.
+    uint64_t linux_guest_affinity = 0;
+    int linux_guest_nice = 0;
+    int linux_restore_nice = 0;
+    bool linux_widened = false, linux_raised = false;
+#endif
     std::atomic<int> last_proc{-1};     // host processor the thread was on at its last SVC (svc_dispatch), for the starvation line
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
     int64_t occ_t_run = 0;              // [kernel] occupancy: QPC time this thread last stopped being blocked (occupancy.cpp; g_k held)
@@ -158,6 +165,11 @@ bool thread_set_core_mask(KThread& t, int ideal_core, uint64_t mask);   // conso
 // processor and maps HOS priorities onto six Windows priority bands. [sched] affinity = soft (default): that processor is the thread's ideal
 // processor and its affinity is the whole pool, so a ready thread runs on any idle processor; strict: the affinity is pinned to it.
 struct SchedInfo {
+#if !defined(_WIN32)
+    bool linux_affinity = false;
+    bool linux_nice = false;
+    int linux_nice_floor = 20;
+#endif
     bool active = false;                 // false: fewer usable host processors than console cores, or [sched] console_cores = 0
     bool soft = false;                   // [sched] affinity = soft: affinity `pool`, ideal processor = the core's processor
     int cores = 3;                       // application cores of the console: 3 (Switch 1), 6 (Switch 2)
@@ -166,6 +178,10 @@ struct SchedInfo {
     int slot = -1;                       // processor slot taken (-1: shared / explicit mask)
 };
 SchedInfo sched_info();                  // initialises on first use
+#if !defined(_WIN32)
+void sched_log_native();
+bool sched_age_native(KThread& t, void* host, bool age);
+#endif
 int sched_host_priority(int hos_prio);   // THREAD_PRIORITY_* for a HOS priority under the model (nn::os prio = hos - 28)
 // Which console core the calling thread is on right now: the core of its host processor (strict), or its ideal core (soft, or off-model processor).
 int sched_current_core();
