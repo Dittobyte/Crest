@@ -34,6 +34,10 @@
 #include "nxrt/services_api.h"
 #include "services_internal.h"
 
+#if !defined(_WIN32)
+#include "nxrt/write_watch.h"
+#endif
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -350,6 +354,9 @@ int64_t api_read_file(const char* path, void* buf, uint64_t cap) {
     const uint64_t n = std::min<uint64_t>(static_cast<uint64_t>(size), buf ? cap : 0);
     if (n) {
         f.seekg(0);
+#if !defined(_WIN32)
+        const mem::ww::OsWriteScope write(buf, n);
+#endif
         f.read(static_cast<char*>(buf), static_cast<std::streamsize>(n));
         if (static_cast<uint64_t>(f.gcount()) != n) return -1;
     }

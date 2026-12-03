@@ -165,11 +165,12 @@ void handler(int sig, siginfo_t* info, void* uctx) {
     EXCEPTION_RECORD rec{};
     rec.ExceptionCode = code_of_signal(sig);
     rec.ExceptionAddress = info ? info->si_addr : nullptr;
-    // Preserve the write-watch convention for SIGSEGV/SIGBUS: [0] is 1 (write), [1] is the fault address.
-    // This shim does not distinguish read and write faults.
-    if (sig == SIGSEGV || sig == SIGBUS) {
+    const auto& g = static_cast<ucontext_t*>(uctx)->uc_mcontext.gregs;
+    const bool page_fault = info && info->si_code > 0 && g[REG_TRAPNO] == 14;
+    if ((sig == SIGSEGV && page_fault) || sig == SIGBUS) {
         rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = 1;
+        // The x86 page-fault error code has W/R at bit 1 and instruction fetch at bit 4.
+        rec.ExceptionInformation[0] = !page_fault ? 1 : (g[REG_ERR] & 16) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
         rec.ExceptionInformation[1] = reinterpret_cast<ULONG_PTR>(info ? info->si_addr : nullptr);
     }
     CONTEXT cx;

@@ -18,6 +18,10 @@
 #include "test_framework.h"
 #include "test_platform.h"
 
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
+
 NXTEST_GROUP(write_watch)
 
 namespace {
@@ -29,9 +33,14 @@ constexpr uint64_t kHeap = 64ull << 20;
 constexpr uint64_t kPages = 64;
 
 DWORD prot_of(uint64_t addr) {
+#if defined(_WIN32)
     MEMORY_BASIC_INFORMATION mbi{};
     VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi);
     return mbi.Protect & 0xff;
+#else
+    // VirtualQuery reports the guest's base mapping on Linux; the tracker changes the kernel's protection.
+    return nx_os_ww_protection(addr);
+#endif
 }
 
 // A fresh heap with kPages committed pages at offset 0 and a region over them.

@@ -171,6 +171,17 @@ void oom_ok_locked() {               // a later commit worked: whatever ends the
     g_oom_hinted = false;
 }
 
+#if !defined(_WIN32)
+bool heap_commit_host_locked(uint64_t start, uint64_t end) {
+    void* addr = reinterpret_cast<void*>(kHeapBase + start);
+    const SIZE_T size = static_cast<SIZE_T>(end - start);
+    // The section view is already backed by sparse pages. Commit makes it writable, including after decommit.
+    // The shim's MEM_COMMIT only changes the protection of a reservation, not of a section view.
+    if (g_section) return VirtualProtect(addr, size, PAGE_READWRITE, nullptr) != 0;
+    return VirtualAlloc(addr, size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+}
+#endif
+
 // Commits the kLazy pages in [p0, p1) (page numbers of the section; g_heap_mu held). False if one could not be committed.
 bool lazy_commit_locked(uint64_t p0, uint64_t p1) {
     if (!g_lazy) return true;
@@ -179,10 +190,19 @@ bool lazy_commit_locked(uint64_t p0, uint64_t p1) {
         if (g_heap_cls[p] != kLazy) { ++p; continue; }
         uint64_t q = p;
         while (q < p1 && g_heap_cls[q] == kLazy) ++q;
+#if defined(_WIN32)
         if (!VirtualAlloc(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>((q - p) * kPage), MEM_COMMIT, PAGE_READWRITE)) {
+#else
+        if (!heap_commit_host_locked(p * kPage, q * kPage)) {
+#endif
             const DWORD e = GetLastError();
+#if defined(_WIN32)
             NXLOG_E(kTag, "lazy commit [%llx, +%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(p * kPage),
                     static_cast<unsigned long long>((q - p) * kPage), static_cast<unsigned long>(e));
+#else
+            NXLOG_E(kTag, "lazy commit [%llx, +%llx): VirtualProtect failed, error %lu", static_cast<unsigned long long>(p * kPage),
+                    static_cast<unsigned long long>((q - p) * kPage), static_cast<unsigned long>(e));
+#endif
             oom_failed_locked(e);
             return false;
         }
@@ -582,8 +602,12 @@ bool heap_create(uint64_t reserve_bytes) {
     if (mode == "true" || mode == "on" || mode == "yes") mode = "1";
     if (mode != "0" && mode != "1" && mode != "auto" && !mode.empty())
         NXLOG_W(kTag, "[memory] heap_section = %s is not auto, 0 or 1: auto is used", mode.c_str());
+#if defined(_WIN32)
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version");
+#else
+    constexpr bool wine = false;  // A native build uses the section in auto mode.
+#endif
     if (mode == "0" || (mode != "1" && wine)) {
         void* p = VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE, PAGE_NOACCESS);
         if (reinterpret_cast<uint64_t>(p) != kHeapBase) {
@@ -623,11 +647,26 @@ bool heap_create(uint64_t reserve_bytes) {
         CloseHandle(sec);
         return false;
     }
+#if !defined(_WIN32)
+    // The kernel already allocates section pages on demand. Only the explicit lazy mode needs first-touch faults.
+    const bool lazy = config_get_bool("memory", "heap_lazy_commit", false);
+    if (lazy && !VirtualProtect(v, static_cast<SIZE_T>(size), PAGE_NOACCESS, nullptr)) {
+        NXLOG_E(kTag, "heap_create: could not protect the primary view for lazy commit, error %lu",
+                static_cast<unsigned long>(GetLastError()));
+        UnmapViewOfFile(v);
+        CloseHandle(sec);
+        return false;
+    }
+#endif
     g_section = sec;
     g_heap_size = size;
+#if defined(_WIN32)
     // [memory] heap_lazy_commit (default on): SetHeapSize reserves its pages and they are committed at first use. Windows only (Wine's
     // handling of faults on uncommitted section pages is not tested), with the section.
     g_lazy = !wine && config_get_bool("memory", "heap_lazy_commit", true);
+#else
+    g_lazy = lazy;
+#endif
     if (g_lazy) {
         static void* veh = AddVectoredExceptionHandler(1, lazy_fault);
         if (!veh) {
@@ -704,7 +743,11 @@ bool heap_commit(uint64_t offset, uint64_t size) {
     // The game sets a heap of about 11 GB at boot and all of it is committed here. When the system's commit charge is near its limit (just after
     // the launcher's setup, or with a small page file) this fails, the game turns the result into nn::os OutOfMemory (0x1003) and calls svcBreak.
     // Windows grows a system-managed page file after such a failure and other processes give memory back, so wait a little and try again.
+#if defined(_WIN32)
     bool ok = VirtualAlloc(reinterpret_cast<void*>(kHeapBase + start), static_cast<SIZE_T>(end - start), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+    bool ok = heap_commit_host_locked(start, end);
+#endif
     DWORD e = ok ? 0 : GetLastError();
     for (int attempt = 1; !ok && attempt <= 40; ++attempt) {
         if (e != ERROR_COMMITMENT_LIMIT && e != ERROR_NOT_ENOUGH_MEMORY && e != ERROR_COMMITMENT_MINIMUM) break;
@@ -715,14 +758,24 @@ bool heap_commit(uint64_t offset, uint64_t size) {
         Sleep(250);
         lk.lock();
         if (!g_heap_size || end > g_heap_size) return false;
+#if defined(_WIN32)
         ok = VirtualAlloc(reinterpret_cast<void*>(kHeapBase + start), static_cast<SIZE_T>(end - start), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+        ok = heap_commit_host_locked(start, end);
+#endif
         e = ok ? 0 : GetLastError();
         if (ok) NXLOG_I(kTag, "heap_commit: committed after %d retries", attempt);
     }
     if (!ok) {
+#if defined(_WIN32)
         NXLOG_E(kTag, "heap_commit [%llx, +%llx): VirtualAlloc failed, error %lu",
                 static_cast<unsigned long long>(start), static_cast<unsigned long long>(end - start),
                 static_cast<unsigned long>(e));
+#else
+        NXLOG_E(kTag, "heap_commit [%llx, +%llx): %s failed, error %lu",
+                static_cast<unsigned long long>(start), static_cast<unsigned long long>(end - start),
+                g_section ? "VirtualProtect" : "VirtualAlloc", static_cast<unsigned long>(e));
+#endif
         oom_failed_locked(e);
         return false;
     }

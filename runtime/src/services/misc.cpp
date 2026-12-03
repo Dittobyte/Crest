@@ -27,6 +27,10 @@
 #include "nxrt/tt.h"
 #include "services_internal.h"
 
+#if !defined(_WIN32)
+#include "nxrt/write_watch.h"
+#endif
+
 #include <windows.h>
 #include <bcrypt.h>
 
@@ -110,8 +114,15 @@ std::shared_ptr<Service> make_csrng() {
                 tt::rng_fill(buf_mut(b), static_cast<size_t>(b.size));
                 return 0;
             }
+#if !defined(_WIN32)
+            const mem::ww::OsWriteScope write(buf_mut(b), b.size);
+#endif
             while (off < b.size) {
+#if defined(_WIN32)
                 const uint64_t n = std::min<uint64_t>(b.size - off, 0x10000000ull);
+#else
+                const uint64_t n = std::min<uint64_t>(b.size - off, 256);   // the POSIX shim uses getentropy
+#endif
                 const NTSTATUS st = BCryptGenRandom(nullptr, buf_mut(b) + off, static_cast<ULONG>(n), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
                 if (!BCRYPT_SUCCESS(st)) {
                     NXLOG_E("csrng", "BCryptGenRandom failed: 0x%lX", static_cast<unsigned long>(st));

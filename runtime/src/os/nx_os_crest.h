@@ -131,6 +131,12 @@ std::filesystem::path nx_os_executable_path(std::error_code& ec);
 void* nx_os_open_code_mod(const char* path, std::string& err);
 void* nx_os_code_mod_symbol(void* mod, const char* name);
 void nx_os_close_code_mod(void* mod);
+
+// Write-watch overlays the guest heap's base protection. These calls use the kernel view, not the shim's mapping table.
+// These calls are allocation-free and may run in the SIGSEGV handler. The query returns 0 if no mapping can be found.
+bool nx_os_ww_protect(void* addr, size_t size, uint32_t protection);
+uint32_t nx_os_ww_protection(uintptr_t addr, uintptr_t* end = nullptr);
+void nx_os_ww_wait(bool sleep);
 #endif
 
 #if !defined(_WIN32)

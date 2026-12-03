@@ -576,6 +576,28 @@ HANDLE CreateFileMappingW(HANDLE file, void*, DWORD protect, DWORD hi, DWORD lo,
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
+    // After Recompia (Dittobyte/Recompia, runtime/src/os/os_posix_mem.cpp at cc422cb3).
+    // A memfd stays sparse until touched, shares pages across views, and does not use the /dev/shm mount.
+    const int memfd = ::memfd_create("nxrt-section", MFD_CLOEXEC);
+    if (memfd >= 0) {
+        if (::ftruncate(memfd, static_cast<off_t>(size)) != 0) {
+            const int e = errno;
+            ::close(memfd);
+            nxos_set_error_from_errno(e);
+            return nullptr;
+        }
+        auto* s = new SectionObj();
+        s->fd = memfd;
+        s->size = size;
+        return s;
+    }
+    if (const int e = errno; e != ENOSYS) {
+        nxos_set_error_from_errno(e);
+        return nullptr;
+    }
+    static std::atomic_flag fallback_logged{};
+    if (!fallback_logged.test_and_set(std::memory_order_relaxed))
+        std::fprintf(stderr, "nxos: memfd_create unavailable (ENOSYS); using /dev/shm for sections\n");
     char name[64];
     for (int attempt = 0; attempt < 8; attempt++) {
         const uint32_t id = g_section_seq.fetch_add(1, std::memory_order_relaxed);
