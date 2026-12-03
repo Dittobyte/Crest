@@ -11,6 +11,7 @@ mod mod_browse;
 mod mod_install;
 mod mods;
 mod nup;
+mod pad;
 mod pipelines;
 mod play;
 mod prepare;
@@ -928,6 +929,10 @@ fn main() {
         .manage(play::PlayState::default())
         .manage(Arc::new(setup::Shared::default()))
         .manage(Arc::new(update::Shared::default()))
+        .setup(|app| {
+            pad::start(app.handle().clone());   // a webview without the Gamepad API (WebKitGTK) gets the pad from here
+            Ok(())
+        })
         .on_window_event(|window, event| {
             // closing the window pauses a running setup rather than leaving its compilers behind
             if let tauri::WindowEvent::Destroyed = event {
@@ -937,6 +942,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            pad::pad_poll,
             get_config,
             save_config,
             get_overview,

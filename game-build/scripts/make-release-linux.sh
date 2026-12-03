@@ -14,7 +14,7 @@
 # Run it on x86_64 Linux (WSL2 works) with: node 20+ and npm, Rust (rustup), the .NET 10 SDK, git, curl, unzip, rsync, python3 and
 # Tauri's Linux build packages. Debian/Ubuntu (tried on Ubuntu 26.04):
 #   sudo apt install build-essential file curl git rsync unzip python3 nodejs npm dotnet-sdk-10.0 \
-#       libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+#       libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev
 #   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # The Ryujinx sources for the translator are cloned into work/refs/ryubing on first use (or RYUBING_DIR).
 # Output: <out>/Crest-<version>-linux-x64.tar.gz (a tarball, so the executable bits survive).

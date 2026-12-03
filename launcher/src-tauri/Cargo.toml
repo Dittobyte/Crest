@@ -21,6 +21,10 @@ sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }
 
+# controllers for WebKitGTK, which has no Gamepad API (src/pad.rs); WebView2 and WKWebView have one
+[target.'cfg(target_os = "linux")'.dependencies]
+gilrs = "0.11"
+
 [profile.release]
 opt-level = "s"
 lto = true
