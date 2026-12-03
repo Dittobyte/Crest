@@ -9,6 +9,8 @@ own setup steps on your PC (see docs/BUILDING.md), writes `Crest.ini` in a run f
 
 - Build: `npm install`, then `npm run tauri build -- --no-bundle`; the exe is `src-tauri/target/release/Crest-launcher.exe`.
 - Development: `npm run tauri dev`; `cargo test` in `src-tauri` runs the unit tests.
+- On Linux, file and folder dialogs use the desktop's XDG Desktop Portal backend. If the portal is unavailable, the launcher
+  falls back to `zenity` when installed.
 - Setup state is read from what exists on disk (the copied ExeFS, the lifted libraries, `Crest.exe`, the shader cache and its
   `work/shaders/setup.json`), so a paused setup continues where it stopped. The full log is `work/setup.log`.
 - The look follows the game's own menus (a title list, framed panels with tabs, a help box, key help), redrawn from scratch in
