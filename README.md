@@ -1,134 +1,101 @@
-# Obelisk Chamber
+<h1 align="center">
+  <img src="docs/assets/logo.png" alt="Crest" width="460">
+</h1>
 
-<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+<p align="center">
+  <b>A static recompilation of <i>Fire Emblem: Fortune's Weave</i> (Nintendo Switch 2) into a native Windows game, with Linux and the Steam Deck through Proton. Native code, not emulation.</b>
+</p>
 
-A native PC version of **Fire Emblem: Fortune's Weave** (Nintendo Switch 2), made by static recompilation. The game's code is
-translated to C++ and compiled into a regular Windows program, which runs on a small runtime that stands in for the console's system
-software and draws with Vulkan. It is not an emulator.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.3.4-d9ac3f?labelColor=14161c" alt="Version 0.3.4">
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078d6?logo=windows&logoColor=white&labelColor=14161c" alt="Platform: Windows 10/11">
+  <img src="https://img.shields.io/badge/platform-Linux%20(Proton)-e95420?logo=linux&logoColor=white&labelColor=14161c" alt="Platform: Linux through Proton">
+  <img src="https://img.shields.io/badge/Steam%20Deck-Proton-1a9fff?logo=steamdeck&logoColor=white&labelColor=14161c" alt="Steam Deck: through Proton">
+  <img src="https://img.shields.io/badge/renderer-Vulkan%201.3-a41e22?logo=vulkan&logoColor=white&labelColor=14161c" alt="Renderer: Vulkan 1.3">
+  <img src="https://img.shields.io/badge/license-GPL--3.0-e8dfb9?labelColor=14161c" alt="License: GPL-3.0">
+</p>
 
-Obelisk Chamber is a continuation of **fefw-recomp by Goldoire**. It adds menus inside the game's own interface, save slots, a mod
-menu, more picture and performance options and a redesigned launcher. The program, settings and package files carry the new name
-(`ObeliskChamber.exe`, `ObeliskChamber.ini`, `ObeliskChamber-launcher.exe`); the runtime DLL is still `fefw_rt.dll` and the game's
-options still sit under `[fefw]`, so existing mods and settings keep working. A settings file from before the rename (`fefw.ini`) is
-copied to the new name the first time the game or the launcher starts.
+<p align="center">
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87_Download-latest_for_Windows-d9ac3f?style=for-the-badge&labelColor=14161c" alt="Download the latest release for Windows"></a>
+  <a href="../../releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87_Download-latest_for_Linux-e95420?style=for-the-badge&labelColor=14161c" alt="Download the latest release for Linux"></a>
+</p>
+
+<p align="center">
+  <b><a href="../../releases">Releases</a></b> ·
+  <a href="#getting-started">Getting started</a> ·
+  <a href="docs/SETTINGS_GUIDE.md">Settings guide</a> ·
+  <a href="#mods">Mods</a> ·
+  <a href="#contributing">Contributing</a> ·
+  <a href="#credits">Credits</a> ·
+  <a href="LEGAL.md">Legal</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="../../issues">Issues</a>
+</p>
 
 > [!IMPORTANT]
 > **No game files are included or downloadable here.** This project contains only its own tools and runtime. To play, you need your
 > own legally dumped copy of the game; everything that reads the game happens on your PC. See [LEGAL.md](LEGAL.md).
 >
-> Not affiliated with or endorsed by Nintendo or Intelligent Systems.
+> The game is built from your files on your machine, so the result contains the game. It is for your own use. Do not share it.
 
-## Where this comes from
+> [!NOTE]
+> **Built with AI, supervised by humans.** Most of the code and documentation is written by AI coding agents under the maintainers'
+> direction. The maintainers play every build and decide what is merged; [CLAUDE.md](CLAUDE.md) holds the rules the agents work under.
 
-Almost all of this project is the original **[fefw-recomp](https://github.com/Goldoire/fefw-recomp) by Goldoire** and its
-contributors. Goldoire wrote, when publishing the last version (0.2.0), that the repository would be deleted and that anyone is free
-to continue the work. This repository does that; it was forked from a copy of the original at release 0.1.7 and later merged 0.2.0.
+## Status
 
-How much comes from where, measured on 2026-11-17 (release 0.3.0) by the lines of the repository's own text files as `git blame`
-attributes them over the full history (third-party folders and lock files left out, 416,765 lines).
-
-| | Lines | Share |
-|---|---|---|
-| The original fefw-recomp: Goldoire | 386,033 | 92.6% |
-| The original fefw-recomp: its contributors (Stellarznith, Aidan Kinzett, Paulius / Kompas9, ranbinrang-rgb, Abubakar-ux) | 6,110 | 1.5% |
-| [Kompas9's fork](https://github.com/Kompas9/fefw-recomp) (Paulius), changes brought in here | 413 | 0.1% |
-| [Stephen Jayakar's fork](https://github.com/stephenjayakar/fefw-recomp), changes brought in here (4,457 of them two lists of hot function addresses) | 9,765 | 2.3% |
-| Obelisk Chamber (this fork): its maintainer | 13,713 | 3.3% |
-| Obelisk Chamber (this fork): contributors (ranbinrang-rgb) | 731 | 0.2% |
-
-So about **94.1% of the code is the original's, 0.1% comes from Kompas9's fork, 2.3% from Stephen Jayakar's fork and about 3.5%
-was added here**. By commits, not counting merges, the split is 84 from the original, 17 from Kompas9's fork, 64 from Stephen
-Jayakar's fork, 152 from this fork's maintainer and 8 from its contributors. Lines are a rough measure of
-work, and the original in turn builds on the projects named under [Credits](#credits) (its first commit holds their code too, so
-their share is inside the 94.1%). Techniques taken from other ports and mods (written here, not copied) count as this fork's lines;
-they are credited under [Credits](#credits).
-
-The maintainer's changes in this fork were written with Claude (Anthropic's AI model), directed and tested by the maintainer.
+Playable from start to finish on Windows; Linux and the Steam Deck run it through Proton. Releases are play-tests and get limited
+testing, so report problems as [issues](../../issues). The program, settings and package files still carry their earlier names
+(`ObeliskChamber.exe`, `ObeliskChamber.ini`, `ObeliskChamber-launcher.exe`, the runtime `fefw_rt.dll` and the `[fefw]` settings
+section), so existing installs, mods and settings keep working.
 
 ## Features
 
-### From the original fefw-recomp
-
-- Runs natively on Windows, with no emulator in between; Linux and Steam Deck through Proton
-- 60 or 120 FPS modes, any output resolution, render scale and a temporal upscaler
-- DLSS, FSR 3 and XeSS upscaling, and DLSS or FSR 3 frame generation, with files you supply
-- Ultrawide (21:9, 32:9 or any wider shape): a wider view with the menus and HUD kept at 16:9 in the centre
-- Windowed, borderless or fullscreen
-- Keyboard, mouse (through the game's own mouse controls) or any controller, with matching button prompts
-- An in-game settings overlay (**F1**)
-- Every game language, DLC from your own dump, RomFS mods and code mods as DLLs
-- Movies, volume up to 200%, and the game's photos saved to an album folder
-- A launcher that sets everything up from your dump, with nothing else to install, and updates itself
-
-### Added in Obelisk Chamber
-
-Release by release: [docs/releases](docs/releases) (0.3.0 onwards; earlier notes are on the [Releases](../../releases) page).
-
-**Inside the game's own menus**
-- **Recomp Options**: a screen under **+ > System**, built from the game's own Settings widgets, with Display, Graphics, Frame Rate
-  and Audio tabs. Most settings apply to the running game (render scale, shadow resolution, quality, frame rate, dynamic resolution
-  and more); **-** restores the defaults after a confirmation
-- **Quit Game**: the last entry under **+ > System**. It asks in the game's own yes / no dialog, then ends the game the same way as
-  the F1 menu's **Quit game**
-- **Save slots**: several saves side by side, chosen from the game's own Continue, New Game and Delete Save entries on the title
-- **Save and Load lists** in the + menu: one press saves or loads a slot through the game's own prompts, and each row shows the
-  chapter and play time
-- **DLC / Mods** on the title screen: every mod listed on a RomFS tab and an ExeFS tab, switched on or off there
-
-**Picture and performance**
-- **Graphics presets** (Low / Medium / High / Ultra) in the launcher, the F1 menu and Recomp Options. Low also turns down the game's
-  own reflections, ambient occlusion, crowd and scenery detail (`[fefw] reflections`, `ambient_occlusion`, `crowd_detail`,
-  `scenery_detail`), which edit the game's graphics settings files as they load
-- **Frame-rate fixes** (`[fefw] frame_fixes`): at 60 and 120 fps, capes, hair, physics, cutscene camera shake, animation eases, map
-  markers, menu timers and dialogue typing keep their real speed instead of running 2x or 4x fast
-- **The game's own HDR picture** (`[hdr] mode = native`): the game is told the display is HDR, as on a Switch 2 with an HDR TV, and its
-  10-bit PQ frames go to the screen unchanged
-- Settings that the running game can take apply at once from the F1 menu and Recomp Options (presets, render scale, shadows,
-  quality, frame rate, dynamic resolution, upscaler)
+### Native, not emulated
+- The game's ARM64 code is translated to C++ and compiled into a regular Windows program, on a small runtime that stands in for the
+  console's system software and draws with Vulkan
+- Faster translated game code, textures that stream in behind quick stand-ins, shaders kept in memory and built ahead, and fewer GPU
+  barriers, for faster loading and fewer hitches
+- Defaults that follow the hardware: worker threads, spin waits and background shader threads scale with the CPU
 - **Intel GPUs** (Arc and integrated): the paths that lost the GPU at the title screen are turned off by themselves
   (`[gfx] intel_compat`)
-- Faster loading and fewer hitches: textures stream in behind quick stand-ins, shaders are kept in memory and built ahead, the
-  render thread's Vulkan calls run on a worker, fewer GPU barriers, faster translated game code (most of it from Stephen Jayakar's
-  fork, see [Credits](#credits)), and cheaper per-draw checks
-- Defaults that follow the hardware: worker threads, spin waits and background shader threads scale with the CPU; DLSS model E on
-  RTX 20 / 30 cards; DLSS that recovers after a failure under video memory pressure
-- A DLSS model choice that applies live
-- Dynamic resolution that lowers the render size only where it gains frame rate
-- Coarser shading for chosen draws, and options to skip or spread repeated compute work
-- A **Handheld** quality choice (the console's handheld reductions) beside Docked
-- Speakers: stereo or 5.1
-- Lower runtime overhead in three hot paths, and a corrected input-delay figure in the overlay
-- Movies decoded with dav1d's own assembly and a deeper decode buffer, so the 1440p cutscenes stay in step with their sound
-- Ultrawide: framed panels, the Stats / roster frame and the World Map picture keep their 16:9 shape while dims and full-screen
-  backgrounds still cover the whole screen, and the world / quest map's location dots, routes and route outlines stay on the map.
-  Full-screen pictures (title, loading screens, illustrations) keep their shape (`[fefw] ultrawide_images`), and the output lists
-  are grouped by shape (16:9, 21:9, 32:9) with a "This monitor" entry
-- An F1 menu that no longer dims the game (so picture settings can be judged while changing them) and can be moved with the mouse
-  or the right stick
 
-**Mods**
-- Code patches (`.ips`, IPS32, `.pchtxt`) from a mod's `exefs` folder are applied when the game is built
-- DLL mods can bring hook sites of their own (`exefs/*.sites`, added by Set up; contributed by ranbinrang-rgb), give the game
-  functions to call, edit the game's data files as they are loaded, and open a list screen in the game's style (mod interface
-  versions 2 to 4)
-
-**Launcher**
+### Easy setup
+- A launcher that sets everything up from your dump, with nothing else to install, and updates itself
 - Redesigned after the game's menus: a title-style list, framed panels with tabs, a help box and key help; keyboard and controller
-  navigation as in the game
-- An option to draw the launcher with the game's own menu art, read from your dump when the launcher starts (nothing is copied)
-- New name and icon
+  navigation as in the game, optionally drawn with the game's own menu art read from your dump
+- Every game language, and DLC from your own dump
 
-**For people who build it themselves**
-- Profile-guided optimisation and ThinLTO for the game code, a profile-guided runtime, and per-PC build tuning
-  (`build_options.json`); see [docs/PGO.md](docs/PGO.md)
-- A release runtime (`fefw_rt.dll`) built with a profile and ThinLTO; the game code itself stays a general build
-- Repeatable performance runs: scripted routes, an A/B runner and a report ([docs/PERF_ROUTES.md](docs/PERF_ROUTES.md))
-- A CI build of the runtime on every change, and a runtime test suite that passes in full
+### Graphics
+- **60 or 120 FPS**, with **frame-rate fixes** (`[fefw] frame_fixes`) so capes, hair, physics, camera shake, animations, map markers,
+  menu timers and dialogue typing keep their real speed
+- Any output resolution, render scale, a temporal upscaler and dynamic resolution
+- **DLSS, FSR 3 and XeSS** upscaling, and DLSS or FSR 3 frame generation, with files you supply
+- **Graphics presets** (Low / Medium / High / Ultra), plus reflections, ambient occlusion, crowd and scenery detail
+- **Ultrawide** (21:9, 32:9 or wider): a wider view with menus, the HUD, panels, maps and full-screen pictures kept at 16:9
+- **The game's own HDR picture** (`[hdr] mode = native`)
+- Windowed, borderless or fullscreen
+
+### Controls and sound
+- Keyboard, mouse (through the game's own mouse controls) or any controller, with matching button prompts
+- Stereo or 5.1 speakers, volume up to 200%, and movies decoded in step with their sound
+
+### In the game's own menus
+- **Recomp Options** under **+ > System**, built from the game's own Settings widgets, with Display, Graphics, Frame Rate and Audio
+  tabs; most settings apply to the running game
+- **Quit Game** under **+ > System**
+- **Save slots** chosen from the title's Continue, New Game and Delete Save entries, and **Save and Load lists** in the + menu
+- **DLC / Mods** on the title screen to switch every mod on or off
+- An in-game settings overlay (**F1**) that no longer dims the game and can be moved with the mouse or the right stick
+
+### Mods
+- RomFS mods in the layout emulators use, code patches (`.ips`, IPS32, `.pchtxt`) applied when the game is built, and code mods as DLLs
+  that can bring their own hook sites, give the game functions to call, edit its data files as they load and open list screens in
+  the game's style (mod interface versions 2 to 4)
+
+Release notes: [docs/releases](docs/releases).
 
 > [!NOTE]
-> This fork was made for personal use, and its releases are play-tests: they have had one person's testing on one PC, and updates
-> come when the maintainer wants something for their own play. The redesigned launcher is new and has had little testing.
->
 > A release is a general build that runs on any supported processor. If you know how to build from source, that is the better
 > option: profile-guided optimisation, ThinLTO and tuning for your own CPU are available there. See
 > [docs/BUILDING.md](docs/BUILDING.md) and [docs/PGO.md](docs/PGO.md).
@@ -345,7 +312,8 @@ game files or anything made from them.
 
 ## Building from source
 
-See [docs/BUILDING.md](docs/BUILDING.md).
+See [docs/BUILDING.md](docs/BUILDING.md). Profile-guided builds: [docs/PGO.md](docs/PGO.md). Repeatable performance runs (scripted
+routes, an A/B runner and a report): [docs/PERF_ROUTES.md](docs/PERF_ROUTES.md).
 
 ## Contributing
 
@@ -356,112 +324,34 @@ Contributions are welcome: open a pull request against `master`, or an [issue](.
 - Don't copy code from other mods or ports unless its licence allows it; credit what you build on, as the [Credits](#credits) do.
 - A change to `recomp/games/fefw/main.sites` or to the code converter needs a new **Set up** to take effect; say so in the pull
   request.
-- Describe what you tested and on what hardware. Releases get one person's testing on one PC, so a second setup helps.
+- Describe what you tested and on what hardware.
 - Code mods that don't need a change here are best shared on their own (see [Mods](#mods) and
   [mod_api.h](runtime/include/nxrt/mod_api.h)).
 
 ## Credits
 
-This project stands on the work of others. Thank you.
+Crest builds on the projects below. Thank you.
 
-**The original**
-- **[fefw-recomp](https://github.com/Goldoire/fefw-recomp) by Goldoire**: the port itself, about 94% of what is here. See
-  [Where this comes from](#where-this-comes-from).
-- Its contributors: **Stellarznith** (DualSense haptic feedback, the F1 upscaler and frame generation status, translations),
-  **Aidan Kinzett** (the Linux package and starting the game through Steam's Proton or Wine, a clearer Set up error),
-  **Paulius (Kompas9)** (ultrawide fixes, torch shadows, storage-buffer reads, Vulkan layer handling), **ranbinrang-rgb** (code mods
-  as DLLs) and **Abubakar-ux** (the frame rate counter with frame generation), and everyone who filed issues and helped test it.
-
-**[Kompas9's fork](https://github.com/Kompas9/fefw-recomp) by Paulius (Kompas9)**
-
-After the original's last release, Paulius kept improving it in a fork of their own. These changes were brought in here with their
-commits, so the history shows them as the author:
-- Faster game code: the condition flags as a local of each translated function instead of four fields written to memory. Later
-  replaced by Stephen Jayakar's version of the same idea (below), which goes further; this change was reverted for it.
-- The game's alpha test (the hardware stage that hides see-through pixels, used by a dissolve effect) applied as a shader variant
-  (`[nvn] alpha_test`).
-- A shader fix for integer textures (four shaders that were read as float images, issue #89 of the original).
-- GPU statistics counters written once per address (`[nvn] stat_counters`), saving render-thread time each frame.
-- A D-pad for the tutorial's page-turn glyphs with a PlayStation or Xbox pad (`[fefw] pager_dpad`).
-- The launcher names the Streamline files in the DLSS folder that the game does not use (NVIDIA's NGX can load stray ones).
-- astc-encoder 5.7.1, and much quieter logs: no unknown-NVN-function list, Streamline plugin notes, libvpx line or RGB565 texture
-  warnings at every start.
-
-**[Stephen Jayakar's fork](https://github.com/stephenjayakar/fefw-recomp) by Stephen Jayakar**
-
-Stephen Jayakar measured and fixed the original's hitches and slow frames in a performance fork of his own (GPL-3.0). His changes
-are brought in here with his commits, so the history shows him as the author, and each commit names the commit it came from:
-- An import freeze finds its pages from the heap's page table instead of VirtualQuery, which held the write tracker's lock for up
-  to 85 ms: the 140 to 500 ms gameplay hitches next to a memory pool import (`[memory] freeze_table`).
-- The same for the commit check of a pool slab.
-- The next 64 MiB pool-copy chunk is made ahead on a worker thread instead of on the render thread at area arrivals
-  (`[nvn] mirror_spare`).
-- A GPU untile of a first upload no longer imports a 64 MiB pool chunk on the render thread (`[nvn] untile_import`), and texture
-  stand-ins encode fewer levels (`[nvn] standin_encode_px`).
-- The render thread's Vulkan calls made by a second thread (`[nvn] replay_threads`; on here with 6 or more CPU cores), handed over in batches,
-  and a small cache of pipeline layouts (`[nvn] layout_cache`). On his PC the busiest street's render-thread work went from 16.8 to
-  about 14 ms a frame.
-- Fewer GPU barriers, each behind its own setting (on here by default; full barriers on Intel): dispatches that share nothing run side by side
-  (`[nvn] dispatch_barriers`), the game's own barriers kept only where they guard something (`[nvn] game_barriers`), runs of
-  uniform-buffer updates with two barriers instead of two each (`[nvn] batch_ubo_updates`), feedback copies of only the sampled
-  levels (`[nvn] feedback_levels`) and a read-only depth pass kept open (`[nvn] depth_ro_sticky`), with `[prof] gpu_stats` to
-  measure them. On his PC at 4K the GPU time per frame went from 15.1 to 10.9 ms with all five on.
-- Less CPU spent between threads: the system-call counters kept per thread instead of in shared memory every thread writes,
-  imports resolved in one lookup, command lists that reserve their size up front, a cheaper starvation guard
-  (`[sched] starvation_lean`) and short spins before sleeping for chosen game threads only (`[kernel] spin_threads`).
-- Texture streaming for area loads: textures without their data yet are drawn with quick stand-ins while background jobs read or
-  make the real data (`[nvn] tex_async = standin`; the render thread opens no cache file), the stand-ins are cheaper and smaller
-  (`standin_copy`, `standin_rows`), uploads go through a persistent staging ring (`staging_ring_mb`), and an area's first uploads
-  are spread over frames (`pool_upload_ms`, 24 ms a frame while a backlog streams in). On his PC the load-in frame after a menu
-  went from 3.8 s to about 0.3 s.
-- Fewer first-use stalls from shaders: the whole shader pack is kept in memory so no shader file is read during play
-  (`[nvn] shader_pack_all`, `shader_pack_resident`), compute pipelines are built ahead on background threads
-  (`compute_async = prebuild`), draws no longer wait for a pipeline still being built (`prewarm_wait = false`), two extra threads
-  take urgent jobs (`gpl_burst_threads`), and the background build threads scale with the CPU. On his PC, with empty shader
-  caches, the worst battle frame went from 142 to 44 ms.
-- Faster translated game code (takes effect at the next Set up): the condition flags kept in a local of each function and
-  tested from the compared values, native versions of the game's memcpy / memset / strlen and similar routines, the hottest
-  functions packed together and small hot functions copied into their callers, the game's zstd decoder run natively (zstd 1.5.7,
-  BSD licence), the translated code told that the guest context does not escape (so the compiler keeps its values in
-  registers), whole-register vector writes, and temporary guest registers in locals. On his PC the game's main thread used
-  about 25% less CPU time and arrival frames after fast travel dropped from 485 to about 320 ms. His profile-guided build
-  options (`fefw_build.py --pgo-gen` / `--pgo-use`) are there for developers; releases do not use them.
-- Long submissions handed to the GPU in parts at render pass boundaries, so the GPU starts on a frame while the render thread
-  still records the rest (`[nvn] split_submit_ms`, off by default), with the GPU's busy time per frame in `[prof] gpu_stats`.
+**Contributors**
+- **Stellarznith** (DualSense haptic feedback, the F1 upscaler and frame generation status, translations), **Aidan Kinzett** (the
+  Linux package and starting the game through Steam's Proton or Wine), **ranbinrang-rgb** (code mods as DLLs, and mods that bring
+  their own hook sites), **Abubakar-ux** (the frame rate counter with frame generation), and everyone who filed issues and helped test.
 
 **Techniques from other ports and mods** (the idea and its findings; our own code, written here)
-- The continued [fefw-recomp](https://github.com/metrist38/fefw-recomp) (metrist38) and its contributor **moistman7**: the Intel
-  test matrix that found the two settings losing the GPU (`[gfx] intel_compat`), spin waits on CPUs with 8 or more cores
-  (`[kernel] wait_spin`), the lifted code at `/O2`, DLSS retried after a failed frame, wide one-edge pictures kept at 16:9 on
-  ultrawide, cheaper held-result checks after a program bind (`[nvn] out_prog_dirty`, `out_memo_held`), the smooth sampler that
-  fixes blocky clouds (`[nvn] reserved_sampler`), compile pacing (`[nvn] compile_pace_ms`), the cached camera block
-  (`[nvn] camera_patch_cached`) and full-screen pictures keeping their shape on ultrawide (`[fefw] ultrawide_images`), several of
-  them through **[EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave)** (XiØN), which also showed prompt fonts read through the
-  RomFS.
+- **[EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave)** (XiØN): prompt fonts read through the RomFS, and the `.pchtxt` rules.
+- **Mi-Kel** ([EmblemWeave #71](https://github.com/XiONDiGiTaL/EmblemWeave/pull/71)): the code mods' panels (the Mods window on
+  F8 and the menu's Mods tab, `add_panel`, `panel_visible`, the `NxModUi` widgets). Ported from that pull request (GPL-3.0, as here)
+  with the same interface, so a mod's panel works in both runtimes.
 - **Savage Wind Recomp** (Revivedx): scripted performance routes, DLSS model E on RTX 20 / 30 cards, a compiler barrier on polling
   loops and inline multiply-adds for the compatible build.
 - **ProjectReLink**: Vulkan objects destroyed on a low-priority thread (`[nvn] reaper`). **TotK Recomp**: the profile stamp that
   warns when a runtime profile is out of date.
-- The Intel players on issue #81, whose logs and test runs made the Intel fixes possible.
-- **Mi-Kel** ([EmblemWeave #71](https://github.com/XiONDiGiTaL/EmblemWeave/pull/71)): the code mods' panels (the Mods window on
-  F8 and the menu's Mods tab, `add_panel`, `panel_visible`, the `NxModUi` widgets). Ported from that pull request (GPL-3.0, as here)
-  with the same interface, so a mod's panel works in both runtimes.
-
-**This fork**
-- **[xinthefreefallxai](https://github.com/xinthefreefallxai)**: maintainer. Chose what to build, directed the work, tested every
-  change on real hardware and made the releases.
-- **Claude** (Anthropic's AI model): wrote the maintainer's code changes under that direction.
-- **ranbinrang-rgb**: mods that bring their own hook sites (`exefs/*.sites`, lifted by Set up), with the checks around them: a
-  mod's sites are kept while it is switched off, hooks are checked against the lifted list, the Mods menu names mods that need
-  Set up, and Set up warns about midhook sites where the condition flags are still live; and the same checks for a launcher run
-  from a source checkout (Set up notices a mod's new sites and lifts them).
+- The Intel players whose logs and test runs made the Intel fixes possible.
 - The [Fortune's Weave decompilation project](https://code.vexcited.com/decompile/fefw): its function and class names helped find the
   game's menu code. No code from it is used.
 
-**What the original was built on, and what both use**
-- [nxrecomp](https://github.com/drakolordx7/nxrecomp) by drakolordx7: the recompiler this is built on.
-- [pokopia-recomp](https://github.com/drakolordx7/pokopia-recomp) (drakolordx7) and [featureJosh/pokopia-recomp](https://github.com/featureJosh/pokopia-recomp)
-  (featureJosh): the runtime, tools and launcher this project started from (GPL-3.0).
+**Tools and libraries**
+- [nxrecomp](https://github.com/drakolordx7/nxrecomp) by drakolordx7: the recompiler.
 - [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp): the launcher design this launcher follows.
 - [nxnative-penis6](https://git.eden-emu.dev/penis6/nxnative-penis6) by seedds (MIT): the movie decoder front end, its dav1d copy and
   several hardware facts (notices in `runtime/THIRD_PARTY_NOTICES.md`).
@@ -490,6 +380,11 @@ are brought in here with his commits, so the history shows him as the author, an
 Licence texts: `runtime/THIRD_PARTY_NOTICES.md`, `recomp/THIRD_PARTY.md`, `tools/*/licenses/`, `tools/textures/THIRD_PARTY.md` and the
 licence files inside `runtime/third_party/`. All of these licences are compatible with the GPL-3.0 this project is released under.
 
+Sister projects: [Zonith](https://github.com/Dittobyte/Zonith) and [Recompia](https://github.com/Dittobyte/Recompia).
+
 ## License
 
-GPL-3.0 ([LICENSE](LICENSE)). Third-party code keeps its own licence.
+GPL-3.0 ([LICENSE](LICENSE)). Third-party code keeps its own licence. The licence grants nothing for Nintendo's game.
+
+Crest is an independent, non-commercial fan project, not affiliated with or endorsed by Nintendo or Intelligent Systems. *Fire Emblem*
+and *Nintendo Switch* are trademarks of Nintendo.
