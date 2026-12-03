@@ -14,6 +14,7 @@
 #include <mutex>
 #include <vector>
 
+#include "nvn_cmdlist_pool.h"
 #include "nvn_core.h"
 
 #include <atomic>
@@ -157,7 +158,10 @@ class CmdList : public Obj {
 public:
     static constexpr Kind kKind = Kind::CmdList;
     CmdList() : Obj(kKind) {}
-    ~CmdList() override { if (counted_capacity) cmdlist_capacity_add(-counted_capacity); }
+    ~CmdList() override {
+        if (counted_capacity) cmdlist_capacity_add(-counted_capacity);
+        cmdlist_pool_give(bytes, held);   // [nvn] cmdlist_reuse (technique from Zonith): keeps the storage; off: does nothing
+    }
     int64_t counted_capacity = 0;          // what this list added to the gauge at EndRecording
     std::vector<uint8_t> bytes;
     std::vector<Ref<Obj>> held;           // objects the payloads point to

@@ -366,6 +366,8 @@ void nvnCommandBufferBeginRecording(NVNcommandBuffer* c) {
     std::lock_guard<CmdLock> lk(cb->lock);
     cb->rec = Ref<CmdList>(new CmdList());
     cb->rec->meter = cb;
+    // [nvn] cmdlist_reuse (technique from Zonith: reuse command recording buffers): storage of a freed list; off: does nothing
+    cmdlist_pool_take(cb->rec->bytes, cb->rec->held, cb->bytes_hint ? cb->bytes_hint + cb->bytes_hint / 8 : 0);
     if (cb->bytes_hint) cb->rec->bytes.reserve(cb->bytes_hint + cb->bytes_hint / 8);
     if (cb->held_hint) cb->rec->held.reserve(cb->held_hint + cb->held_hint / 8);
     cb->recording = true;
