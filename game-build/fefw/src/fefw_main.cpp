@@ -319,7 +319,7 @@ void adopt_old_ini(const char* new_name) {
     char buf[4096];
     for (size_t n; (n = std::fread(buf, 1, sizeof buf, in)) > 0;) text.append(buf, n);
     std::fclose(in);
-    for (size_t at = 0; (at = text.find("fefw.log", at)) != std::string::npos; at += 18) text.replace(at, 8, "Crest.log");
+    for (size_t at = 0; (at = text.find("fefw.log", at)) != std::string::npos; at += sizeof("Crest.log") - 1) text.replace(at, 8, "Crest.log");
     if (FILE* out = std::fopen(new_name, "wb")) {
         std::fwrite(text.data(), 1, text.size(), out);
         std::fclose(out);

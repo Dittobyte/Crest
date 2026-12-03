@@ -6,7 +6,7 @@
 
 --cpu picks the build for the processor (CPU_VARIANTS): fma (FMA3 + AVX, the default and faster one) or compat (no FMA3: Sandy
 Bridge, Ivy Bridge, Xeon E5 v1/v2, AMD Bulldozer, ...; issue 33). auto (the default; the launcher passes the one it detected) asks the
-bundled Zig what this processor has. The variant is part of the build stamp, so an Crest.exe built for the other one is rebuilt.
+bundled Zig what this processor has. The variant is part of the build stamp, so a Crest.exe built for the other one is rebuilt.
 
 The package ships no game code. This script
   1. verifies the dump's ExeFS against dump_hashes.json (the supported build: sha256 of every module + main's build ID) and writes
@@ -98,7 +98,7 @@ CXXFLAGS_COMMON = ['-std=c++20', '-O1', '-g0', '-fomit-frame-pointer', '-w', '-f
 
 
 # ---- build tuning (<game>/build_options.json) -------------------------------------------------------------------------------
-# Optional, for an Crest.exe built for one PC. With no file (or an empty one) the build is the release's, stamp unchanged. Keys:
+# Optional, for a Crest.exe built for one PC. With no file (or an empty one) the build is the release's, stamp unchanged. Keys:
 #   "cpu":         "native" (the processor Set up runs on, as the bundled Zig names it, e.g. raptorlake), an LLVM CPU name
 #                  ("raptorlake", "alderlake", "znver4", "x86_64_v3", ...) or "" (the variant's -mcpu). cx16 and popcnt are always
 #                  added. A Crest.exe built this way may not start on an older processor: build it on the PC that plays.
@@ -271,7 +271,7 @@ SHADER_TRANSLATOR_VERSION = 4
 
 def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
     """The part of the build stamp this package decides: a release that changes any of it rebuilds Crest.exe. The processor
-    variant is in it as well, so an Crest.exe built for the other one is rebuilt (the lift is kept: see main). The exefs patches of
+    variant is in it as well, so a Crest.exe built for the other one is rebuilt (the lift is kept: see main). The exefs patches of
     the installed mods (exefs_patch_stamp) and their hook sites (mod_sites_stamp) are in it only when there are any, so a build without
     them keeps its old stamp."""
     stamp = {'lifter': tree_hash(RECOMP, LIFTER), 'sites': tree_hash(RECOMP, [SITES]), 'sdk': tree_hash(SDK, SDK_FILES),
