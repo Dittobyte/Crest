@@ -222,6 +222,29 @@ void region_update(uintptr_t base, uintptr_t end, DWORD state, DWORD protect) {
     region_coalesce(first, end);
 }
 
+// A failed mprotect can leave earlier VMAs changed. Publish the effective permissions for the changed prefix.
+bool region_protect(uintptr_t base, uintptr_t end, DWORD state, DWORD protect) {
+    if (::mprotect(reinterpret_cast<void*>(base), end - base, prot_of(protect)) == 0) {
+        region_update(base, end, state, protect);
+        return true;
+    }
+    const int error = errno;
+    for (uintptr_t a = base; a < end;) {
+        uintptr_t vma_base, vma_end;
+        const DWORD host = nx_os_vm_protection(a, vma_base, vma_end);
+        if (!host) break;
+        const Region& r = g_regions[static_cast<size_t>(region_find(a))];
+        const uintptr_t next = std::min({end, vma_end, r.base + r.size});
+        // A reserve already has no access. A failed commit to PAGE_NOACCESS has not made it accessible and need
+        // not change its logical state. For other protections record every reserve that became accessible.
+        if (prot_of(host) == prot_of(protect) && (r.state != MEM_RESERVE || prot_of(protect) != PROT_NONE))
+            region_update(a, next, state, protect);
+        a = next;
+    }
+    nxos_set_error_from_errno(error);
+    return false;
+}
+
 // ---- the free/occupied question for a fixed reservation -----------------------------------------------------------
 // Reserve [base, base+size) without replacing any existing mapping.
 bool reserve_exact(uintptr_t base, uintptr_t size) {
@@ -333,12 +356,6 @@ LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect) {
             SetLastError(ERROR_ACCESS_DENIED);
             return nullptr;
         }
-        // A section page may already be committed but protected after heap_decommit. Restore access in this view.
-        if (::mprotect(reinterpret_cast<void*>(want), bytes, prot_of(protect)) != 0) {
-            nxos_set_error_from_errno(errno);
-            return nullptr;
-        }
-        region_update(want, end, MEM_COMMIT, protect);
         // Committing through an alias also commits the corresponding reserved pages in the primary view. Already
         // committed pages keep their per-view protection, including no-access pages from heap_decommit.
         if (r.section && r.section->reserved_view && region_alloc(r) != r.section->reserved_view) {
@@ -348,15 +365,13 @@ LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect) {
                 const Region& peer = g_regions[static_cast<size_t>(region_find(a))];
                 const uintptr_t next = std::min(stop, peer.base + peer.size);
                 if (peer.state == MEM_RESERVE) {
-                    if (::mprotect(reinterpret_cast<void*>(a), next - a, prot_of(peer.alloc_protect)) != 0) {
-                        nxos_set_error_from_errno(errno);
-                        return nullptr;
-                    }
-                    region_update(a, next, MEM_COMMIT, peer.alloc_protect);
+                    if (!region_protect(a, next, MEM_COMMIT, peer.alloc_protect)) return nullptr;
                 }
                 a = next;
             }
         }
+        // A section page may already be committed but protected after heap_decommit. Restore access in this view.
+        if (!region_protect(want, end, MEM_COMMIT, protect)) return nullptr;
         return reinterpret_cast<LPVOID>(want);
     }
 
@@ -444,11 +459,7 @@ BOOL VirtualProtect(LPVOID addr, SIZE_T size, DWORD protect, PDWORD old_protect)
         return FALSE;
     }
     const DWORD old = old_protect ? effective_protect(r.protect, nx_os_ww_protection(a)) : 0;
-    if (::mprotect(reinterpret_cast<void*>(a), end - a, prot_of(protect)) != 0) {
-        nxos_set_error_from_errno(errno);
-        return FALSE;
-    }
-    region_update(a, end, MEM_COMMIT, protect);
+    if (!region_protect(a, end, MEM_COMMIT, protect)) return FALSE;
     if (old_protect) *old_protect = old;
     return TRUE;
 }

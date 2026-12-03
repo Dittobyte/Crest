@@ -116,6 +116,7 @@ std::shared_ptr<Service> make_csrng() {
             }
 #if !defined(_WIN32)
             const mem::ww::OsWriteScope write(buf_mut(b), b.size);
+            if (!write.ready()) return kNotSupported;
 #endif
             while (off < b.size) {
 #if defined(_WIN32)

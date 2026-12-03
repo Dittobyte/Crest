@@ -5,11 +5,9 @@
 #include "nx_os_crest.h"
 
 #include <cerrno>
-#include <cstdio>
-#include <cstring>
 #include <fcntl.h>
 #include <linux/fs.h>
-#include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace nxos {
@@ -24,44 +22,62 @@ uint32_t protection(bool r, bool w, bool x) {
     return w ? PAGE_READWRITE : r ? PAGE_READONLY : PAGE_NOACCESS;
 }
 
-uint32_t maps_protection(FILE* maps, uintptr_t addr, uintptr_t& base, uintptr_t& end) {
-    char line[256];
-    while (std::fgets(line, sizeof line, maps)) {
-        unsigned long lo, hi;
-        char r, w, x;
-        if (std::sscanf(line, "%lx-%lx %c%c%c", &lo, &hi, &r, &w, &x) == 5) {
+// Keep a descriptor available for fault recovery and queries after a failed VM operation.
+const pid_t g_maps_pid = getpid();
+const int g_maps_fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+
+uintptr_t hex(const char*& p) {
+    uintptr_t n = 0;
+    for (; (*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'); ++p)
+        n = n * 16 + (*p <= '9' ? *p - '0' : *p - 'a' + 10);
+    return n;
+}
+
+uint32_t maps_protection(int fd, uintptr_t addr, uintptr_t& base, uintptr_t& end) {
+    // Older kernels expose the same VMA bounds as text. Use a private offset so concurrent fault handlers do not share a cursor.
+    char header[40], buf[4096];
+    size_t used = 0;
+    off_t offset = 0;
+    for (;;) {
+        const long n = syscall(SYS_pread64, fd, buf, sizeof buf, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0) end = UINTPTR_MAX;
+            return 0;
+        }
+        offset += n;
+        for (long i = 0; i < n; ++i) {
+            if (buf[i] != '\n') {
+                if (used < sizeof header - 1) header[used++] = buf[i];
+                continue;
+            }
+            header[used] = '\0';
+            const char* p = header;
+            const uintptr_t lo = hex(p);
             if (addr < lo) {
                 end = lo;
                 return 0;
             }
+            if (*p++ != '-') return 0;
+            const uintptr_t hi = hex(p);
             if (addr < hi) {
+                if (*p++ != ' ' || header + used - p < 3) return 0;
                 base = lo;
                 end = hi;
-                return protection(r == 'r', w == 'w', x == 'x');
+                return protection(p[0] == 'r', p[1] == 'w', p[2] == 'x');
             }
-        }
-        // Skip any remainder of a long pathname before reading another VMA header.
-        if (!std::strchr(line, '\n')) {
-            int c;
-            do { c = std::fgetc(maps); } while (c != EOF && c != '\n');
+            used = 0;
         }
     }
-    if (std::feof(maps)) end = UINTPTR_MAX;
-    return 0;
 }
 
-}  // namespace
-
-uint32_t nx_os_vm_protection(uintptr_t addr, uintptr_t& base, uintptr_t& end) {
-    const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
+uint32_t vm_protection(int fd, uintptr_t addr, uintptr_t& base, uintptr_t& end) {
 #ifdef PROCMAP_QUERY
     procmap_query query{};
     query.size = sizeof query;
     query.query_addr = addr;
     query.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
-    if (::ioctl(fd, PROCMAP_QUERY, &query) == 0) {
-        ::close(fd);
+    if (syscall(SYS_ioctl, fd, PROCMAP_QUERY, &query) == 0) {
         if (addr < query.vma_start) {
             end = query.vma_start;
             return 0;
@@ -72,19 +88,23 @@ uint32_t nx_os_vm_protection(uintptr_t addr, uintptr_t& base, uintptr_t& end) {
                           query.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE);
     }
     if (errno == ENOENT) {
-        ::close(fd);
         end = UINTPTR_MAX;
         return 0;
     }
 #endif
-    // Older kernels expose the same VMA bounds and permissions as text.
-    FILE* maps = ::fdopen(fd, "r");
-    if (!maps) {
-        ::close(fd);
-        return 0;
-    }
-    const uint32_t result = maps_protection(maps, addr, base, end);
-    std::fclose(maps);
+    return maps_protection(fd, addr, base, end);
+}
+
+}  // namespace
+
+uint32_t nx_os_vm_protection(uintptr_t addr, uintptr_t& base, uintptr_t& end) {
+    base = end = 0;
+    // A maps fd opened before fork describes the parent's memory, not the child's.
+    if (g_maps_fd >= 0 && syscall(SYS_getpid) == g_maps_pid) return vm_protection(g_maps_fd, addr, base, end);
+    const int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0));
+    if (fd < 0) return 0;
+    const uint32_t result = vm_protection(fd, addr, base, end);
+    syscall(SYS_close, fd);
     return result;
 }
 

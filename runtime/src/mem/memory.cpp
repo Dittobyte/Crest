@@ -176,6 +176,49 @@ void oom_ok_locked() {               // a later commit worked: whatever ends the
 }
 
 
+#if !defined(_WIN32)
+enum class HeapChange { Protect, Commit, Decommit };
+
+DWORD heap_host_access(DWORD access) {
+    // The guest's execute permission never makes the host mapping executable.
+    if (access == PAGE_EXECUTE_READ) return PAGE_READONLY;
+    if (access == PAGE_EXECUTE_READWRITE) return PAGE_READWRITE;
+    return access;
+}
+
+uint8_t heap_access_class(DWORD access) {
+    return access == PAGE_NOACCESS ? 1 : access == PAGE_READWRITE ? 3 : 2;
+}
+
+// Reconcile just the pages that reached the requested protection. No shim lock or allocation in the fault path.
+void sync_failed_heap_change(uint64_t first, uint64_t end, DWORD access, HeapChange change) {
+    access = heap_host_access(access);
+    for (uint64_t p = first; p < end;) {
+        const uint64_t a = kHeapBase + p * kPage;
+        uintptr_t vma_end = 0;
+        const DWORD host = nx_os_ww_protection(a, &vma_end);
+        if (!host) break;
+        const uint64_t next = std::min<uint64_t>(end, (vma_end - kHeapBase) / kPage);
+        if (host == access) {
+            for (; p < next; ++p) {
+                const bool was_lazy = g_heap_cls[p] == kLazy;
+                g_heap_cls[p] = heap_access_class(access);
+                if (change == HeapChange::Commit && !bit_test(p)) {
+                    bit_set(p);
+                    g_committed += kPage;
+                    if (was_lazy) g_lazy_bytes.fetch_add(kPage, std::memory_order_relaxed);
+                } else if (change == HeapChange::Decommit && bit_test(p)) {
+                    bit_clear(p);
+                    g_committed -= kPage;
+                }
+            }
+        }
+        p = next;
+    }
+    g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
+}
+#endif
+
 // Commits the kLazy pages in [p0, p1) (page numbers of the section; g_heap_mu held). False if one could not be committed.
 #if defined(_WIN32)
 bool lazy_commit_locked(uint64_t p0, uint64_t p1) {
@@ -191,8 +234,10 @@ bool lazy_commit_locked(uint64_t p0, uint64_t p1, bool in_handler = false) {
 #if !defined(_WIN32)
         if (in_handler) {
             // The shim already recorded the commit before arming first touch. Only the kernel protection changes here.
-            if (!nx_os_ww_protect(reinterpret_cast<void*>(kHeapBase + p * kPage), (q - p) * kPage, PAGE_READWRITE))
+            if (!nx_os_ww_protect(reinterpret_cast<void*>(kHeapBase + p * kPage), (q - p) * kPage, PAGE_READWRITE)) {
+                sync_failed_heap_change(p, q, PAGE_READWRITE, HeapChange::Commit);
                 return false;
+            }
         } else
 #endif
         if (!VirtualAlloc(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>((q - p) * kPage), MEM_COMMIT, PAGE_READWRITE)) {
@@ -200,6 +245,9 @@ bool lazy_commit_locked(uint64_t p0, uint64_t p1, bool in_handler = false) {
             NXLOG_E(kTag, "lazy commit [%llx, +%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(p * kPage),
                     static_cast<unsigned long long>((q - p) * kPage), static_cast<unsigned long>(e));
             oom_failed_locked(e);
+#if !defined(_WIN32)
+            sync_failed_heap_change(p, q, PAGE_READWRITE, HeapChange::Commit);
+#endif
             return false;
         }
 #if !defined(_WIN32)
@@ -243,7 +291,11 @@ bool lazy_try(uint64_t a) {
         return true;
     }
     if (g_heap_cls[p] != kLazy) return false;   // a real fault (or the write tracker's): not ours
+#if defined(_WIN32)
     if (!lazy_commit_granules_locked(p, p + 1)) return false;
+#else
+    if (!lazy_commit_granules_locked(p, p + 1) && g_heap_cls[p] != 3) return false;
+#endif
     g_lazy_faults.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -363,6 +415,9 @@ void shutdown() {
         }
         g_aliases.clear();
         g_alias_used.clear();
+#if !defined(_WIN32)
+        if (g_heap_size) ww::reset_import_thaws();
+#endif
         if (g_heap_size && !g_section) {
             VirtualFree(reinterpret_cast<void*>(kHeapBase), 0, MEM_RELEASE);   // the private heap (heap_create)
         } else if (g_heap_size) {
@@ -458,7 +513,12 @@ bool commit(uint64_t addr, uint64_t size, Prot p) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
+#if defined(_WIN32)
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // the write tracker keeps out of the range while it changes
+#else
+    const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start, /*touch_lazy=*/false);   // the write tracker keeps out of the range while it changes
+    if (!wws.ready()) return false;
+#endif
     if (!VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_COMMIT, protect_of(p))) {
         DWORD e = GetLastError();
         NXLOG_E(kTag, "commit %llx (+%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(start),
@@ -472,7 +532,12 @@ bool decommit(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
+#if defined(_WIN32)
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);
+#else
+    const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start, /*touch_lazy=*/false);
+    if (!wws.ready()) return false;
+#endif
     if (!VirtualFree(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_DECOMMIT)) {
         DWORD e = GetLastError();
         NXLOG_E(kTag, "decommit %llx (+%llx): VirtualFree failed, error %lu", static_cast<unsigned long long>(start),
@@ -487,7 +552,12 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
     const DWORD np = protect_of(p);
+#if defined(_WIN32)
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // pages the write tracker armed get this protection, not its own
+#else
+    const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start, /*touch_lazy=*/false);   // pages the write tracker armed get this protection, not its own
+    if (!wws.ready()) return false;
+#endif
     {   // heap: the page table says whether every page is committed, so one VirtualProtect does it (no VirtualQuery over the view)
         std::lock_guard hk(g_heap_mu);
         if (in_heap_view(start, end)) {
@@ -497,11 +567,20 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
             if (all) all = lazy_commit_locked(p0, p1);   // VirtualProtect refuses uncommitted pages
             DWORD old = 0;
             if (all && VirtualProtect(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), np, &old)) {
+#if defined(_WIN32)
                 std::fill(g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p0), g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p1),
                           np == PAGE_NOACCESS ? uint8_t{1} : np == PAGE_READWRITE ? uint8_t{3} : uint8_t{2});
+#else
+                std::fill(g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p0), g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p1),
+                          heap_access_class(heap_host_access(np)));
+#endif
                 g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
                 return true;
             }
+#if !defined(_WIN32)
+            if (all) sync_failed_heap_change(p0, p1, np, HeapChange::Protect);
+            return false;
+#endif
         }
     }
     // Pass 1: every page must be committed, so a failure never leaves the range half changed.
@@ -752,7 +831,12 @@ bool heap_commit(uint64_t offset, uint64_t size) {
             }
         }
     }
+#if defined(_WIN32)
     const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start);   // MEM_COMMIT makes committed pages read-write again
+#else
+    const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start, /*touch_lazy=*/false);   // MEM_COMMIT makes committed pages read-write again
+    if (!wws.ready()) return false;
+#endif
     std::unique_lock lk(g_heap_mu);
     if (!g_heap_size || end > g_heap_size) return false;   // the heap went away meanwhile
     // The game sets a heap of about 11 GB at boot and all of it is committed here. When the system's commit charge is near its limit (just after
@@ -765,6 +849,9 @@ bool heap_commit(uint64_t offset, uint64_t size) {
         if (attempt == 1)
             NXLOG_W(kTag, "heap_commit [%llx, +%llx): the system is out of commit (error %lu); waiting up to 10 s for the page file to grow",
                     static_cast<unsigned long long>(start), static_cast<unsigned long long>(end - start), static_cast<unsigned long>(e));
+#if !defined(_WIN32)
+        sync_failed_heap_change(start / kPage, end / kPage, PAGE_READWRITE, HeapChange::Commit);
+#endif
         lk.unlock();
         Sleep(250);
         lk.lock();
@@ -778,6 +865,9 @@ bool heap_commit(uint64_t offset, uint64_t size) {
                 static_cast<unsigned long long>(start), static_cast<unsigned long long>(end - start),
                 static_cast<unsigned long>(e));
         oom_failed_locked(e);
+#if !defined(_WIN32)
+        sync_failed_heap_change(start / kPage, end / kPage, PAGE_READWRITE, HeapChange::Commit);
+#endif
         return false;
     }
     oom_ok_locked();
@@ -804,7 +894,12 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
         }
     }
     // the write tracker's scope before g_heap_mu, as in heap_commit (lock order)
+#if defined(_WIN32)
     const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + (offset & ~(kPage - 1))), align_up(offset + size, kPage) - (offset & ~(kPage - 1)));
+#else
+    const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + (offset & ~(kPage - 1))), align_up(offset + size, kPage) - (offset & ~(kPage - 1)), /*touch_lazy=*/false);
+    if (!wws.ready()) return false;
+#endif
     std::lock_guard lk(g_heap_mu);
     if (!g_heap_size || offset > g_heap_size || size > g_heap_size - offset) return false;   // the heap changed meanwhile
     // VirtualFree(MEM_DECOMMIT) is refused on pages of a section view (ERROR_INVALID_PARAMETER), so the pages are made
@@ -839,6 +934,9 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
             NXLOG_E(kTag, "heap_decommit [%llx, +%llx): VirtualProtect failed, error %lu",
                     static_cast<unsigned long long>(p * kPage), static_cast<unsigned long long>((run - p) * kPage),
                     static_cast<unsigned long>(e));
+#if !defined(_WIN32)
+            sync_failed_heap_change(p, run, PAGE_NOACCESS, HeapChange::Decommit);
+#endif
             return false;
         }
         for (uint64_t q = p; q < run; q++) {
@@ -930,7 +1028,13 @@ bool heap_touch(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     std::lock_guard lk(g_heap_mu);
+#if defined(_WIN32)
     if (!in_heap_view(start, end)) return true;
+#else
+    start = std::max(start, kHeapBase);
+    end = std::min(end, kHeapBase + g_heap_size);
+    if (start >= end) return true;
+#endif
     return lazy_commit_locked((start - kHeapBase) / kPage, (end - kHeapBase) / kPage);
 }
 

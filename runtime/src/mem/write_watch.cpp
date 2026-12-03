@@ -241,6 +241,46 @@ bool committed_run(uint64_t addr, uint64_t limit, uint64_t& end, DWORD& protecti
 // Region pointers. Retry only if the *current* protection permits the access;
 // foreign read-only/no-access/decommitted pages still pass to the crash handler.
 std::atomic<uint64_t> g_retired[kHeapMax / kPage / 64]{};
+#if !defined(_WIN32)
+// If a thaw fails, its pages still belong to write-watch after the import slot goes away.
+constexpr uint64_t kHeapPages = kHeapMax / kPage;
+std::atomic<uint64_t> g_thaw[kHeapPages / 64]{};
+
+bool thaw_run(uint64_t a, uint64_t end) {
+    // Caller holds g_transitions exclusive. A successful restore retires the pages before the slot is cleared.
+    const uint64_t first = (a - kHeapBase) / kPage, count = (end - a) / kPage;
+    set_bits(g_retired, first, count, true);
+    if (nx_os_ww_protect(reinterpret_cast<void*>(a), end - a, PAGE_READWRITE)) {
+        set_bits(g_thaw, first, count, false);
+        return true;
+    }
+    set_bits(g_thaw, first, count, true);
+    bool ok = true;
+    for (; a < end;) {
+        uintptr_t vma_end = 0;
+        const DWORD pr = nx_os_ww_protection(a, &vma_end);
+        if (!pr) return false;
+        const uint64_t next = std::min<uint64_t>(end, vma_end);
+        if (pr == PAGE_READWRITE)
+            set_bits(g_thaw, (a - kHeapBase) / kPage, (next - a) / kPage, false);
+        else
+            ok = false;
+        a = next;
+    }
+    return ok;
+}
+
+// Retry the whole pending run, not just the faulting page. That can restore access without making a new VMA.
+bool retry_thaw(uint64_t page) {
+    if (!test(g_thaw, page)) return true;
+    uint64_t first = page, end = page + 1;
+    while (first && test(g_thaw, first - 1)) --first;
+    while (end < kHeapPages && test(g_thaw, end)) ++end;
+    thaw_run(kHeapBase + first * kPage, kHeapBase + end * kPage);
+    return !test(g_thaw, page);
+}
+#endif
+
 bool retired_retry(uint64_t addr, ULONG_PTR kind) {
     if (addr < kHeapBase || addr - kHeapBase >= kHeapMax || !test(g_retired, (addr - kHeapBase) / kPage)) return false;
     const DWORD pr = page_protect(addr);
@@ -522,6 +562,17 @@ wait_for_import:
         }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+#if !defined(_WIN32)
+    if (kind == 1 && test(g_thaw, (addr - kHeapBase) / kPage)) {
+        AcquireSRWLockExclusive(&g_transitions);
+        const bool frozen = freeze_overlaps(addr, addr + 1);
+        const bool ok = !frozen && retry_thaw((addr - kHeapBase) / kPage);
+        const DWORD pr = ok ? page_protect(addr) : 0;
+        ReleaseSRWLockExclusive(&g_transitions);
+        if (frozen) goto wait_for_import;
+        if (pr == PAGE_READWRITE) return EXCEPTION_CONTINUE_EXECUTION;
+    }
+#endif
 retry:
     const uint64_t generation = g_generation.load(std::memory_order_seq_cst);
     nxrt::HitchTimer ht(nxrt::kHpFaults);      // the hitch line: time in this handler (a wait for arm's exclusive lock included)
@@ -1054,10 +1105,36 @@ void os_slot_release(int slot) {
     g_os[slot].hi.store(0, std::memory_order_seq_cst);
     g_os[slot].lo.store(0, std::memory_order_seq_cst);
 }
+#if !defined(_WIN32)
+bool disarm_for_os_write(const void* p, uint64_t n) {
+    bool ok = true;
+    for_regions<true>(reinterpret_cast<uint64_t>(p), n, [&](Region* r, uint64_t first, uint64_t count) {
+        // Wait for competing releases before checking their ownership bits. A failed release still owns the page.
+        unguard_locked(r, first, count);
+        for (uint64_t q = first; q < first + count; ++q) {
+            if (test(r->guard.get(), q)) ok = false;
+            else if (test(r->prot.get(), q) && !release_page(r, q)) ok = false;
+        }
+    });
+    return ok;
+}
+#endif
+
 }  // namespace
 
+#if defined(_WIN32)
 OsWriteScope::OsWriteScope(const void* p, uint64_t n) {
+#else
+OsWriteScope::OsWriteScope(const void* p, uint64_t n, bool touch_lazy) {
+#endif
     if (!n) return;
+#if !defined(_WIN32)
+    const uint64_t addr = reinterpret_cast<uint64_t>(p);
+    if (n > UINT64_MAX - addr || addr + n > UINT64_MAX - (kPage - 1)) {
+        ready_ = false;
+        return;
+    }
+#endif
     const uint64_t lo = reinterpret_cast<uint64_t>(p) & ~(kPage - 1), hi = (reinterpret_cast<uint64_t>(p) + n + kPage - 1) & ~(kPage - 1);
     for (int i = 0;; ++i) {      // the operating system's write would fail on a page an import froze: wait for the import
         {
@@ -1069,7 +1146,19 @@ OsWriteScope::OsWriteScope(const void* p, uint64_t n) {
         }
         Sleep(i < 1000 ? 0 : 1);
     }
+#if !defined(_WIN32)
+    const uint64_t a = std::max(lo, kHeapBase), e = std::min(hi, kHeapBase + kHeapMax);
+    if (a < e && any_set(g_thaw, (a - kHeapBase) / kPage, (e - a) / kPage)) {
+        AcquireSRWLockExclusive(&g_transitions);
+        for (uint64_t q = a; ready_ && q < e; q += kPage) ready_ = retry_thaw((q - kHeapBase) / kPage);
+        ReleaseSRWLockExclusive(&g_transitions);
+    }
+    // A kernel write returns EFAULT instead of invoking the guest's first-touch handler.
+    if (ready_ && touch_lazy) ready_ = heap_touch(addr, n);
+    if (ready_) ready_ = disarm_for_os_write(p, n);
+#else
     before_os_write(p, n);
+#endif
 }
 
 ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
@@ -1115,6 +1204,14 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
     const int table = use_table ? heap_rw_pages(lo, hi - lo) : -1;
     // Exclusive against arm() and region destruction: the read-write runs found here are ours until the destructor gives them back.
     AcquireSRWLockExclusive(&g_transitions);
+#if !defined(_WIN32)
+    ready_ = !any_set(g_thaw, (lo - kHeapBase) / kPage, (hi - lo) / kPage);
+    auto freeze_run = [&](uint64_t a, uint64_t end) {
+        // Remember the entire originally writable run even on failure. Thawing it also covers a changed prefix.
+        runs_.emplace_back(a, end);
+        ready_ = nx_os_ww_protect(reinterpret_cast<void*>(a), end - a, PAGE_READONLY);
+    };
+#endif
     bool done = false;
     if (table == 1 && heap_epoch() == epoch) {
         bool other = false;
@@ -1136,7 +1233,11 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
                     }
             }
             g_busy.fetch_sub(1, std::memory_order_seq_cst);
+#if defined(_WIN32)
             for (uint64_t q = 0; q < np;) {
+#else
+            for (uint64_t q = 0; ready_ && q < np;) {
+#endif
                 while (q < np && (ours[q >> 6] >> (q & 63) & 1)) ++q;
                 const uint64_t s = q;
                 while (q < np && !(ours[q >> 6] >> (q & 63) & 1)) ++q;
@@ -1148,7 +1249,7 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
 #if defined(_WIN32)
                     if (VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(e - a), PAGE_READONLY, &was)) runs_.emplace_back(a, e);
 #else
-                    if (nx_os_ww_protect(reinterpret_cast<void*>(a), e - a, PAGE_READONLY)) runs_.emplace_back(a, e);
+                    freeze_run(a, e);
 #endif
                 }
             }
@@ -1156,7 +1257,11 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
             g_freeze_table_hits.fetch_add(1, std::memory_order_relaxed);
         }
     }
+#if defined(_WIN32)
     for (uint64_t a = lo; !done && a < hi;) {
+#else
+    for (uint64_t a = lo; ready_ && !done && a < hi;) {
+#endif
 #if defined(_WIN32)
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof mbi) != sizeof mbi) break;
@@ -1168,9 +1273,11 @@ ImportFreeze::ImportFreeze(const void* p, uint64_t n) {
 #else
         uint64_t end = 0;
         DWORD pr = 0;
-        if (!committed_run(a, hi, end, pr)) break;
-        if (pr == PAGE_READWRITE && nx_os_ww_protect(reinterpret_cast<void*>(a), end - a, PAGE_READONLY))
-            runs_.emplace_back(a, end);
+        if (!committed_run(a, hi, end, pr)) {
+            ready_ = false;
+            break;
+        }
+        if (pr == PAGE_READWRITE) freeze_run(a, end);
 #endif
         a = end;
     }
@@ -1194,19 +1301,37 @@ bool any_guarded(uint64_t lo, uint64_t hi) {
 ImportFreeze::~ImportFreeze() {
     if (slot_ < 0) return;
     AcquireSRWLockExclusive(&g_transitions);
+#if !defined(_WIN32)
+    bool ok = true;
+#endif
     for (const auto& r : runs_) {
 #if defined(_WIN32)
         DWORD was = 0;
         VirtualProtect(reinterpret_cast<void*>(r.first), static_cast<SIZE_T>(r.second - r.first), PAGE_READWRITE, &was);
 #else
-        nx_os_ww_protect(reinterpret_cast<void*>(r.first), r.second - r.first, PAGE_READWRITE);
+        ok = thaw_run(r.first, r.second) && ok;
 #endif
     }
     ReleaseSRWLockExclusive(&g_transitions);
     g_frz[slot_].hi.store(0, std::memory_order_seq_cst);
     g_frz[slot_].lo.store(0, std::memory_order_seq_cst);
     g_frz_n.fetch_sub(1, std::memory_order_seq_cst);
+#if !defined(_WIN32)
+    if (!ok) {
+        static std::atomic_flag logged{};
+        if (!logged.test_and_set(std::memory_order_relaxed))
+            NXLOG_W(kTag, "import thaw failed; write-watch will retry on the next write");
+    }
+#endif
 }
+
+#if !defined(_WIN32)
+void reset_import_thaws() {
+    AcquireSRWLockExclusive(&g_transitions);
+    for (auto& word : g_thaw) word.store(0, std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&g_transitions);
+}
+#endif
 
 OsWriteScope::~OsWriteScope() { os_slot_release(slot_); }
 
@@ -1246,12 +1371,7 @@ void before_os_write(const void* p, uint64_t n) {
             if (test(r->prot.get(), q)) release_page(r, q);
     });
 #else
-    for_regions<true>(reinterpret_cast<uint64_t>(p), n, [](Region* r, uint64_t first, uint64_t count) {
-        // A competing releaser drops prot before mprotect. The exclusive lock waits for it before the syscall starts.
-        unguard_locked(r, first, count);
-        for (uint64_t q = first; q < first + count; ++q)
-            if (test(r->prot.get(), q) && !test(r->guard.get(), q)) release_page(r, q);
-    });
+    disarm_for_os_write(p, n);
 #endif
 }
 

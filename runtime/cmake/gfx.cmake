@@ -101,6 +101,9 @@ endforeach()
 
 if(NXRT_BUILD_TESTS)
     file(GLOB_RECURSE NXRT_GFX_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/*.cpp")
+    if(NOT NXRT_LINUX)
+        list(FILTER NXRT_GFX_TEST_SOURCES EXCLUDE REGEX "/test_linux_[^/]*[.]cpp$")
+    endif()
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/mpr")   # the prompt icon test reads Metroid's paks through games/mpr's pak reader
         list(FILTER NXRT_GFX_TEST_SOURCES EXCLUDE REGEX "test_prompts[.]cpp$")
     endif()

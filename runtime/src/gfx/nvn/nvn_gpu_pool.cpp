@@ -247,6 +247,16 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     // view the game's own view can be made read-only meanwhile: its writes to these pages wait for the import (mem::ww::ImportFreeze).
     std::optional<mem::ww::ImportFreeze> freeze;
     if (c.view) freeze.emplace(reinterpret_cast<const void*>(start), size);
+#if !defined(_WIN32)
+    if (freeze && !freeze->ready()) {
+        freeze.reset();
+        if (log_rate(g_log_import_fail))
+            NXLOG_W(kTag, "host import skipped: could not freeze guest writes");
+        destroy_chunk(c);
+        c.failed = true;
+        return false;
+    }
+#endif
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult r;
     const auto tm0 = std::chrono::steady_clock::now();

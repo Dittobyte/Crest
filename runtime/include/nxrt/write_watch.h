@@ -60,12 +60,20 @@ void before_os_write(const void* p, uint64_t n);
 // and memory.cpp holds it around every change of mapping or protection it makes.
 class OsWriteScope {
 public:
+#if defined(_WIN32)
     OsWriteScope(const void* p, uint64_t n);
+#else
+    OsWriteScope(const void* p, uint64_t n, bool touch_lazy = true);
+    bool ready() const { return ready_; }
+#endif
     ~OsWriteScope();
     OsWriteScope(const OsWriteScope&) = delete;
     OsWriteScope& operator=(const OsWriteScope&) = delete;
 private:
     int slot_ = -1;
+#if !defined(_WIN32)
+    bool ready_ = true;
+#endif
 };
 // The CPU's writes to [p, p + n) (the heap's primary view) wait while the object lives: its pages that are read-write become read-only, a
 // write to one faults and the fault handler holds it until the scope ends, and file reads into the range (OsWriteScope) and arm() wait
@@ -83,10 +91,19 @@ public:
     ~ImportFreeze();
     ImportFreeze(const ImportFreeze&) = delete;
     ImportFreeze& operator=(const ImportFreeze&) = delete;
+#if !defined(_WIN32)
+    bool ready() const { return ready_; }
+#endif
 private:
     int slot_ = -1;
     std::vector<std::pair<uint64_t, uint64_t>> runs_;   // the runs made read-only here, made read-write again at the end
+#if !defined(_WIN32)
+    bool ready_ = false;
+#endif
 };
+#if !defined(_WIN32)
+void reset_import_thaws();
+#endif
 // Any thread: the operating system is about to read [p, p + n) (WriteFile from guest memory): guarded pages in the range are made
 // current by the guard handler and become readable. Armed pages stay armed. Cheap when no region exists.
 void before_os_read(const void* p, uint64_t n);

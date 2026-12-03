@@ -11,6 +11,7 @@
 namespace nxrt {
 
 // Keep resources outside the callable: a SIGSEGV or SIGBUS leaves it without unwinding.
+// The Windows texture guards also skip C++ unwinding for access violations under /EHsc.
 // Vectored handlers still run first, so a resolved fault can retry the instruction.
 template <class F>
 bool fault_guarded(F&& fn) {

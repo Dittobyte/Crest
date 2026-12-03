@@ -123,6 +123,8 @@ if(NXRT_BUILD_TESTS)
     target_link_libraries(nxrt_tests PRIVATE nxrt $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)
     target_compile_definitions(nxrt_tests PRIVATE NXRT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     if(NXRT_LINUX)
+        # Inject native VM failures in nxrt_tests without adding hooks to the runtime.
+        target_link_options(nxrt_tests PRIVATE "-Wl,--wrap=mprotect,--wrap=mmap,--wrap=munmap")
         add_library(nxrt_test_mod_dep SHARED tests/fixture/linux_mods/dependency.c)
         add_library(nxrt_test_mod SHARED tests/fixture/linux_mods/mod.c)
         target_link_libraries(nxrt_test_mod PRIVATE nxrt_test_mod_dep)

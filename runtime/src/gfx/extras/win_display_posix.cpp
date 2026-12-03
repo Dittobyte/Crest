@@ -33,10 +33,14 @@ bool query_display_hdr(void*, DisplayHdrInfo* out) {
     std::snprintf(out->monitor, sizeof out->monitor, "of the window");
     out->hdr_enabled = SDL_GetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
     if (out->hdr_enabled) {
-        constexpr float kReferenceWhiteNits = 203.0f;   // ITU-R BT.2408: HDR10 reference white
+        constexpr float kScRgbWhiteNits = 80.0f;   // SDL reports SDR white in linear scRGB units.
+        const float white = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f) * kScRgbWhiteNits;
         const float headroom = SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f);
-        out->sdr_white_nits = kReferenceWhiteNits;
-        if (std::isfinite(headroom) && headroom > 1.0f) out->max_nits = kReferenceWhiteNits * headroom;
+        if (std::isfinite(white) && white > 0.0f) {
+            out->sdr_white_nits = white;
+            const float peak = headroom * white;
+            if (headroom > 1.0f && std::isfinite(peak)) out->max_nits = peak;
+        }
         std::snprintf(out->how, sizeof out->how, "SDL window HDR headroom %.2f", static_cast<double>(headroom));
     } else {
         std::snprintf(out->how, sizeof out->how, "SDL window does not report HDR");

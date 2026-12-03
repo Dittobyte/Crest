@@ -21,6 +21,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <string_view>
 
@@ -620,26 +621,64 @@ int host_type(RuleImage& img, int offset, bool dst, std::string_view abbr) {
     return img.typecnt++;
 }
 
-bool expand_footer(RuleImage& img, int64_t last, std::string_view footer) {
-    if (footer.empty() || last >= kEndHostSeconds - 1) return true;
+bool expand_implicit_dst(RuleImage& img) {
+    // When TZ names DST without dates, glibc uses the installed posixrules (including historical changes).
+    // Sample one day at a time and find the exact second of each change.
+    tzset();
+    auto type_at = [&](int64_t at) {
+        const time_t stamp = at;
+        std::tm local{};
+        if (!localtime_r(&stamp, &local) || !local.tm_zone) return -1;
+        return host_type(img, static_cast<int>(local.tm_gmtoff), local.tm_isdst > 0, local.tm_zone);
+    };
+    int previous = type_at(kFirstHostSecond);
+    if (previous < 0) return false;
+    img.defaulttype = previous;
+    for (int64_t a = kFirstHostSecond; a < kEndHostSeconds - 1;) {
+        const int64_t next = std::min<int64_t>(a + 86400, kEndHostSeconds - 1);
+        const int type = type_at(next);
+        if (type < 0) return false;
+        if (type != previous) {
+            int64_t lo = a, hi = next;
+            while (hi - lo > 1) {
+                const int64_t mid = lo + (hi - lo) / 2;
+                const int probe = type_at(mid);
+                if (probe < 0) return false;
+                if (probe == previous) lo = mid;
+                else hi = mid;
+            }
+            if (!add_host_transition(img, hi, type)) return false;
+            previous = type;
+        }
+        a = next;
+    }
+    return true;
+}
+
+bool expand_footer(RuleImage& img, int64_t last, std::string_view footer, bool from_env = false) {
+    if (footer.empty()) return true;
     TzifFooter tz{footer};
     std::string_view std_name, dst_name;
-    int west, dst_west;
-    if (!tz.abbreviation(std_name) || !tz.clock(west, 24)) return false;
-    const int standard = host_type(img, -west, false, std_name);
-    if (standard < 0) return false;
+    int west = 0, dst_west;
+    if (!tz.abbreviation(std_name) || (!(from_env && tz.text.empty()) && !tz.clock(west, 24))) return false;
     if (tz.text.empty()) {
-        if (last == INT64_MIN) img.defaulttype = standard;
+        if (last == INT64_MIN) {
+            const int standard = host_type(img, -west, false, std_name);
+            if (standard < 0) return false;
+            img.defaulttype = standard;
+        }
         return true;
     }
     if (!tz.abbreviation(dst_name)) return false;
     dst_west = west - 3600;
     if (!tz.text.empty() && tz.text.front() != ',' && !tz.clock(dst_west, 24)) return false;
+    if (from_env && tz.text.empty()) return expand_implicit_dst(img);
     FooterDate start, end;
     if (!tz.take(',') || !tz.date(start) || !tz.take(',') || !tz.date(end) || !tz.text.empty()) return false;
+    if (last >= kEndHostSeconds - 1) return true;
+    const int standard = host_type(img, -west, false, std_name);
     const int daylight = host_type(img, -dst_west, true, dst_name);
-    if (daylight < 0) return false;
-
+    if (standard < 0 || daylight < 0) return false;
     struct Transition { int64_t at; bool dst; };
     std::vector<Transition> transitions;
     // Start before 1970 to seed the default type, and include 2038 for rules whose wall times can spill into 2037.
@@ -723,7 +762,12 @@ bool build_host_rule(RuleImage& img, std::string& name) {
             if (read_tzif(path, data)) {
                 name = spec;
             } else {
-                path = spec;   // A relative file outside the database.
+                path = spec;   // A relative file outside the database, or a POSIX TZ rule.
+                if (!read_tzif(path, data)) {
+                    if (!expand_footer(img, INT64_MIN, spec, true) || !valid_rule(img)) return false;
+                    name = spec.size() < 0x24 ? std::string(spec) : "localtime";
+                    return true;
+                }
             }
         }
     }
