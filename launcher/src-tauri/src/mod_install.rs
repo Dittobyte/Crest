@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB unpacked
 const MAX_NAME: usize = 100;
-const STAGE_PREFIX: &str = ".oc-install-";
+const STAGE_PREFIX: &str = ".crest-install-";
 const MAX_DEPTH: usize = 5;
 /// Files next to romfs/ and exefs/ that belong to the mod and are copied with it.
 const COMPANIONS: &[&str] = &["mod.json", "mod.ini", "source.json", "thumb.png", "thumb.jpg", "thumb.jpeg", "thumb.webp", "readme.txt", "readme.md", "README.txt", "README.md"];
@@ -372,7 +372,7 @@ fn stats(dir: &Path) -> (u64, u64, u32, u32) {
 
 /// Left over by a launcher that closed half way (called under the write lock, so no install of this launcher is running): staging
 /// folders of sessions that are not open any more and half-copied new mods are removed; a mod that was being replaced
-/// (`.oc-install-old-<pid>-<n>-<name>`) gets its name back if no folder took it, else is removed.
+/// (`.crest-install-old-<pid>-<n>-<name>`) gets its name back if no folder took it, else is removed.
 fn clean_stale(mods_dir: &Path) {
     let open: Vec<PathBuf> = with_sessions(|s| s.values().filter_map(|x| x.staging.clone()).collect());
     let Ok(rd) = fs::read_dir(mods_dir) else { return };
@@ -393,7 +393,7 @@ fn clean_stale(mods_dir: &Path) {
     }
 }
 
-/// Looks into an archive or a folder and lists the mods in it. An archive is unpacked into mods/.oc-install-N/ (the runtime skips
+/// Looks into an archive or a folder and lists the mods in it. An archive is unpacked into mods/.crest-install-N/ (the runtime skips
 /// hidden folders), which stays until install or cancel.
 pub fn inspect(mods_dir: &Path, source: &Path) -> Result<Preview, String> {
     inspect_with(mods_dir, source, None)
@@ -632,7 +632,7 @@ mod tests {
     use std::io::Write;
 
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("oc-install-test-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("crest-install-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -731,13 +731,13 @@ mod tests {
     fn a_mod_left_half_replaced_gets_its_name_back() {
         let g = tmp("stale");
         let mods = g.join("mods");
-        fs::create_dir_all(mods.join(".oc-install-old-1-2-Gamma/romfs")).unwrap();
-        fs::create_dir_all(mods.join(".oc-install-new-1-3/romfs")).unwrap();
+        fs::create_dir_all(mods.join(".crest-install-old-1-2-Gamma/romfs")).unwrap();
+        fs::create_dir_all(mods.join(".crest-install-new-1-3/romfs")).unwrap();
         let arc = g.join("e.zip");
         zip_of(&arc, &[("readme.txt", b"x")]);
         let _ = inspect(&mods, &arc);
         assert!(mods.join("Gamma/romfs").is_dir());
-        assert!(!mods.join(".oc-install-new-1-3").exists());
+        assert!(!mods.join(".crest-install-new-1-3").exists());
         let _ = fs::remove_dir_all(&g);
     }
 

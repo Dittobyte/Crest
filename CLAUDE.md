@@ -1,8 +1,8 @@
-# CLAUDE.md: briefing for Claude Code sessions on ObeliskChamber
+# CLAUDE.md: briefing for Claude Code sessions on Crest
 
 Read this before proposing or changing anything. It says what the project is, the rules, where the time goes, what has already been tried and measured, and which directions are still open. Numbers are dated; re-measure before relying on an old one.
 
-**ObeliskChamber** is a PC port, by static recompilation, of Fire Emblem: Fortune's Weave. ARM64 game code is lifted to C++ (`recomp/`), linked against a Windows runtime (`runtime/`) that emulates the console's OS services and translates NVN graphics to Vulkan. Players build the game code locally from their own copy of the game.
+**Crest** is a PC port, by static recompilation, of Fire Emblem: Fortune's Weave. ARM64 game code is lifted to C++ (`recomp/`), linked against a Windows runtime (`runtime/`) that emulates the console's OS services and translates NVN graphics to Vulkan. Players build the game code locally from their own copy of the game.
 
 **How to work here:**
 - Check every idea against "Tried" below first. Propose a tried idea again only with a reason the earlier measurement doesn't cover.

@@ -997,7 +997,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
             features_.ubo_robustness, features_.device_fault, features_.gpu_checkpoints, features_.buffer_marker_amd);
     if (!features_.shader_float64)
         NXLOG_W(kTag, "this GPU has no 64-bit float math (shaderFloat64): the shaders that use doubles are made 32-bit as they load "
-                      "([gfx] lower_float64). If the GPU still hangs, set [setup] intel_shaders = true in ObeliskChamber.ini and press Set up "
+                      "([gfx] lower_float64). If the GPU still hangs, set [setup] intel_shaders = true in Crest.ini and press Set up "
                       "(it translates the shaders without doubles)");
     {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT xh = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};

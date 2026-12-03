@@ -9,10 +9,10 @@
 //!   lift     work/build/fefw/fefw_*.lib: lift and compile the six modules (recomp/scripts/build_game.cmd fefw), main with main.sites
 //!            plus the installed mods' exefs/*.sites (lift_sites_file); not done while a mod has a site the build lacks
 //!   textures tools/textures/third_party: astc-encoder and bc7enc sources for the ASTC to BC7 transcoder (fetch_third_party.ps1)
-//!   exe      game-build/fefw/build/release/ObeliskChamber.exe (game-build/scripts/build_fefw.ps1)
+//!   exe      game-build/fefw/build/release/Crest.exe (game-build/scripts/build_fefw.ps1)
 //!   harness  the shader translator (tools/shaders: Ryujinx sources staged, dotnet build)
 //!   shaders  work/shaders/spirv: shaders found in the romfs and main, translated to SPIR-V
-//!   ini      ObeliskChamber.ini in the run folder (settings.rs)
+//!   ini      Crest.ini in the run folder (settings.rs)
 //! Pause kills the running step's process tree; the build tools keep finished work (ninja, the harness's results.tsv).
 
 use serde::Serialize;
@@ -30,17 +30,17 @@ pub const STEPS: [(&str, &str); 8] = [
     ("exefs", "Game code from your dump"),
     ("lift", "Recompile the game code"),
     ("textures", "Texture transcoder sources"),
-    ("exe", "Build ObeliskChamber.exe"),
+    ("exe", "Build Crest.exe"),
     ("harness", "Shader translator"),
     ("shaders", "Translate the shaders"),
-    ("ini", "Write ObeliskChamber.ini"),
+    ("ini", "Write Crest.ini"),
 ];
 
-/// The steps of the release package (no toolchain on the player's PC: the bundled Python and Zig build ObeliskChamber.exe).
+/// The steps of the release package (no toolchain on the player's PC: the bundled Python and Zig build Crest.exe).
 pub const PACKAGE_STEPS: [(&str, &str); 3] = [
     ("build", "Recompile the game code from your dump"),
     ("shaders", "Translate the shaders"),
-    ("ini", "Write ObeliskChamber.ini"),
+    ("ini", "Write Crest.ini"),
 ];
 
 /// The game's program ID (as Set up's fefw_build.py PROGRAM_ID): a mods/ folder named after another title's ID is skipped.
@@ -88,7 +88,7 @@ impl Paths {
     }
     pub fn exe(&self) -> PathBuf {
         match &self.package {
-            Some(_) => self.in_game(&["ObeliskChamber.exe"]),
+            Some(_) => self.in_game(&["Crest.exe"]),
             None => exe_path(&self.repo),
         }
     }
@@ -297,7 +297,7 @@ pub fn mods_missing_lift_sites(p: &Paths) -> Vec<String> {
     names
 }
 
-/// Mods with a hook site that the built ObeliskChamber.exe was not lifted with (its ObeliskChamber.sites next to it). Empty when the
+/// Mods with a hook site that the built Crest.exe was not lifted with (its Crest.sites next to it). Empty when the
 /// exe or its list is not there yet (the lift / exe steps are not done then anyway), or when a .sites file has an error (reported
 /// by mod_sites_problem instead).
 pub fn mods_missing_sites(p: &Paths) -> Vec<String> {
@@ -364,8 +364,8 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
     h.finish()
 }
 
-/// The last `fefw_build.py --check`: (done.json mtime and size, ObeliskChamber.exe mtime, the mods' exefs files, the game's
-/// ObeliskChamber.ini mtime: Set up reads `[mods] exefs_order` there) -> current. The tools do not change while the launcher runs and a
+/// The last `fefw_build.py --check`: (done.json mtime and size, Crest.exe mtime, the mods' exefs files, the game's
+/// Crest.ini mtime: Set up reads `[mods] exefs_order` there) -> current. The tools do not change while the launcher runs and a
 /// finished build rewrites done.json, so one Python run per finished build, mod set and ini is enough.
 type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>);
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
@@ -374,7 +374,7 @@ fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
     let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_exefs_stamp(p), mtime(&p.in_game(&["ObeliskChamber.ini"])));
+    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_exefs_stamp(p), mtime(&p.in_game(&["Crest.ini"])));
     if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
             return *b;
@@ -382,7 +382,7 @@ fn package_build_ok(p: &Paths) -> bool {
     }
     let mut cmd = Command::new(p.python());
     cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
-    // the build for this processor (cpu.rs): an ObeliskChamber.exe built for the other one is not current, so Set up rebuilds it
+    // the build for this processor (cpu.rs): an Crest.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
         cmd.args(["--cpu", v]);
     }
@@ -407,7 +407,7 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
 }
 
 pub fn exe_path(repo: &Path) -> PathBuf {
-    repo.join("game-build").join("fefw").join("build").join("release").join("ObeliskChamber.exe")
+    repo.join("game-build").join("fefw").join("build").join("release").join("Crest.exe")
 }
 
 pub const MODULES: [&str; 6] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"];
@@ -492,7 +492,7 @@ fn textures_ok(p: &Paths) -> bool {
 
 const SHADER_TRANSLATOR_VERSION: u32 = 4; // 4: integer abs without SAbs, which hangs NVIDIA GPUs (#121); 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
 
-/// U1 (opt-in, for Intel testers): `[setup] intel_shaders = true` in ObeliskChamber.ini translates the shaders as Ryujinx does for
+/// U1 (opt-in, for Intel testers): `[setup] intel_shaders = true` in Crest.ini translates the shaders as Ryujinx does for
 /// Intel GPUs: 64-bit float math lowered to 32-bit and no barriers in divergent branches (upstream #45, for issue #81). Changing it
 /// makes the next Set up translate every shader again (the stamp records it).
 fn intel_shaders(p: &Paths) -> bool {
@@ -927,7 +927,7 @@ fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result
     if r.shared.cancel.load(Ordering::SeqCst) {
         return Ok(false);
     }
-    r.progress("ini", 0, 0, "Writing ObeliskChamber.ini");
+    r.progress("ini", 0, 0, "Writing Crest.ini");
     crate::settings::ensure_play_paths(&p.game_dir, p)?;
     Ok(true)
 }
@@ -1084,7 +1084,7 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
         let mut c = Command::new(powershell());
         c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "game-build\\scripts\\build_fefw.ps1", "-Jobs", &jobs.to_string(), "-LibDir"])
             .arg(p.libs());   // an OsStr argument: any folder name works
-        if !r.run("exe", "Building ObeliskChamber.exe", c, repo)? {
+        if !r.run("exe", "Building Crest.exe", c, repo)? {
             return Ok(false);
         }
     }
@@ -1120,9 +1120,9 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     if !shader_steps(r, p, jobs, repo)? {
         return Ok(false);
     }
-    r.progress("ini", 0, 0, "Writing ObeliskChamber.ini");
+    r.progress("ini", 0, 0, "Writing Crest.ini");
     crate::settings::ensure_play_paths(&p.game_dir, p)?;
-    r.log(vec![format!("ObeliskChamber.ini is in {}", crate::dump::fwd(&p.game_dir))]);
+    r.log(vec![format!("Crest.ini is in {}", crate::dump::fwd(&p.game_dir))]);
     Ok(true)
 }
 
@@ -1184,7 +1184,7 @@ fn check_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
     r.log(vec![format!("RomFS {}: {files} files, {bytes} bytes (complete: {want} files)", crate::dump::fwd(&p.romfs))]);
     if files < want * 95 / 100 {
         return Err(format!(
-            "The game's files are incomplete: the RomFS folder {} has {files} files, the complete RomFS of this version has {want}. Use the romfs of the update (updates/<version>/romfs, with the base game's files merged in), not the base game's, and make sure the dump or copy finished; then run Set up again. (To skip this check, set [fs] romfs_files = 0 in ObeliskChamber.ini.)",
+            "The game's files are incomplete: the RomFS folder {} has {files} files, the complete RomFS of this version has {want}. Use the romfs of the update (updates/<version>/romfs, with the base game's files merged in), not the base game's, and make sure the dump or copy finished; then run Set up again. (To skip this check, set [fs] romfs_files = 0 in Crest.ini.)",
             crate::dump::fwd(&p.romfs)
         ));
     }
@@ -1215,7 +1215,7 @@ mod tests {
 
     #[test]
     fn romfs_count_counts_files_and_bytes() {
-        let d = std::env::temp_dir().join(format!("oc-romfs-count-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("crest-romfs-count-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(d.join("a/b")).unwrap();
         fs::write(d.join("a/x.bin"), b"123").unwrap();

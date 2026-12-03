@@ -284,7 +284,7 @@ void VKAPI_PTR w_vkCmdSetBlendConstants(VkCommandBuffer cb, const float c[4]) {
     q_commit();
 }
 
-// vkCmdSetFragmentShadingRateKHR ([nvn] shading_rate, ObeliskChamber): the extent and the two combiner ops are copied. Without its wrapper
+// vkCmdSetFragmentShadingRateKHR ([nvn] shading_rate, Crest): the extent and the two combiner ops are copied. Without its wrapper
 // the call would reach the command buffer before the calls queued ahead of it.
 struct A_Fsr { VkCommandBuffer cb; VkExtent2D e; VkFragmentShadingRateCombinerOpKHR ops[2]; };
 void x_SetFragmentShadingRateKHR(const uint8_t* p) { auto* a = reinterpret_cast<const A_Fsr*>(p); real_vkCmdSetFragmentShadingRateKHR(a->cb, &a->e, a->ops); }

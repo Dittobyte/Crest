@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The Fire Emblem: Fortune's Weave game module (docs/GAME_BOUNDARY.md, ObeliskChamber_game.h). Libraries, each a superset of the one before:
-#   nxrt_game_ObeliskChamber_data   identity, file names (pure data; the launcher links it)
-#   nxrt_game_ObeliskChamber_core   + title facts (links nxrt)
-#   nxrt_game_ObeliskChamber        + play-mode hooks (links nxrt_gfx; only with NXRT_BUILD_GFX). ObeliskChamber.exe links this one.
-set(_oc "${CMAKE_CURRENT_SOURCE_DIR}")
+# The Fire Emblem: Fortune's Weave game module (docs/GAME_BOUNDARY.md, Crest_game.h). Libraries, each a superset of the one before:
+#   nxrt_game_Crest_data   identity, file names (pure data; the launcher links it)
+#   nxrt_game_Crest_core   + title facts (links nxrt)
+#   nxrt_game_Crest        + play-mode hooks (links nxrt_gfx; only with NXRT_BUILD_GFX). Crest.exe links this one.
+set(_crest "${CMAKE_CURRENT_SOURCE_DIR}")
 set(_rt "${PROJECT_SOURCE_DIR}")
 
-add_library(nxrt_game_ObeliskChamber_data STATIC "${_oc}/ObeliskChamber_data.cpp")
-target_include_directories(nxrt_game_ObeliskChamber_data PUBLIC "${_rt}/include" "${_rt}/games" "${_oc}")
-target_compile_features(nxrt_game_ObeliskChamber_data PUBLIC cxx_std_20)
+add_library(nxrt_game_Crest_data STATIC "${_crest}/Crest_data.cpp")
+target_include_directories(nxrt_game_Crest_data PUBLIC "${_rt}/include" "${_rt}/games" "${_crest}")
+target_compile_features(nxrt_game_Crest_data PUBLIC cxx_std_20)
 
-add_library(nxrt_game_ObeliskChamber_core STATIC "${_oc}/ObeliskChamber_core.cpp")
-target_link_libraries(nxrt_game_ObeliskChamber_core PUBLIC nxrt_game_ObeliskChamber_data nxrt)
+add_library(nxrt_game_Crest_core STATIC "${_crest}/Crest_core.cpp")
+target_link_libraries(nxrt_game_Crest_core PUBLIC nxrt_game_Crest_data nxrt)
 
 if(TARGET nxrt_gfx)
-    add_library(nxrt_game_ObeliskChamber STATIC "${_oc}/ObeliskChamber_game.cpp" "${_oc}/ObeliskChamber_play.cpp" "${_oc}/ObeliskChamber_frame.cpp" "${_oc}/ObeliskChamber_detail.cpp" "${_oc}/ObeliskChamber_res.cpp" "${_oc}/ObeliskChamber_twprobe.cpp" "${_oc}/ObeliskChamber_prompts.cpp"
-                "${_oc}/ObeliskChamber_menu.cpp" "${_oc}/ObeliskChamber_wide.cpp" "${_oc}/ObeliskChamber_mouse.cpp" "${_oc}/ObeliskChamber_sysmenu.cpp" "${_oc}/ObeliskChamber_optmenu.cpp" "${_oc}/ObeliskChamber_saveslot.cpp" "${_oc}/ObeliskChamber_modmenu.cpp" "${_oc}/ObeliskChamber_msg.cpp" "${_oc}/ObeliskChamber_crowd.cpp" "${_oc}/ObeliskChamber_filecache.cpp")
-    target_include_directories(nxrt_game_ObeliskChamber PUBLIC "${_rt}/src/gfx" "${_rt}/src/gfx/play")
-    target_link_libraries(nxrt_game_ObeliskChamber PUBLIC nxrt_game_ObeliskChamber_core nxrt_gfx)
+    add_library(nxrt_game_Crest STATIC "${_crest}/Crest_game.cpp" "${_crest}/Crest_play.cpp" "${_crest}/Crest_frame.cpp" "${_crest}/Crest_detail.cpp" "${_crest}/Crest_res.cpp" "${_crest}/Crest_twprobe.cpp" "${_crest}/Crest_prompts.cpp"
+                "${_crest}/Crest_menu.cpp" "${_crest}/Crest_wide.cpp" "${_crest}/Crest_mouse.cpp" "${_crest}/Crest_sysmenu.cpp" "${_crest}/Crest_optmenu.cpp" "${_crest}/Crest_saveslot.cpp" "${_crest}/Crest_modmenu.cpp" "${_crest}/Crest_msg.cpp" "${_crest}/Crest_crowd.cpp" "${_crest}/Crest_filecache.cpp")
+    target_include_directories(nxrt_game_Crest PUBLIC "${_rt}/src/gfx" "${_rt}/src/gfx/play")
+    target_link_libraries(nxrt_game_Crest PUBLIC nxrt_game_Crest_core nxrt_gfx)
 endif()

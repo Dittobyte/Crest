@@ -5,7 +5,7 @@
 #
 #   pwsh -File tools\perf\ab_run.ps1 -B "NXRT_NVN_REAPER=false" -Names on,off
 #   pwsh -File tools\perf\ab_run.ps1 -A "NXRT_UPSCALE_DLSS_PRESET_AUTO=false" -B "" -Runs 4
-#   pwsh -File tools\perf\ab_run.ps1 -Exe C:\ab\master\ObeliskChamber.exe -ExeB game-build\fefw\build\release\ObeliskChamber.exe -Names master,pr
+#   pwsh -File tools\perf\ab_run.ps1 -Exe C:\ab\master\Crest.exe -ExeB game-build\fefw\build\release\Crest.exe -Names master,pr
 #
 # -Warmup 1 (default) runs side A once first and leaves it out of the comparison: the first start after a build or a reboot finds the
 # files, the driver's caches and the CPU clocks cold, and was the outlier of nearly every A/B. 0 turns it off.
@@ -27,7 +27,7 @@ param(
     [int]$Runs = 3,
     [string]$Exe = "",
     [string]$ExeB = "",
-    [string]$Ini = "C:\ObeliskChamber-run\ObeliskChamber.ini",
+    [string]$Ini = "C:\Crest-run\Crest.ini",
     [string]$Route = "",
     [string]$Out = "",
     [int]$TimeoutS = 600,
@@ -38,7 +38,7 @@ $ErrorActionPreference = "Stop"
 if ($Names.Count -eq 1 -and $Names[0].Contains(",")) { $Names = $Names[0].Split(",") }
 if ($Names.Count -ne 2 -or -not $Names[0] -or -not $Names[1]) { throw "-Names needs two names, e.g. -Names on,off" }
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-if (-not $Exe) { $Exe = Join-Path $root "game-build\fefw\build\release\ObeliskChamber.exe" }
+if (-not $Exe) { $Exe = Join-Path $root "game-build\fefw\build\release\Crest.exe" }
 if (-not $Route) { $Route = Join-Path $PSScriptRoot "routes\fefw_map.tt" }
 if (-not $Out) { $Out = Join-Path $root ("work\perf\" + (Get-Date -Format "yyyyMMdd-HHmmss")) }
 if (-not $ExeB) { $ExeB = $Exe }

@@ -137,7 +137,7 @@ uint32_t track(uint32_t id) {
 }
 
 // ---- the sites main was lifted with ---------------------------------------------------------------------------------------------------
-// Whoever builds ObeliskChamber.exe writes the site list main was lifted with next to it, as <exe>.sites: Set up (fefw_build.py
+// Whoever builds Crest.exe writes the site list main was lifted with next to it, as <exe>.sites: Set up (fefw_build.py
 // write_lifted_sites, with an @nsobid line) or the developer build (game-build/fefw/CMakeLists.txt, a copy of the list the libraries
 // were lifted with). Without the file the list is unknown: hooks are not checked (a midhook only by the "is a lifted function" test).
 struct SiteList {
@@ -641,10 +641,13 @@ bool file_edit_run(const std::string& image_path, std::vector<uint8_t>& data) {
 }
 
 void register_interfaces() {
-    // obeliskchamber.list (version 1): open_list by name, which in versions 4 and 5 shares its member with add_panel
+    // crest.list (version 1): open_list by name, which in versions 4 and 5 shares its member with add_panel
     static const NxModListApi kList = {sizeof(NxModListApi), 1, &open_list};
     static const bool added = nxrt::nxmod::interfaces().add(NXMOD_LIST_INTERFACE, 1, &kList);
+    // legacy name, kept so mods built for the older host name still find the list screen
+    static const bool added_legacy = nxrt::nxmod::interfaces().add("obeliskchamber.list", 1, &kList);
     (void)added;
+    (void)added_legacy;
 }
 
 void load_dll_mods(uint64_t base, uint64_t frame_update) {

@@ -25,7 +25,7 @@ use crate::update::{sha256_file, system_tool};
 
 pub const GAMEBANANA_GAME_ID: u64 = 26274;
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
-const AGENT: &str = "ObeliskChamber-launcher";
+const AGENT: &str = "Crest-launcher";
 const MAX_THUMB_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const PER_PAGE: u32 = 15;
@@ -623,7 +623,7 @@ fn download_thumb_best_effort(url: &str, dir: &Path) -> Option<PathBuf> {
 /// Download folders left by an earlier launcher run (closed with an install panel open: a session's Drop never runs at exit).
 /// Only folders of another process id, untouched for an hour, are removed, so this run's pending downloads stay.
 fn sweep_old_download_dirs() {
-    let own = format!("oc-mod-dl-{}-", std::process::id());
+    let own = format!("crest-mod-dl-{}-", std::process::id());
     if let Ok(rd) = fs::read_dir(std::env::temp_dir()) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -637,7 +637,7 @@ fn sweep_old_download_dirs() {
 }
 
 fn old_download_dir(name: &str, own: &str) -> bool {
-    name.starts_with("oc-mod-dl-") && !name.starts_with(own)
+    name.starts_with("crest-mod-dl-") && !name.starts_with(own)
 }
 
 fn make_private_download_dir() -> Result<PathBuf, String> {
@@ -654,7 +654,7 @@ fn make_private_download_dir() -> Result<PathBuf, String> {
     for _ in 0..16 {
         let seq = NEXT_DL_DIR.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = base.join(format!("oc-mod-dl-{pid}-{seq}-{nanos:x}"));
+        let dir = base.join(format!("crest-mod-dl-{pid}-{seq}-{nanos:x}"));
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -852,9 +852,9 @@ mod tests {
 
     #[test]
     fn only_other_runs_download_folders_are_old() {
-        assert!(old_download_dir("oc-mod-dl-12-1-ff", "oc-mod-dl-34-"));
-        assert!(!old_download_dir("oc-mod-dl-34-1-ff", "oc-mod-dl-34-"));
-        assert!(!old_download_dir("other-12", "oc-mod-dl-34-"));
+        assert!(old_download_dir("crest-mod-dl-12-1-ff", "crest-mod-dl-34-"));
+        assert!(!old_download_dir("crest-mod-dl-34-1-ff", "crest-mod-dl-34-"));
+        assert!(!old_download_dir("other-12", "crest-mod-dl-34-"));
     }
 
     #[test]

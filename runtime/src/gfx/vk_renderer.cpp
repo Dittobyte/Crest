@@ -65,7 +65,7 @@ std::string gpu_timeout_hint() {
         std::snprintf(b, sizeof b,
                       "  The GPU last finished a frame %.1f s before this. Windows resets a GPU that has not finished its work within 2 s (TDR): the GPU\n"
                       "  was most likely still busy rather than faulted. On an older or slower GPU, a lower render resolution and [gfx] astc_gpu = off in\n"
-                      "  ObeliskChamber.ini take work off it.\n",
+                      "  Crest.ini take work off it.\n",
                       s);
     else
         std::snprintf(b, sizeof b, "  The GPU last finished a frame %.1f s before this.\n", s);
@@ -166,9 +166,9 @@ const char* window_mode_name() {
     if (auto* extra = g_lost_extra.load()) text += extra();
     text += frames == 0
                 ? "  What to try: the first frame never finished on the GPU. Update the graphics driver; if it happens in one window mode only "
-                  "(windowed, say), use another (F1 > Display) and tell us which works; [gfx] gpu in ObeliskChamber.ini picks another GPU.\n"
+                  "(windowed, say), use another (F1 > Display) and tell us which works; [gfx] gpu in Crest.ini picks another GPU.\n"
                 : "  What to try: update the graphics driver; on a GPU that shares system memory (laptop, handheld) lower the render scale "
-                  "or the texture quality. Please attach this file and ObeliskChamber.log to an issue.\n";
+                  "or the texture quality. Please attach this file and Crest.log to an issue.\n";
     text += "\n";
     text += diag_thread_dump();
     text += diag_extra_reports();   // as in a freeze dump: the GPU state, frame times, the last compute dispatches

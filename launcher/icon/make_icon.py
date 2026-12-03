@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Draws the project's app icon: a gold obelisk inside dashed rings, on a deep teal tile (the launcher's colours). No outside artwork
-and no font is used: every shape is drawn here. Needs Pillow.
+"""Draws Crest's app icon: a faceted gold diamond between two swept wings over a gold bar, on a deep teal tile (the launcher's
+colours, the motifs of docs/assets/logo.png). No outside artwork and no font is used: every shape is drawn here. Needs Pillow.
 
     python launcher/icon/make_icon.py [--out-png PATH] [--no-ico] [--no-sizes]
 
@@ -21,7 +21,11 @@ ICO_SIZES = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256,
 GOLD_LIGHT = (255, 236, 170)
 GOLD = (233, 184, 58)
 GOLD_DARK = (150, 98, 22)
-GOLD_SHADE = (104, 66, 14)
+WING_LIGHT = (248, 244, 230)
+WING_SHADE = (196, 186, 156)
+
+# the wing feathers: (angle from the horizontal at the root in radians, length, width), as shares of the tile
+FEATHERS = [(0.85, 0.34, 0.07), (0.55, 0.37, 0.07), (0.27, 0.35, 0.063), (0.02, 0.29, 0.056)]
 
 
 def radial(size, inner, outer, center=(0.5, 0.42), radius=0.8):
@@ -46,15 +50,27 @@ def vertical(size, top, bottom):
     return g.resize((size, size), Image.BICUBIC)
 
 
-def dashed_ring(draw, cx, cy, r, width, dash_deg, gap_deg, fill, start=0.0):
-    a = start
-    while a < start + 360:
-        draw.arc((cx - r, cy - r, cx + r, cy + r), a, min(a + dash_deg, start + 360), fill=fill, width=width)
-        a += dash_deg + gap_deg
+def feather(cx, cy, ang, length, width, side):
+    """One curved blade from its root (cx, cy) outward (side -1 left, +1 right), curling upward toward a thin tip."""
+    upper, lower = [], []
+    n = 32
+    for i in range(n + 1):
+        t = i / n
+        a = ang + 0.30 * t * t
+        r = length * t
+        x, y = cx + side * r * math.cos(a), cy - r * math.sin(a)
+        w = width * (0.25 + 0.75 * math.sin(math.pi * min(1.0, 0.15 + t * 0.85))) * (1 - 0.75 * t)
+        upper.append((x, y - w))
+        lower.append((x, y + w * 0.6))
+    return upper + lower[::-1]
 
 
-def pts(points):
-    return [(x * S, y * S) for x, y in points]
+def mask_of(polys):
+    m = Image.new('L', (S, S), 0)
+    d = ImageDraw.Draw(m)
+    for p in polys:
+        d.polygon(p, fill=255)
+    return m
 
 
 def draw_icon():
@@ -70,58 +86,45 @@ def draw_icon():
     ImageDraw.Draw(frame).rounded_rectangle((inset, inset, S - 1 - inset, S - 1 - inset), radius=radius - inset, outline=255, width=max(2, S // 170))
     img.paste(Image.new('RGBA', (S, S), (190, 196, 160, 255)), (0, 0), frame.point(lambda v: v * 130 // 255))
 
-    # the dashed rings of the title screen, behind the obelisk
-    rings = Image.new('L', (S, S), 0)
-    rd = ImageDraw.Draw(rings)
-    cx, cy = S * 0.5, S * 0.52
-    dashed_ring(rd, cx, cy, S * 0.345, max(3, S // 230), 22, 7, 255, start=8)
-    dashed_ring(rd, cx, cy, S * 0.285, max(2, S // 330), 5, 6, 200, start=0)
-    img.paste(Image.new('RGBA', (S, S), (224, 184, 76, 255)), (0, 0), rings.point(lambda v: v * 150 // 255))
+    # the wings, rooted just beside the diamond
+    wings = []
+    for side in (-1, 1):
+        cx, cy = S * 0.5 + side * S * 0.06, S * 0.52
+        wings.append(mask_of([feather(cx, cy, a, S * ln, S * wd, side) for a, ln, wd in FEATHERS]))
 
-    # the obelisk: a tapered shaft with a pointed cap on a low base, the light from the upper left
-    top, shoulder, foot = 0.17, 0.30, 0.74
-    half_top, half_foot = 0.085, 0.118
-    left = pts([(0.5, top), (0.5 - half_top, shoulder), (0.5 - half_foot, foot), (0.5, foot)])
-    right = pts([(0.5, top), (0.5 + half_top, shoulder), (0.5 + half_foot, foot), (0.5, foot)])
-    base = pts([(0.5 - 0.17, foot), (0.5 + 0.17, foot), (0.5 + 0.20, foot + 0.07), (0.5 - 0.20, foot + 0.07)])
+    # the diamond (two facets, the light from the upper left) and the bar with its small diamond, as under the logo
+    c = (S * 0.5, S * 0.53)
+    hw, hh = S * 0.11, S * 0.19
+    facet_l = mask_of([[(c[0], c[1] - hh), (c[0] - hw, c[1]), (c[0], c[1] + hh)]])
+    facet_r = mask_of([[(c[0], c[1] - hh), (c[0] + hw, c[1]), (c[0], c[1] + hh)]])
+    bar = Image.new('L', (S, S), 0)
+    ImageDraw.Draw(bar).rectangle((S * 0.2, S * 0.774, S * 0.8, S * 0.791), fill=255)
+    b, bd = (S * 0.5, S * 0.7825), S * 0.032
+    bar_mark = mask_of([[(b[0], b[1] - bd), (b[0] + bd, b[1]), (b[0], b[1] + bd), (b[0] - bd, b[1])]])
+
     whole = Image.new('L', (S, S), 0)
-    wd = ImageDraw.Draw(whole)
-    for poly in (left, right, base):
-        wd.polygon(poly, fill=255)
+    for m in wings + [facet_l, facet_r, bar, bar_mark]:
+        whole = ImageChops.lighter(whole, m)
 
     # a soft glow and a drop shadow so it lifts off the tile
     glow = Image.new('RGBA', (S, S), (240, 190, 70, 0))
-    glow.putalpha(whole.filter(ImageFilter.GaussianBlur(S * 0.05)).point(lambda v: v * 90 // 255))
+    glow.putalpha(whole.filter(ImageFilter.GaussianBlur(S * 0.05)).point(lambda v: v * 70 // 255))
     img = Image.alpha_composite(img, glow)
     shadow = Image.new('RGBA', (S, S), (0, 0, 0, 0))
-    shadow.putalpha(whole.filter(ImageFilter.GaussianBlur(S * 0.012)).point(lambda v: v * 190 // 255))
-    img = Image.alpha_composite(img, ImageChops.offset(shadow, int(S * 0.006), int(S * 0.014)))
+    shadow.putalpha(whole.filter(ImageFilter.GaussianBlur(S * 0.01)).point(lambda v: v * 190 // 255))
+    img = Image.alpha_composite(img, ImageChops.offset(shadow, int(S * 0.005), int(S * 0.012)))
 
-    def fill(poly, top_colour, bottom_colour):
-        mask = Image.new('L', (S, S), 0)
-        ImageDraw.Draw(mask).polygon(poly, fill=255)
+    def fill(mask, top_colour, bottom_colour):
         layer = vertical(S, top_colour, bottom_colour).convert('RGBA')
         layer.putalpha(mask)
         return layer
 
-    img = Image.alpha_composite(img, fill(left, GOLD_LIGHT, GOLD))
-    img = Image.alpha_composite(img, fill(right, GOLD, GOLD_DARK))
-    img = Image.alpha_composite(img, fill(base, GOLD, GOLD_SHADE))
-
-    # the edges that give it its facets: the centre line, the shoulder, the base's top
-    lines = Image.new('L', (S, S), 0)
-    ld = ImageDraw.Draw(lines)
-    w = max(3, S // 260)
-    ld.line(pts([(0.5, top + 0.01), (0.5, foot)]), fill=255, width=w)
-    ld.line(pts([(0.5 - half_top, shoulder), (0.5, shoulder + 0.035), (0.5 + half_top, shoulder)]), fill=255, width=w)
-    ld.line(pts([(0.5 - 0.17, foot), (0.5 + 0.17, foot)]), fill=255, width=w)
-    img.paste(Image.new('RGBA', (S, S), (255, 246, 208, 255)), (0, 0), ImageChops.multiply(lines, whole).point(lambda v: v * 150 // 255))
-
-    # a mark on the shaft, as the game's obelisks carry one: a small diamond
-    d = 0.026
-    mark = Image.new('L', (S, S), 0)
-    ImageDraw.Draw(mark).polygon(pts([(0.5, 0.50 - d * 1.6), (0.5 + d, 0.50), (0.5, 0.50 + d * 1.6), (0.5 - d, 0.50)]), fill=255)
-    img.paste(Image.new('RGBA', (S, S), (58, 36, 6, 255)), (0, 0), mark.point(lambda v: v * 210 // 255))
+    for w in wings:
+        img = Image.alpha_composite(img, fill(w, WING_LIGHT, WING_SHADE))
+    img = Image.alpha_composite(img, fill(facet_l, GOLD_LIGHT, GOLD))
+    img = Image.alpha_composite(img, fill(facet_r, GOLD, GOLD_DARK))
+    img = Image.alpha_composite(img, fill(bar, GOLD, GOLD))
+    img = Image.alpha_composite(img, fill(bar_mark, GOLD, GOLD_DARK))
 
     out = Image.new('RGBA', (S, S), (0, 0, 0, 0))
     out.paste(img, (0, 0), tile_mask)

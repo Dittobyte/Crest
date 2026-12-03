@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave: the graphics presets (Low, Medium, High, Ultra) and the output sizes the menus offer.
 //
-// A preset is not a key of its own: picking one writes seven ObeliskChamber.ini keys, and the preset shown is the one whose seven values
+// A preset is not a key of its own: picking one writes seven Crest.ini keys, and the preset shown is the one whose seven values
 // the file holds now ("Custom" when none matches). So a file edited by hand, the launcher, the F1 menu and Recomp Options always agree.
 // Output size, the upscaler and frame generation are left alone: they depend on the display and the GPU, not on how much detail is wanted.
 //
@@ -11,7 +11,7 @@
 //   High     0.67                  4096                 docked
 //   Ultra    1.0 (native, DLAA)    8192                 docked
 //
-// and the graphics data (ObeliskChamber_detail.cpp, applies at the next start):
+// and the graphics data (Crest_detail.cpp, applies at the next start):
 //            [fefw] reflections    ambient_occlusion    crowd_detail    scenery_detail
 //   Low      reduced (8 rays)      0                    reduced         reduced
 //   others   full                  1                    full            full
@@ -26,7 +26,7 @@
 #include "nxrt/config.h"
 #include "nxrt/platform.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
 struct GraphicsPreset {
     const char* name;
@@ -67,7 +67,7 @@ inline bool same_bool(std::string a, const char* b) {
 }
 }  // namespace preset_detail
 
-// The preset ObeliskChamber.ini holds now, -1 for none (Custom).
+// The preset Crest.ini holds now, -1 for none (Custom).
 inline int graphics_preset_current() {
     const std::string ratio = config_get_str("fefw", "render_ratio", "0");
     const std::string shadow = config_get_str("fefw", "shadow_size", "0");
@@ -87,7 +87,7 @@ inline int graphics_preset_current() {
 
 // ---- output sizes ------------------------------------------------------------------------------------------------------------------------
 // The [fefw] output values the menus list, grouped by shape. A shape wider than 16:9 needs [fefw] ultrawide = auto (the default) to widen
-// the 3D view; above 3840 x 2160 the shape is kept and drawn smaller (ObeliskChamber_res.cpp), and the window scales it up.
+// the 3D view; above 3840 x 2160 the shape is kept and drawn smaller (Crest_res.cpp), and the window scales it up.
 struct OutputChoice {
     const char* value;   // [fefw] output
     const char* shape;   // "16:9", "21:9", "32:9", "" (console, window)
@@ -132,4 +132,4 @@ inline std::string shape_of(int w, int h) {
     return buf;
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// `ObeliskChamber.exe --build-pipelines` (S1): the lines it prints and the status file it keeps, for the launcher (launcher/src-tauri/src/
+// `Crest.exe --build-pipelines` (S1): the lines it prints and the status file it keeps, for the launcher (launcher/src-tauri/src/
 // pipelines.rs reads the file) and for a person at a console. No Windows or Vulkan here, so a test can build it anywhere.
 //
 // stdout, one line each (the format of `mpr.exe --prepare-shaders`'s `prepare:` lines):

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fire Emblem: Fortune's Weave: how many townspeople the hubs show ([fefw] npc_distance in ObeliskChamber.ini or NXRT_FEFW_NPC_DISTANCE, 1 = the
+// Fire Emblem: Fortune's Weave: how many townspeople the hubs show ([fefw] npc_distance in Crest.ini or NXRT_FEFW_NPC_DISTANCE, 1 = the
 // game's own; the F1 page's "NPC limit" row writes it). From moistman7's hub NPC change (fefw-recomp #76, EmblemWeave #65).
 //
 // The hub crowd update (0x1041880, map::zv crowd) shows and hides the townspeople through 0xd039e0 (chara, mode: 0 shown, 1 hidden,
@@ -12,7 +12,7 @@
 //     every further townsperson that frame is hidden.
 // A limit whose factor is 1 gets no hook: at k = 1 nothing is installed and the game runs as it is. Below 1 (0.5, 0.75) the same three limits
 // shrink, so busy hubs show fewer townspeople for less CPU and GPU time (more pop-in); upstream tested only factors above 1.
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 
 #include <algorithm>
 #include <atomic>
@@ -26,7 +26,7 @@
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
 namespace {
 
@@ -113,4 +113,4 @@ void crowd_remove() {
     g_hooks.clear();
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

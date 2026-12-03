@@ -380,7 +380,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words_in, const
             if (noted++ < 16) {
                 if (ok) NXLOG_I(kTag, "%s: 64-bit floats made 32-bit for this GPU (no shaderFloat64; [gfx] lower_float64)", what ? what : "shader");
                 else NXLOG_W(kTag, "%s uses 64-bit floats, which this GPU lacks (no shaderFloat64), in a form that is not made 32-bit here: it may "
-                                   "hang the GPU. Set [setup] intel_shaders = true in ObeliskChamber.ini and press Set up%s",
+                                   "hang the GPU. Set [setup] intel_shaders = true in Crest.ini and press Set up%s",
                              what ? what : "a shader", lower ? "" : " ([gfx] lower_float64 is false)");
             }
         }

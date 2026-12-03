@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `ObeliskChamber-launcher.exe --prepare --game <dump folder or .nup>`: Set up without a window, for RecompLauncher
+//! `Crest-launcher.exe --prepare --game <dump folder or .nup>`: Set up without a window, for RecompLauncher
 //! (recomplauncher.json at the top of the release; https://github.com/elripalda/RecompLauncher/blob/main/docs/DEVELOPERS.md).
 //!
-//! It does what the Setup page's Set up button does, then what Play does before it starts the game (ObeliskChamber.ini's paths), so
-//! RecompLauncher can start ObeliskChamber.exe itself. It never asks anything: everything comes from the arguments. On stdout it prints
+//! It does what the Setup page's Set up button does, then what Play does before it starts the game (Crest.ini's paths), so
+//! RecompLauncher can start Crest.exe itself. It never asks anything: everything comes from the arguments. On stdout it prints
 //! `progress <0..1> <text>` lines, the format RecompLauncher shows under its setup step. It exits 0 when the game is ready, and 1 with
 //! the reason as the last line otherwise, since that line is what the player reads first.
 //!
@@ -65,7 +65,7 @@ fn fail(reason: &str) -> i32 {
 /// The launcher's own options that change what Set up builds (its Settings page: build processes), read from its launcher.json in the app config folder as Tauri keeps it, without Tauri. A player who uses both launchers
 /// then gets the same build from either; without the file, the defaults.
 fn launcher_options(cfg: &mut Config) {
-    const ID: &str = "io.github.goldoire.fefw-launcher";   // tauri.conf.json "identifier"
+    const ID: &str = "io.github.dittobyte.crest";   // tauri.conf.json "identifier"
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -222,7 +222,7 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-/// What Play does before it starts ObeliskChamber.exe (ObeliskChamber.ini points at the game code, the dump, the mods and the caches),
+/// What Play does before it starts Crest.exe (Crest.ini points at the game code, the dump, the mods and the caches),
 /// with the paths inside the game folder written relative to it, so the folder can move (settings.rs relative_play_paths).
 fn play_paths(p: &setup::Paths) -> Result<(), String> {
     settings::ensure_play_paths(&p.game_dir, p)?;

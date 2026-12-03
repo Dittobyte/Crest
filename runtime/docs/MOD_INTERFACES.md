@@ -1,9 +1,9 @@
 # Code-mod interfaces (NxModApi version 6)
 
 Ported from EmblemWeave's `docs/MOD_INTERFACES.md` (cd1117d, XiONDiGiTaL): the three ports agreed on version 6 in
-fefw-recomp issue #165, and the rules below are shared. The parts that are ObeliskChamber's own are marked.
+fefw-recomp issue #165, and the rules below are shared. The parts that are Crest's own are marked.
 
-ObeliskChamber's code-mod table (`include/nxrt/mod_api.h`) is at version 6. Version 6 appends one member,
+Crest's code-mod table (`include/nxrt/mod_api.h`) is at version 6. Version 6 appends one member,
 `get_interface`, and changes nothing else: every earlier member keeps its position, type and meaning, so a mod
 compiled against version 3, 4 or 5 keeps working without recompilation.
 
@@ -42,15 +42,16 @@ implements; it does not synthesize another host's names.
 | `nxp.settings`, `nxp.files`, `nxp.frame` | NXP (shared) | The other NXP v1 services (Trinity's adapter). |
 | `emblemweave.*` | EmblemWeave | Host-only interfaces and game integrations. |
 | `fefw-recomp.*` | fefw-recomp | Host-only interfaces and game integrations. |
-| `obeliskchamber.*` | ObeliskChamber | Host-only interfaces, e.g. `obeliskchamber.list` version 1. |
+| `crest.*` | Crest | Host-only interfaces, e.g. `crest.list` version 1. |
 
-This runtime answers `nxp.nxmod` (version 1) and `obeliskchamber.list` (version 1). It does not answer `nxp.ui`,
+This runtime answers `nxp.nxmod` (version 1) and `crest.list` (version 1). It does not answer `nxp.ui`,
 `nxp.settings`, `nxp.files` or `nxp.frame` itself yet: Trinity's adapter builds those from this table.
+`obeliskchamber.list` is answered as a legacy alias of `crest.list`.
 
-### `obeliskchamber.list` (version 1, ObeliskChamber)
+### `crest.list` (version 1, Crest)
 
 ```c
-#define NXMOD_LIST_INTERFACE "obeliskchamber.list"
+#define NXMOD_LIST_INTERFACE "crest.list"
 typedef struct NxModListApi {
     uint32_t size;      /* sizeof(NxModListApi) of the runtime */
     uint32_t version;   /* 1 */
@@ -84,7 +85,7 @@ Registration lives in `include/nxrt/mod_interfaces.h` and `src/services/mod_inte
 
 ```cpp
 nxrt::nxmod::InterfaceRegistry& r = nxrt::nxmod::interfaces();
-r.add("obeliskchamber.list", 1, &list_table);           // a fixed table
+r.add("crest.list", 1, &list_table);           // a fixed table
 r.add_resolver("nxp.nxmod", 1, resolve_native_api);     // a table that depends on the caller
 ```
 
@@ -99,15 +100,15 @@ Rules enforced by the registry:
   result must stay valid for the run.
 
 A host adds its interfaces before it loads mods. `nxp.nxmod` version 1 is registered on first use; here
-`obeliskchamber.list` is added by `register_interfaces()` (services/mods_dll.cpp) at the start of `load_dll_mods`.
+`crest.list` is added by `register_interfaces()` (services/mods_dll.cpp) at the start of `load_dll_mods`.
 
 ## Version 5 here and EmblemWeave's version 4
 
-ObeliskChamber's version 5 is EmblemWeave's version 4 (`add_panel`, `panel_visible` at the same places), except that the
+Crest's version 5 is EmblemWeave's version 4 (`add_panel`, `panel_visible` at the same places), except that the
 `add_panel` member is also this runtime's version-4 `open_list`: the runtime tells the two apart by the first argument
 (the calling game thread's `Ctx` for `open_list`, a title for `add_panel`). EmblemWeave goes from 4 to 6 and never had
 that meaning. A mod must not infer `open_list` from `api->version >= 5`; from version 6 it asks for
-`obeliskchamber.list` by name, which every other host answers with NULL.
+`crest.list` by name, which every other host answers with NULL.
 
 ## Tests
 
@@ -117,5 +118,5 @@ that meaning. A mod must not infer `open_list` from `api->version >= 5`; from ve
   `add_panel`'s member;
 - registration, lookup, version 0, older/newer requests, unknown and invalid names, duplicates and bad versions;
 - the `nxp.nxmod` bridge through the real `get_interface`, including names this host does not own;
-- `obeliskchamber.list`: registered once, its table's size and version, and that an alias (`oc.list`) is not a lookup
-  name.
+- `crest.list`: registered once, its table's size and version, that the legacy name returns the same table, and that
+  an alias (`cr.list`) is not a lookup name.

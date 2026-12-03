@@ -23,7 +23,7 @@ use std::sync::{Mutex, MutexGuard};
 use serde::Serialize;
 
 const MAX_DEPTH: usize = 4;
-const REORDER_TMP: &str = ".oc-reorder-";
+const REORDER_TMP: &str = ".crest-reorder-";
 
 /// One change to the mods folder at a time (two windows, a double click).
 static WRITE: Mutex<()> = Mutex::new(());
@@ -116,7 +116,7 @@ pub fn strip_order_prefix(name: &str) -> &str {
     }
 }
 
-/// A value from the game's ObeliskChamber.ini, read as the runtime reads it (src/diag/config.cpp: sections and keys ignore case, a
+/// A value from the game's Crest.ini, read as the runtime reads it (src/diag/config.cpp: sections and keys ignore case, a
 /// quoted value verbatim, `;`/`#` comments after whitespace). The environment (NXRT_<SECTION>_<KEY>) wins, as in the game.
 pub fn game_setting(game_dir: &Path, section: &str, key: &str) -> Option<String> {
     // an empty variable counts as not set, as in the game
@@ -125,7 +125,7 @@ pub fn game_setting(game_dir: &Path, section: &str, key: &str) -> Option<String>
             return Some(v.trim().to_string());
         }
     }
-    let text = fs::read(game_dir.join("ObeliskChamber.ini")).ok()?;
+    let text = fs::read(game_dir.join("Crest.ini")).ok()?;
     let text = String::from_utf8_lossy(&text);
     let mut cur = String::new();
     let mut found = None;
@@ -311,7 +311,7 @@ fn discover(root: &Path) -> Vec<Found> {
     out
 }
 
-/// A folder left as `.oc-reorder-N-<name>` by a reorder that stopped half way gets its name back (or `<name> (2)` if taken).
+/// A folder left as `.crest-reorder-N-<name>` by a reorder that stopped half way gets its name back (or `<name> (2)` if taken).
 fn recover_reorder(root: &Path) -> u32 {
     let mut n = 0;
     let Ok(rd) = fs::read_dir(root) else { return 0 };
@@ -552,7 +552,7 @@ mod tests {
     }
 
     fn tmp() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("oc-mods-test-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let d = std::env::temp_dir().join(format!("crest-mods-test-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
@@ -593,7 +593,7 @@ mod tests {
     #[test]
     fn last_priority_ignores_case() {
         let g = tmp();
-        fs::write(g.join("ObeliskChamber.ini"), "[FS]\nmod_priority = last ; as before 0.3.3\n").unwrap();
+        fs::write(g.join("Crest.ini"), "[FS]\nmod_priority = last ; as before 0.3.3\n").unwrap();
         mk(&g, "B", &["romfs/x.bin"]);
         mk(&g, "a", &["romfs/X.bin"]);
         let s = list(&g);
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn exact_case_has_no_clash_between_cases() {
         let g = tmp();
-        fs::write(g.join("ObeliskChamber.ini"), "[fs]\nmod_name_case = exact\n").unwrap();
+        fs::write(g.join("Crest.ini"), "[fs]\nmod_name_case = exact\n").unwrap();
         mk(&g, "A", &["romfs/x.bin"]);
         mk(&g, "B", &["romfs/X.bin"]);
         assert!(list(&g).clashes.is_empty());
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn a_stopped_reorder_is_undone() {
         let g = tmp();
-        mk(&g, ".oc-reorder-0-Mine", &["romfs/x.bin"]);
+        mk(&g, ".crest-reorder-0-Mine", &["romfs/x.bin"]);
         let s = list(&g);
         assert_eq!(s.recovered, 1);
         assert_eq!(s.mods[0].folder, "Mine");

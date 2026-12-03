@@ -33,7 +33,7 @@
 #include <string>
 #include <vector>
 
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 #include "nxrt/config.h"
 #include "nxrt/input.h"
 #include "nxrt/log.h"
@@ -44,7 +44,7 @@
 #include "prompt_resolve.h"
 #include "prompts.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
 namespace {
 
@@ -876,4 +876,4 @@ void prompts_frame() {
     }
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

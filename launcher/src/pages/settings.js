@@ -4,7 +4,7 @@ import { fileDetail } from '../rusttext.js';
 
 /*
  * Settings schema. Every key is described in runtime/docs/CONFIG.md.
- *   file: "game" (ObeliskChamber.ini), "controls" (controls.ini, written by the game on its first start) or "config" (the launcher's own options)
+ *   file: "game" (Crest.ini), "controls" (controls.ini, written by the game on its first start) or "config" (the launcher's own options)
  * Types: select, toggle, size, autonum, range (0 to `max`, default 1, shown as a percentage), path, text, number, language. A toggle with `on` / `off` writes those words
  * instead of 1 / 0 (`off`, 0, false or no read as off, anything else as on).
  * Text is a key into src/locales: `label` and `hint` are always translated, and an option name that contains a dot is a key
@@ -18,7 +18,7 @@ const SECTIONS = [
     title: 'settings.sec.picture', tab: 'settings.tab.picture', icon: 'monitor', file: 'game',
     fields: [
       // Low / Medium / High / Ultra: render scale, shadow map size, quality and the four detail keys together (PRESETS below). Not a key of its
-      // own: it shows the preset those seven hold, Custom when they hold anything else, as the F1 menu and Recomp Options do (games/ObeliskChamber/ObeliskChamber_presets.h).
+      // own: it shows the preset those seven hold, Custom when they hold anything else, as the F1 menu and Recomp Options do (games/Crest/Crest_presets.h).
       { id: 'preset', type: 'preset', label: 'settings.preset.label', hint: 'settings.preset.hint' },
       // grouped by shape ('--' starts a group): an ultrawide monitor needs a 21:9 or 32:9 size here, not a wide window
       { id: 'output', type: 'select', label: 'settings.output.label', sec: 'fefw', key: 'output', def: 'console', note: 'output',
@@ -43,7 +43,7 @@ const SECTIONS = [
       { id: 'shadow_size', type: 'select', label: 'settings.shadowSize.label', sec: 'fefw', key: 'shadow_size', def: '0',
         options: [['0', 'settings.shadowSize.game'], ['1024', '1024'], ['1536', '1536'], ['2048', '2048'], ['3072', '3072'], ['4096', '4096'],
           ['6144', '6144'], ['8192', '8192']] },
-      // the game's own graphics data, edited as it loads (games/ObeliskChamber/ObeliskChamber_detail.cpp): applies at the next start
+      // the game's own graphics data, edited as it loads (games/Crest/Crest_detail.cpp): applies at the next start
       { id: 'reflections', type: 'select', label: 'settings.reflections.label', sec: 'fefw', key: 'reflections', def: 'full',
         options: [['full', 'settings.detail.full'], ['reduced', 'settings.reflections.reduced'], ['off', 'settings.detail.off']], hint: 'settings.reflections.hint' },
       { id: 'ambient_occlusion', type: 'select', label: 'settings.ao.label', sec: 'fefw', key: 'ambient_occlusion', def: '1',
@@ -73,7 +73,7 @@ const SECTIONS = [
   },
   {
     // [tweaks] language of controls.ini (runtime/docs/CONFIG.md). The names are the ones the runtime reads (services/common.cpp); the list is
-    // the languages the game ships (games/ObeliskChamber/ObeliskChamber_data.cpp). A [system] language in ObeliskChamber.ini wins over this.
+    // the languages the game ships (games/Crest/Crest_data.cpp). A [system] language in Crest.ini wins over this.
     title: 'settings.sec.language', tab: 'settings.tab.language', icon: 'languages', file: 'controls',
     fields: [
       { id: 'language', type: 'select', label: 'settings.gameLang.label', sec: 'tweaks', key: 'language', def: 'auto',
@@ -161,20 +161,20 @@ const SECTIONS = [
       { id: 'game_dir', type: 'path', label: 'settings.gameDir.label', sec: '', key: 'game_dir', def: '', placeholder: 'settings.gameDir.placeholder', hint: 'settings.gameDir.hint' },
       { id: 'jobs', type: 'number', label: 'settings.jobs.label', sec: '', key: 'jobs', def: '0', min: 0, max: 256, hint: 'settings.jobs.hint' },
       { id: 'minimize_on_play', type: 'toggle', label: 'settings.minimizeOnPlay.label', sec: '', key: 'minimize_on_play', def: '0' },
-      // S1: Play first runs ObeliskChamber.exe --build-pipelines when a build is due (launcher/src-tauri/src/pipelines.rs). Off unless ticked.
+      // S1: Play first runs Crest.exe --build-pipelines when a build is due (launcher/src-tauri/src/pipelines.rs). Off unless ticked.
       { id: 'build_pipelines', type: 'toggle', label: 'settings.buildPipelines.label', sec: '', key: 'build_pipelines', def: '0', hint: 'settings.buildPipelines.hint' },
       // The launcher drawn with the game's own menu art, read from the dump at start (src/gameart.js). Read once, when the launcher starts.
       { id: 'game_art', type: 'toggle', label: 'settings.gameArt.label', sec: '', key: 'game_art', def: '0', hint: 'settings.gameArt.hint' },
       // The Mods page's Browse tab (pages/mods.js, src-tauri/src/mod_browse.rs): off unless ticked; the featured list is the player's own choice.
       { id: 'mods_browse', type: 'toggle', label: 'settings.modsBrowse.label', sec: '', key: 'mods_browse', def: '0', hint: 'settings.modsBrowse.hint' },
       { id: 'mods_registry', type: 'text', label: 'settings.modsRegistry.label', sec: '', key: 'mods_registry', def: '', placeholder: 'settings.modsRegistry.placeholder', hint: 'settings.modsRegistry.hint' },
-      // Linux only: ObeliskChamber.exe runs through Wine/Proton (launcher/src-tauri/src/play.rs runner())
+      // Linux only: Crest.exe runs through Wine/Proton (launcher/src-tauri/src/play.rs runner())
       ...(IS_LINUX ? [{ id: 'runner', type: 'text', label: 'settings.runner.label', sec: '', key: 'runner', def: '', placeholder: 'settings.runner.placeholder', hint: 'settings.runner.hint' }] : []),
     ],
   },
 ];
 
-// The graphics presets: the same table as runtime/games/ObeliskChamber/ObeliskChamber_presets.h (and runtime/docs/CONFIG.md). A preset sets
+// The graphics presets: the same table as runtime/games/Crest/Crest_presets.h (and runtime/docs/CONFIG.md). A preset sets
 // these fields of the Picture tab; render_ratio and sr_tier are one key shown twice, so both move.
 const DETAIL_FULL = { reflections: 'full', ambient_occlusion: '1', crowd_detail: 'full', scenery_detail: 'full' };
 const PRESETS = [
@@ -442,11 +442,11 @@ export async function render(el, ctx) {
       return;
     }
     cfg.lang = code;
-    // Keep the in-game F1 menu in step: it reads [gfx] ui_language from ObeliskChamber.ini.
+    // Keep the in-game F1 menu in step: it reads [gfx] ui_language from Crest.ini.
     // zh maps to the zh pack; any other launcher language falls back to English there.
     try {
       await api('write_settings', { edits: [{ file: 'game', section: 'gfx', key: 'ui_language', value: code === 'zh' ? 'zh' : 'auto' }] });
-    } catch (e) { /* ObeliskChamber.ini may not exist yet; the menu keeps its current language */ }
+    } catch (e) { /* Crest.ini may not exist yet; the menu keeps its current language */ }
     await setLang(code, () => {
       for (const id of Object.keys(keep)) model[id] = keep[id];
       // The switch was saved above, so it is not a pending edit: the picker shows the new language and the

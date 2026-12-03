@@ -236,7 +236,7 @@ class Collect(unittest.TestCase):
 class LiftedSites(unittest.TestCase):
     def setUp(self):
         self.game = tempfile.mkdtemp()
-        with open(os.path.join(self.game, 'ObeliskChamber.sites'), 'w', encoding='utf-8') as f:
+        with open(os.path.join(self.game, 'Crest.sites'), 'w', encoding='utf-8') as f:
             f.write('# written by Set up\n@nsobid %s\npatch 0x7100001000\ninline 0x7100002000   # a/exefs/a.sites:3 (é)\n'
                     'midhook 0x7100003000   # b/exefs/b.sites:2\n' % BID)
 
@@ -251,7 +251,7 @@ class LiftedSites(unittest.TestCase):
         self.assertFalse(fb.mod_sites_lifted(self.game, [('c:1', 'inline', 0x7100004000)], BID))
         self.assertFalse(fb.mod_sites_lifted(self.game, [('b:2', 'inline', 0x7100003000)], BID))   # same address, other kind
         self.assertFalse(fb.mod_sites_lifted(self.game, [], 'cd' * 20))
-        os.remove(os.path.join(self.game, 'ObeliskChamber.sites'))
+        os.remove(os.path.join(self.game, 'Crest.sites'))
         self.assertFalse(fb.mod_sites_lifted(self.game, [], BID))
 
 
@@ -310,7 +310,7 @@ class ExefsOrder(Base):
         self.assertEqual(self.winner(), 0x0A)
 
     def write_ini(self, text):
-        with open(os.path.join(self.game, 'ObeliskChamber.ini'), 'w', encoding='utf-8') as f:
+        with open(os.path.join(self.game, 'Crest.ini'), 'w', encoding='utf-8') as f:
             f.write(text)
 
     def test_eden_from_the_ini(self):

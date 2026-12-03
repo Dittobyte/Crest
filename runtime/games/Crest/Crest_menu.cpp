@@ -10,13 +10,13 @@
 // Every change is applied at once and saved at once:
 //   controls.ini (play mode's settings: window, vsync, frame limit, counter, audio, pad, HDR, picture) goes through UiHost::apply, which the
 //   main thread applies at its next frame and writes back (play_config.cpp keeps the file's comments and unknown keys, nxrt::ini_merge);
-//   ObeliskChamber.ini (the game's [fefw] [dlss] [media] ... keys) is written with nxrt::config_write, which changes the value in place and keeps the
+//   Crest.ini (the game's [fefw] [dlss] [media] ... keys) is written with nxrt::config_write, which changes the value in place and keeps the
 //   rest of the file as it is.
 // What the runtime can change while running is live. What is read once at start (the game picks its render config once, the upscaler and
 // frame generation are set up once, the frame-rate hooks are installed at start) says "restart", and the row shows the value in force until
 // then; nothing pretends to be live. A key set by an environment variable (NXRT_...) wins over the file: the row says so and is locked.
-#include "ObeliskChamber_game.h"
-#include "ObeliskChamber_presets.h"
+#include "Crest_game.h"
+#include "Crest_presets.h"
 
 #include <algorithm>
 #include <atomic>
@@ -64,7 +64,7 @@ namespace nxrt::nvn::be {
 const char* dlss_upscaler_in_use();   // nvn/api_dlss_replay.cpp
 }
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
 namespace {
 
@@ -83,7 +83,7 @@ const ImVec4 kAccent(0.42f, 0.78f, 0.96f, 1.0f);
 enum Tab { kTabDisplay, kTabGraphics, kTabFrameRate, kTabAudio, kTabControls, kTabGame, kTabMods, kTabDebug, kTabCount };
 constexpr const char* kTabNames[kTabCount] = {"Display", "Graphics", "Frame rate", "Audio", "Controls", "Game", "Mods", "Debug"};
 
-// ---- the ObeliskChamber.ini keys the menu edits -------------------------------------------------------------------------------------------------
+// ---- the Crest.ini keys the menu edits -------------------------------------------------------------------------------------------------
 // The value read at start is kept (boot) so a restart-only row can show what is in force and the bottom bar can list what waits. A key the
 // running game can take has a `live` function, called after the key is written (ini_put): the same paths Recomp Options uses.
 enum class Norm { Text, Bool, Number };
@@ -97,7 +97,7 @@ struct IniKey {
     void (*live)() = nullptr;   // applies the written value to the running game
 };
 
-// The live paths (ObeliskChamber_res.cpp, ObeliskChamber_play.cpp, the upscaler, the frame summary thread).
+// The live paths (Crest_res.cpp, Crest_play.cpp, the upscaler, the frame summary thread).
 void live_scale() { res_live_apply(false); }        // render scale, fixed render size: a new size rebuilds by itself
 void live_rebuild() { res_live_apply(true); }       // shadows, quality: the same size, so the rebuild is forced (two short pauses)
 void live_rate() {
@@ -408,7 +408,7 @@ bool button(Menu& m, const char* label, const char* help = nullptr) {
     return b;
 }
 
-// A ObeliskChamber.ini list row: the entries' values in `vals`, the label of the running value when it is pending.
+// A Crest.ini list row: the entries' values in `vals`, the label of the running value when it is pending.
 void ini_combo_row(Menu& m, const IniKey& k, const char* label, const char* help, const char* const* names, const char* const* vals, int n,
                    const char* other = "Custom (set in the ini)") {
     row(m, label, k.restart ? When::Restart : When::Live, help);
@@ -545,7 +545,7 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
 }
 
 // ---- Graphics ---------------------------------------------------------------------------------------------------------------------------
-// The output list (ObeliskChamber_presets.h kOutputChoices) named by shape, then "This monitor" (the display the window is on) when its
+// The output list (Crest_presets.h kOutputChoices) named by shape, then "This monitor" (the display the window is on) when its
 // size is known. Rebuilt when the menu draws, so a window moved to another display shows that one.
 struct OutputList {
     std::vector<std::string> names, vals;
@@ -597,7 +597,7 @@ constexpr const char* kFgVals[] = {"0", "dlss", "fsr3"};
 constexpr const char* kHdrModeNames[] = {"Off", "Auto", "On", "Native"};
 constexpr const char* kHdrFormatNames[] = {"Auto", "HDR10", "scRGB"};
 
-// The output size an [fefw] output value means (0 x 0: the config's own), as ObeliskChamber_res.cpp works it out: a window is fitted to 16:9 unless
+// The output size an [fefw] output value means (0 x 0: the config's own), as Crest_res.cpp works it out: a window is fitted to 16:9 unless
 // it is wider and ultrawide is on; with ultrawide on a narrower size gets 16:9 inside it.
 void output_size(const std::string& v, bool wide, int* w, int* h) {
     *w = *h = 0;
@@ -622,7 +622,7 @@ void output_size(const std::string& v, bool wide, int* w, int* h) {
     }
 }
 
-// Graphics preset: writes render scale, shadow resolution and quality together (ObeliskChamber_presets.h). The row shows the preset the
+// Graphics preset: writes render scale, shadow resolution and quality together (Crest_presets.h). The row shows the preset the
 // three keys hold now, Custom when they hold anything else.
 void preset_row(Menu& m) {
     const IniKey* keys[7];
@@ -755,7 +755,7 @@ void resolution_group(Menu& m) {
         ini_combo_row(m, *ini_key("fefw", "quality"), "Quality",
                       "Docked gives every render configuration the docked one's shadows and effects, so a handheld or 1080p answer keeps them.",
                       kQualityNames, kQualityVals, 3);
-        // the game's own graphics data, edited as it loads (ObeliskChamber_detail.cpp)
+        // the game's own graphics data, edited as it loads (Crest_detail.cpp)
         constexpr const char* kReflNames[] = {"Full", "Reduced (8 rays, a little grainier)", "Off"};
         constexpr const char* kReflVals[] = {"full", "reduced", "off"};
         ini_combo_row(m, *ini_key("fefw", "reflections"), "Reflections",
@@ -770,7 +770,7 @@ void resolution_group(Menu& m) {
                       "Reduced: crowd characters switch to their simpler models twice as soon, for busy towns and battles.", kDetailNames, kDetailVals, 2);
         ini_combo_row(m, *ini_key("fefw", "scenery_detail"), "Scenery detail",
                       "Reduced: scenery switches to its simpler versions at 60% of the distance (50 m becomes 30 m).", kDetailNames, kDetailVals, 2);
-        // [fefw] npc_distance (ObeliskChamber_crowd.cpp): the hub crowd's model limit, display distance and draw budget
+        // [fefw] npc_distance (Crest_crowd.cpp): the hub crowd's model limit, display distance and draw budget
         constexpr const char* kNpcNames[] = {"0.5x (fewer, faster)", "0.75x (fewer)", "Console (the game's own)", "1.5x", "2x", "3x", "4x"};
         constexpr const char* kNpcVals[] = {"0.5", "0.75", "1", "1.5", "2", "3", "4"};
         ini_combo_row(m, *ini_key("fefw", "npc_distance"), "NPC limit",
@@ -832,7 +832,7 @@ void upscaler_group(Menu& m) {
             ini_combo_row(m, sk, "Scene shading rate",
                           "Shades the 3D scene's surfaces once per 2 or 4 pixels instead of every pixel; edges, the UI, post effects and shadows "
                           "stay at full resolution. Faster on a GPU-limited picture, with slightly softer surface detail. Changes apply at once, "
-                          "but the first time (ObeliskChamber.ini had no [nvn] shading_rate line when the game started) needs a restart, and the first "
+                          "but the first time (Crest.ini had no [nvn] shading_rate line when the game started) needs a restart, and the first "
                           "run after that rebuilds the shader pipelines.",
                           std::array<const char*, 4>{"Off (every pixel)", "2x1 (half, horizontal)", "1x2 (half, vertical)", "2x2 (quarter)"}.data(),
                           std::array<const char*, 4>{"off", "scene:2x1", "scene:1x2", "scene:2x2"}.data(), 4, "Custom rules (set in the ini)");
@@ -1387,7 +1387,7 @@ void controls_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
 }
 
 // ---- Game -------------------------------------------------------------------------------------------------------------------------------
-// The languages the game ships (games/ObeliskChamber/ObeliskChamber_data.cpp), by the names the settings service reads (services/common.cpp). "" is Automatic.
+// The languages the game ships (games/Crest/Crest_data.cpp), by the names the settings service reads (services/common.cpp). "" is Automatic.
 // ImGui's font has no CJK glyphs, so the names are English.
 constexpr const char* kLangNames[] = {"Automatic (Windows language)", "English (US)",   "English (UK)",           "Japanese",
                                       "French",                       "French (Canada)", "German",                 "Italian",
@@ -1402,7 +1402,7 @@ void game_page(UiHost& host, Menu& m) {
     if (begin_rows("lang")) {
         row(m, "Game language", When::Restart,
             "The language of the game's text and voices. Automatic uses your Windows display language when the game has it, else English. "
-            "It applies the next time the game starts. [tweaks] language in controls.ini; [system] language in ObeliskChamber.ini wins over it.");
+            "It applies the next time the game starts. [tweaks] language in controls.ini; [system] language in Crest.ini wins over it.");
         std::string& lang = m.edit.fastboot.language;
         int sel = -1;
         for (int i = 0; i < kLangCount; ++i) {
@@ -1551,7 +1551,7 @@ void cpu_group(Menu& m) {
         ImGui::EndTable();
         ImGui::TextDisabled("%s", tr("A thread near 100% is busy all the time: it sets the frame rate whatever the GPU does."));
     }
-    if (button(m, "Write the CPU details to the log", "Writes the processor details to ObeliskChamber.log, for a bug report.")) {
+    if (button(m, "Write the CPU details to the log", "Writes the processor details to Crest.log, for a bug report.")) {
         cpu_log(m);
         notify(m, "CPU details written to the log.");
     }
@@ -1615,7 +1615,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
                             st.input_to_gpu_ms, st.sleep_ms_avg);
     }
     if (const int left = gfx::shader_backlog(); left > 0) ImGui::TextColored(kOrange, tr("Preparing shaders: %d left"), left);
-    if (button(m, "Write the last 30 s of frame times to the log", "Writes the frame times of the last 30 seconds to ObeliskChamber.log, for a bug report about stutter.")) {
+    if (button(m, "Write the last 30 s of frame times to the log", "Writes the frame times of the last 30 seconds to Crest.log, for a bug report about stutter.")) {
         NXLOG_I(kTag, "frame times (F1 menu):\n%s", frame_times_summary(30.0).c_str());
         notify(m, "Frame time summary written to the log.");
     }
@@ -1703,7 +1703,7 @@ std::string pending_list(Menu& m) {
 }
 
 // ---- the quit prompt (the System menu's Quit Game, [fefw] system_menu_quit) ------------------------------------------------------------
-// Asked for on the game's main thread (ObeliskChamber_sysmenu.cpp), shown by the overlay's next frames in place of the settings menu.
+// Asked for on the game's main thread (Crest_sysmenu.cpp), shown by the overlay's next frames in place of the settings menu.
 // A request that the overlay did not show within a second (the overlay could not open) is dropped, so a later F1 opens the settings.
 std::atomic<int64_t> g_quit_asked_ms{0};
 int64_t now_ms() {
@@ -1939,4 +1939,4 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     }
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave: the recomp's settings as a screen of the game's own ([fefw] native_options, default on). "Recomp Options"
-// under + > System (ObeliskChamber_sysmenu.cpp) opens a second copy of the game's Options screen whose rows and tabs are ours: Display, Graphics,
+// under + > System (Crest_sysmenu.cpp) opens a second copy of the game's Options screen whose rows and tabs are ours: Display, Graphics,
 // Frame Rate, Audio. No lifted-code site is needed: everything goes through the game's vtables.
 //
 // The game's Options screen (main of update 131072; names after the community decompilation's, addresses are this build's):
@@ -37,8 +37,8 @@
 #include <string>
 #include <vector>
 
-#include "ObeliskChamber_game.h"
-#include "ObeliskChamber_presets.h"
+#include "Crest_game.h"
+#include "Crest_presets.h"
 #include "nxrt/abi.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
@@ -54,7 +54,7 @@
 #include "play_types.h"
 #include "play_ui.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 namespace {
 constexpr const char* kTag = "fefw.optmenu";
 // functions
@@ -74,7 +74,7 @@ constexpr uint64_t kItemBytes = 0x90, kItemEntry = 0x58, kItemDecidable = 0x60, 
 
 uint64_t g_base = 0;
 bool g_on = true, g_ready = false, g_failed = false;
-// Two screens are made from the class: the options (g_mvt, g_ivt) and a pick list for the save slots (g_mvt2, g_ivt2: ObeliskChamber_saveslot.cpp).
+// Two screens are made from the class: the options (g_mvt, g_ivt) and a pick list for the save slots (g_mvt2, g_ivt2: Crest_saveslot.cpp).
 enum { kScreenNone, kScreenOptions, kScreenList };
 int g_pending = kScreenNone;         // our entry is inside the game's create call: the menu it builds is ours
 uint64_t g_mvt[2 + kMenuSlots] = {}, g_ivt[2 + kItemSlots] = {}, g_fvt[2 + kTabFnSlots] = {};
@@ -134,7 +134,7 @@ struct Row {
     int page;
     const char* label;
     const char* help;
-    // a ObeliskChamber.ini key with fixed values
+    // a Crest.ini key with fixed values
     const char* sec = nullptr;
     const char* key = nullptr;
     const char* def = nullptr;
@@ -236,7 +236,7 @@ constexpr const char* kOnOffAoNames[] = {"On", "Off"};
 constexpr const char* kOnOffAoVals[] = {"1", "0"};
 constexpr const char* kDetailNames[] = {"Full", "Reduced"};
 constexpr const char* kDetailVals[] = {"full", "reduced"};
-constexpr const char* kNpcNames[] = {"0.5x (fewer)", "0.75x (fewer)", "Console", "1.5x", "2x", "3x", "4x"};   // [fefw] npc_distance (ObeliskChamber_crowd.cpp)
+constexpr const char* kNpcNames[] = {"0.5x (fewer)", "0.75x (fewer)", "Console", "1.5x", "2x", "3x", "4x"};   // [fefw] npc_distance (Crest_crowd.cpp)
 constexpr const char* kNpcVals[] = {"0.5", "0.75", "1", "1.5", "2", "3", "4"};
 constexpr const char* kOffOnNames[] = {"Off", "On"};
 constexpr const char* kOffOnVals[] = {"0", "1"};
@@ -267,7 +267,7 @@ void dynres_after() {
     nxrt::nvn::backend_dynres_set(std::atof(ini("nvn", "dynres_target", "0").c_str()), std::atof(ini("nvn", "dynres_min", "0.7").c_str()),
                                   std::atof(ini("nvn", "dynres_gain", "3").c_str()));
 }
-// Settings that used to need a restart (ObeliskChamber_res.cpp, ObeliskChamber_play.cpp, the upscaler): the new value is applied to the running game.
+// Settings that used to need a restart (Crest_res.cpp, Crest_play.cpp, the upscaler): the new value is applied to the running game.
 void scale_after() { res_live_apply(false); }
 void rebuild_after() { res_live_apply(true); }
 void dynres_switch_after() {
@@ -284,7 +284,7 @@ void frame_fixes_after() { frame_set_enabled(norm(ini("fefw", "frame_fixes", "1"
 void upscaler_after() { nxrt::nvn::backend_set_upscaler(ini("dlss", "upscaler", "taau").c_str()); }
 void preset_after() { nxrt::extras::set_dlss_preset_override(std::max(0, nxrt::extras::dlss_preset_from_word(lower(ini("dlss", "preset", "default"))))); }
 void rate_after() { nxrt::nvn::backend_set_shading_rate(lower(ini("nvn", "shading_rate", "off")).c_str()); }
-// Output Size: the shared list (ObeliskChamber_presets.h kOutputChoices), then "Monitor WxH" (the display the window is on) when known.
+// Output Size: the shared list (Crest_presets.h kOutputChoices), then "Monitor WxH" (the display the window is on) when known.
 // Names are short for the narrow value box: the shape first, so the ultrawide sizes read as such.
 int output_count() { return kOutputChoiceCount + (monitor_output_value().empty() ? 0 : 1); }
 std::string output_val(int i) {
@@ -317,7 +317,7 @@ void output_set(int i) {
     const std::string v = output_val(i);
     if (!v.empty()) ini_write("fefw", "output", v);
 }
-// Graphics Preset: render scale, shadow resolution and quality together (ObeliskChamber_presets.h); -1 (Custom) when they hold anything else.
+// Graphics Preset: render scale, shadow resolution and quality together (Crest_presets.h); -1 (Custom) when they hold anything else.
 int preset_count() { return kGraphicsPresetCount; }
 int preset_get() { return graphics_preset_current(); }
 void preset_set(int i) {
@@ -1034,7 +1034,7 @@ bool row_shown(const Row& r) {
     return true;
 }
 
-// Every row back to its default. The rows over ObeliskChamber.ini keys know theirs; the others are the play settings' own defaults.
+// Every row back to its default. The rows over Crest.ini keys know theirs; the others are the play settings' own defaults.
 void reset_all() {
     int changed = 0;
     for (const Row& r : kRows) {
@@ -1065,7 +1065,7 @@ void reset_all() {
         s.audio.device = d.audio.device;
         s.audio.channels = d.audio.channels;
     });
-    NXLOG_I(kTag, "Recomp Options reset to the defaults (%d ObeliskChamber.ini rows changed, the display, frame rate and audio settings put back)", changed);
+    NXLOG_I(kTag, "Recomp Options reset to the defaults (%d Crest.ini rows changed, the display, frame rate and audio settings put back)", changed);
 }
 
 // "Yes" on the reset prompt. The prompt's choice (class vtable 0x20b0530) calls it from its A handler (0x167a880) as (this, &item) with
@@ -1113,10 +1113,10 @@ void reset_yes_clone_at(::Ctx* c) {
     if (to && mem::is_mapped(to, 16)) wr<uint64_t>(to, ptr(&g_yvt[2]));
 }
 
-// ---- Quit Game (the System menu's entry, ObeliskChamber_sysmenu.cpp) -----------------------------------------------------------------
+// ---- Quit Game (the System menu's entry, Crest_sysmenu.cpp) -----------------------------------------------------------------
 // The game's own yes / no dialog, opened the way its Return to Title entry opens one (SystemMenuItem_ExitTitle::ACall): the prompt helper
 // with a message id, a "yes" and a "no" function, then the dialog's own call that puts the cursor on No, and 12 for the menu. The message is
-// ours (kQuitMid, ObeliskChamber_msg.cpp); "yes" is the reset prompt's "yes" with our invoke and clones, "no" the reset prompt's "no" (it
+// ours (kQuitMid, Crest_msg.cpp); "yes" is the reset prompt's "yes" with our invoke and clones, "no" the reset prompt's "no" (it
 // does nothing: the dialog closes). The cursor call is found in the game's Return to Title ACall: the first direct call after the prompt
 // helper's, before its "mov w0, #12".
 constexpr uint64_t kVtExitTitle = 0x2129828;
@@ -1532,4 +1532,4 @@ void optmenu_close_list(::Ctx* c) {
     g_list_menu = 0;
     call(c, g_base + kMenuHandle, {menu, kClose});
 }
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest

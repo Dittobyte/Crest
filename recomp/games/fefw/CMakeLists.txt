@@ -33,7 +33,7 @@ set(FEFW_SITES "${CMAKE_CURRENT_LIST_DIR}/main.sites" CACHE FILEPATH "hook sites
 if(NOT "$ENV{FEFW_SITES}" STREQUAL "")
   set(FEFW_SITES "$ENV{FEFW_SITES}")  # this run only: a later build without it lifts with main.sites again
 endif()
-# a copy beside the libraries: the game build puts it next to ObeliskChamber.exe as ObeliskChamber.sites, the list the runtime checks
+# a copy beside the libraries: the game build puts it next to Crest.exe as Crest.sites, the list the runtime checks
 # hooks and mods' sites against (runtime/src/services/mods_dll.cpp)
 configure_file("${FEFW_SITES}" "${CMAKE_BINARY_DIR}/main.sites" COPYONLY)
 # the lifts run one at a time, each with FEFW_LIFT_JOBS processes, and every compile waits for all of them (target fefw_lift)

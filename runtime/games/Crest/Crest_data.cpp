@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Fire Emblem: Fortune's Weave: who the game is and what its files are called (nxrt/game.h Info). Pure data, no runtime: the launcher
 // links this part alone.
-#include "ObeliskChamber_game.h"
+#include "Crest_game.h"
 
-namespace nxrt::games::ObeliskChamber {
+namespace nxrt::games::Crest {
 
 const game::Info& data_info() {
     static const game::Info info = [] {
@@ -30,18 +30,18 @@ const game::Info& data_info() {
         g.own_upscaler = true;            // its DLSS calls go to [dlss] upscaler; [upscale] temporal modes are ignored
         g.vi_hdr_status_sdr = true;       // the SDK's answer (format 1, HDR off) gives it 0 nits: NaN tone map and bloom (core/switch2.cpp)
         g.present_interval_hz = 60;       // logic steps 60 / target per frame; the present interval is 60 / target (notes/pacing.md)
-        g.exe_name = "ObeliskChamber.exe";
+        g.exe_name = "Crest.exe";
         g.setup_exe_name = "fefw_setup.exe";
         g.launcher_ini = "fefw_launcher.ini";
-        g.game_ini = "ObeliskChamber.ini";
+        g.game_ini = "Crest.ini";
         g.shader_pack = "shader_cache.fefwshc";
         g.save_folder = "FortunesWeaveRecompPC";
-        g.jc2_mouse_default = "auto";  // the PC mouse is the game's Joy-Con 2 mouse, the last device used wins (hid.cpp, ObeliskChamber_mouse.cpp)
+        g.jc2_mouse_default = "auto";  // the PC mouse is the game's Joy-Con 2 mouse, the last device used wins (hid.cpp, Crest_mouse.cpp)
         return g;
     }();
     return info;
 }
 
-}  // namespace nxrt::games::ObeliskChamber
+}  // namespace nxrt::games::Crest
 
-void nxrt_register_game_ObeliskChamber_data() { nxrt::game::set_current(&nxrt::games::ObeliskChamber::data_info()); }
+void nxrt_register_game_Crest_data() { nxrt::game::set_current(&nxrt::games::Crest::data_info()); }
