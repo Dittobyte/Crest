@@ -248,6 +248,7 @@ void loop(Guard* g, int poll_ms, int need_polls, bool lean, int idle_poll_ms, in
                         own ? "found" : "missing", own ? own->thread_state : 0ul, own ? own->context_switches : 0ul);
                 return;
             }
+            if (probe_polls > 0) continue;   // no boost before the verdict: a guard thread that then ends could never undo it
         }
         for (ULONG i = 0; i < nthreads; i++)
             snap.mine[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mine[i].unique_thread))] =
