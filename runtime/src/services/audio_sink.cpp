@@ -95,11 +95,18 @@ std::shared_ptr<AudioSink> sink() {
                 chosen->close();
             }
 #else
-            // Until the SDL3 sink (L7), the usual null sink fallback handles both settings.
-            static std::once_flag no_host_sink;
-            std::call_once(no_host_sink, [] {
-                NXLOG_W("audio", "no host audio sink on native Linux yet: using the null sink (no sound)");
-            });
+            chosen = make_sdl3_sink();
+            if (!chosen) {
+                static std::once_flag no_host_sink;
+                std::call_once(no_host_sink, [] {
+                    NXLOG_W("audio", "SDL3 audio is not built (graphics shell off): using the null sink (no sound)");
+                });
+            } else if (!chosen->open(48000, 2)) {
+                NXLOG_W("audio", "SDL3 cannot open an output device: using the null sink (no sound)");
+                chosen.reset();
+            } else {
+                chosen->close();
+            }
 #endif
         } else if (want != "null") {
             NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());

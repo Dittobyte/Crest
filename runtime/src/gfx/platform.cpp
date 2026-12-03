@@ -28,6 +28,9 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 
 // All SDL state lives in this file. Everything runs on the thread that created the window.
 bool g_inited = false;
+#if !defined(_WIN32)
+SDL_InitFlags g_platform_flags = 0;
+#endif
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
 
@@ -353,6 +356,9 @@ bool init(const InitOptions& opt) {
         NXLOG_E(kTag, "SDL_Init failed: %s", SDL_GetError());
         return false;
     }
+#if !defined(_WIN32)
+    g_platform_flags = flags;
+#endif
     g_inited = true;
     g_quit = false;
     const int v = SDL_GetVersion();
@@ -370,7 +376,13 @@ void shutdown() {
         input::gamepad_remove_info(p.id);
     }
     g_pads.clear();
+#if defined(_WIN32)
     SDL_Quit();
+#else
+    // Audio owns its own SDL subsystem and may still be playing when the window closes.
+    SDL_QuitSubSystem(g_platform_flags);
+    g_platform_flags = 0;
+#endif
     g_inited = false;
     NXLOG_I(kTag, "shutdown");
 }

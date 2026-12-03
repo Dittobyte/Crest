@@ -16,7 +16,7 @@
 // process-wide condition variable that every waiter re-checks after each wakeup. One condition variable for the whole
 // process costs a broadcast per signal, and the runtime signals tens of times per frame, not millions; a condition
 // variable per object plus a hand-rolled multi-object wait buys nothing here and gets the lost-wakeup cases wrong.
-// The fast path -- an already-signalled object -- takes no lock at all.
+// The fast path for waits without timers -- an already-signalled object -- takes no wait lock.
 #include "nx_os_internal.h"
 
 #if !defined(_WIN32)
@@ -111,8 +111,7 @@ bool signaled_of(Obj* o) {
             pthread_mutex_unlock(&s->mu);
             return free_slot;
         }
-        case Kind::Event:
-        case Kind::Timer: return static_cast<Waitable*>(o)->signaled.load(std::memory_order_acquire);
+        case Kind::Event: return static_cast<Waitable*>(o)->signaled.load(std::memory_order_acquire);
         case Kind::Mutex: {
             // A mutex is available when nobody owns it, and a thread that already owns it re-acquires it (Win32 mutexes are
             // recursive). Without the owner test the shim's mutexes started out "not signaled" and no wait ever completed:

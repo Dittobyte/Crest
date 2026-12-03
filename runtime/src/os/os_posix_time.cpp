@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_time.cpp: time for src/os/nx_os.h -- the performance counter, tick counts, system and file times, the
-// timer-resolution calls (mmsystem.h) and the waitable timers, each with a worker thread on the shared wait rule.
+// timer-resolution calls (mmsystem.h) and the waitable timers.
 #include "nx_os_internal.h"
 
 // The SDK-shaped header whose entry points (timeBeginPeriod, timeGetDevCaps) live in this file.
@@ -12,7 +12,6 @@
 #include <pthread.h>
 #include <time.h>
 
-#include <atomic>
 #include <cstdint>
 
 using namespace nxos;
@@ -22,9 +21,7 @@ using namespace nxos;
 // ==================================================================================================================
 BOOL QueryPerformanceCounter(LARGE_INTEGER* out) {
     if (!out) return FALSE;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    out->QuadPart = static_cast<LONGLONG>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    out->QuadPart = static_cast<LONGLONG>(monotonic_now_ns());
     return TRUE;
 }
 
@@ -34,17 +31,9 @@ BOOL QueryPerformanceFrequency(LARGE_INTEGER* out) {
     return TRUE;
 }
 
-static uint64_t monotonic_ns() {
-    LARGE_INTEGER f{}, c{};
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    if (f.QuadPart <= 0) return 0;
-    return static_cast<uint64_t>((static_cast<double>(c.QuadPart) * 1e9) / static_cast<double>(f.QuadPart));
-}
-
 DWORD GetTickCount(void) { return static_cast<DWORD>(GetTickCount64() & 0xFFFFFFFFu); }
 
-ULONGLONG GetTickCount64(void) { return monotonic_ns() / 1000000ull; }
+ULONGLONG GetTickCount64(void) { return monotonic_now_ns() / 1000000ull; }
 
 static void fill_systemtime(LPSYSTEMTIME st, const struct tm& t) {
     st->wYear = static_cast<WORD>(t.tm_year + 1900);
@@ -158,81 +147,53 @@ void GetSystemTimePreciseAsFileTime(LPFILETIME ft) { GetSystemTimeAsFileTime(ft)
 // ---- waitable timers ----------------------------------------------------------------------------------------------
 namespace {
 
-void* timer_worker(void* p) {
-    auto* t = static_cast<TimerObj*>(p);
-    pthread_mutex_lock(&t->mu);
-    while (!t->stop) {
-        const uint64_t gen = t->generation;
-        const uint64_t due = t->due_ns;
-        if (due == 0) {
-            pthread_cond_wait(&t->cv, &t->mu);
-            continue;
-        }
-        const uint64_t now = monotonic_ns();
-        if (due > now) {
-            const uint64_t delta = due - now;
-            struct timespec dl{};
-            clock_gettime(CLOCK_REALTIME, &dl);   // see make_deadline: every condvar here is on the realtime clock
-            dl.tv_sec += static_cast<time_t>(delta / 1000000000ull);
-            dl.tv_nsec += static_cast<long>(delta % 1000000000ull);
-            if (dl.tv_nsec >= 1000000000L) {
-                dl.tv_sec += 1;
-                dl.tv_nsec -= 1000000000L;
-            }
-            pthread_cond_timedwait(&t->cv, &t->mu, &dl);
-            continue;   // re-read the generation: a re-arm wins over the deadline
-        }
-        if (t->generation != gen) continue;
-        t->signaled.store(true, std::memory_order_release);
-        t->epoch.fetch_add(1);
-        wait_note();
-        if (t->period_ns) {
-            t->due_ns = now + t->period_ns;
-        } else {
-            t->due_ns = 0;   // one-shot: disarmed until the next SetWaitableTimer
-            pthread_cond_wait(&t->cv, &t->mu);
-        }
-    }
-    pthread_mutex_unlock(&t->mu);
-    return nullptr;
-}
+// Cap requests far beyond any runtime session at the kernel's signed nanosecond limit.
+constexpr uint64_t kTimerLimitNs = INT64_MAX;
 
 }  // namespace
 
+void nxos::timer_update(TimerObj* t, uint64_t now) {
+    if (t->due_ns == 0 || t->due_ns > now) return;
+    if (t->signaled_ns == 0) t->signaled_ns = t->due_ns;
+    // Keep the original phase when waits are late. Do not return one signal per missed period.
+    t->due_ns = t->period_ns ? now + t->period_ns - (now - t->due_ns) % t->period_ns : 0;
+}
+
 HANDLE nxos_create_waitable_timer(const char* name, DWORD flags, DWORD) {
     (void)name;
-    auto* t = new TimerObj();
-    t->manual = (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0;
-    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION uses the same worker and timed wait as other timers.
-    // Joinable, not detached: ~TimerObj joins it so the mutex and the condition variable outlive the wait (see
-    // nx_os_internal.h). A detached worker would be waiting on destroyed objects the moment CloseHandle ran.
-    if (pthread_create(&t->worker, nullptr, timer_worker, t) != 0) {
-        delete t;
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
-    t->worker_started = true;
-    return t;
+    // Both resolutions can use the native deadline. Waiters block directly on it instead of waking a worker first.
+    return new TimerObj((flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0);
 }
 
 BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER* due, LONG period, void*, void*, BOOL) {
     auto* t = as<TimerObj>(h, Kind::Timer);
-    if (!t || !due) {
+    if (!t) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    const uint64_t now = monotonic_ns();
-    // due->QuadPart is 100 ns units; negative means relative to now (frame_limiter.cpp:78, timestep.cpp:202).
-    const int64_t q = due->QuadPart;
-    const uint64_t target = q < 0 ? now + static_cast<uint64_t>(-q) * 100ull : static_cast<uint64_t>(q) * 100ull;
+    if (!due || period < 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
 
-    pthread_mutex_lock(&t->mu);
-    t->due_ns = target;
+    pthread_mutex_lock(&g_wait_mu);
+    const int64_t q = due->QuadPart;
+    uint64_t delta_100ns = 0;
+    if (q < 0) {
+        delta_100ns = 0 - static_cast<uint64_t>(q);
+    } else {
+        // Absolute inputs are UTC FILETIMEs. Sample wall time first so preemption between the clocks cannot make a wait end early.
+        timespec wall{};
+        clock_gettime(CLOCK_REALTIME, &wall);
+        const uint64_t utc = filetime_of(wall);
+        if (static_cast<uint64_t>(q) > utc) delta_100ns = static_cast<uint64_t>(q) - utc;
+    }
+    const uint64_t now = monotonic_now_ns();
+    t->due_ns = delta_100ns > (kTimerLimitNs - now) / 100 ? kTimerLimitNs : now + delta_100ns * 100;
     t->period_ns = period > 0 ? static_cast<uint64_t>(period) * 1000000ull : 0;
-    t->generation++;
-    if (!t->manual) t->signaled.store(false, std::memory_order_release);
-    pthread_cond_broadcast(&t->cv);
-    pthread_mutex_unlock(&t->mu);
+    t->signaled_ns = 0;
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_wait_mu);
     return TRUE;
 }
 
@@ -249,13 +210,13 @@ BOOL CancelWaitableTimer(HANDLE h) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    pthread_mutex_lock(&t->mu);
+    pthread_mutex_lock(&g_wait_mu);
+    // Cancel disarms future expirations but does not clear a signal that has already arrived.
+    timer_update(t, monotonic_now_ns());
     t->due_ns = 0;
     t->period_ns = 0;
-    t->generation++;
-    t->signaled.store(false, std::memory_order_release);
-    pthread_cond_broadcast(&t->cv);
-    pthread_mutex_unlock(&t->mu);
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_wait_mu);
     return TRUE;
 }
 

@@ -128,6 +128,9 @@ void nx_os_crash_note(const char* text, size_t size);
 #include <filesystem>
 #include <string>
 
+// Sleep to an absolute CLOCK_MONOTONIC deadline. Returns false if the sleep could not be made.
+bool nx_os_sleep_until_ns(uint64_t deadline);
+
 // Native Linux implementations for WIC and the PE code-mod loader.
 bool nx_os_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err);
 std::filesystem::path nx_os_executable_path(std::error_code& ec);

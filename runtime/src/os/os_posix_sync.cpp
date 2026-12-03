@@ -2,8 +2,8 @@
 // From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_sync.cpp: synchronisation for src/os/nx_os.h -- SRWLOCK, CONDITION_VARIABLE, CRITICAL_SECTION, and the waitable
 // objects: WaitForSingleObject / WaitForMultipleObjects, events, (named) mutexes and semaphores. Every wait follows the one
-// rule at the top of os_posix.cpp: an atomic predicate per object, one process-wide condition variable. Waitable timers are
-// in os_posix_time.cpp.
+// rule at the top of os_posix.cpp: one process-wide condition variable for state changes. Waits with timers also wake
+// directly at the next timer deadline.
 #include "nx_os_internal.h"
 
 #if !defined(_WIN32)
@@ -216,6 +216,59 @@ DWORD wait_with_named(Obj* const* objs, DWORD count, BOOL all, DWORD ms) {
     }
 }
 
+DWORD wait_with_timers(Obj* const* objs, DWORD count, BOOL all, DWORD ms) {
+    const uint64_t timeout = ms == INFINITE ? UINT64_MAX : monotonic_now_ns() + ms * 1000000ull;
+    pthread_mutex_lock(&g_wait_mu);
+    for (;;) {
+        const uint64_t now = monotonic_now_ns();
+        uint64_t wake_at = timeout;
+        DWORD hit = count;
+        bool all_ready = true;
+        for (DWORD i = 0; i < count; ++i) {
+            bool ready;
+            if (objs[i]->kind == Kind::Timer) {
+                auto* t = static_cast<TimerObj*>(objs[i]);
+                timer_update(t, now);
+                // A late scheduler wake must not let a timer due after the caller's timeout win the wait.
+                ready = t->signaled_ns != 0 && t->signaled_ns <= timeout;
+                if (!ready && t->due_ns != 0) wake_at = std::min(wake_at, t->due_ns);
+            } else {
+                ready = signaled_of(objs[i]);
+            }
+            if (!ready) all_ready = false;
+            else if (!all) {
+                hit = i;   // wait-any returns the lowest ready index
+                break;
+            }
+        }
+        if (all ? all_ready : hit != count) {
+            const DWORD first = all ? 0 : hit;
+            const DWORD end = all ? count : hit + 1;
+            // Check and consume under the same lock so one auto-reset expiration can't satisfy two waiters.
+            for (DWORD i = first; i < end; ++i) {
+                if (objs[i]->kind != Kind::Timer) continue;
+                auto* t = static_cast<TimerObj*>(objs[i]);
+                if (!t->manual) t->signaled_ns = 0;
+            }
+            pthread_mutex_unlock(&g_wait_mu);
+            // The existing non-timer consumers may take an object lock, so run those outside the wait lock.
+            for (DWORD i = first; i < end; ++i)
+                if (objs[i]->kind != Kind::Timer) consume(objs[i]);
+            return WAIT_OBJECT_0 + first;
+        }
+        if (now >= timeout) {
+            pthread_mutex_unlock(&g_wait_mu);
+            return WAIT_TIMEOUT;
+        }
+        if (wake_at == UINT64_MAX) {
+            pthread_cond_wait(&g_wait_cv, &g_wait_mu);
+        } else {
+            const timespec deadline{static_cast<time_t>(wake_at / kNsPerSecond), static_cast<long>(wake_at % kNsPerSecond)};
+            pthread_cond_clockwait(&g_wait_cv, &g_wait_mu, CLOCK_MONOTONIC, &deadline);
+        }
+    }
+}
+
 DWORD wait_any(const HANDLE* handles, DWORD count, BOOL all, DWORD ms) {
     if (!handles || count == 0 || count > MAXIMUM_WAIT_OBJECTS) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -223,6 +276,7 @@ DWORD wait_any(const HANDLE* handles, DWORD count, BOOL all, DWORD ms) {
     }
     Obj* objs[MAXIMUM_WAIT_OBJECTS];
     bool named = false;
+    bool has_timer = false;
     for (DWORD i = 0; i < count; i++) {
         objs[i] = as_obj(handles[i]);
         if (!objs[i]) {
@@ -230,8 +284,10 @@ DWORD wait_any(const HANDLE* handles, DWORD count, BOOL all, DWORD ms) {
             return WAIT_FAILED;
         }
         named |= as_named(objs[i]) != nullptr;
+        has_timer |= objs[i]->kind == Kind::Timer;
     }
     if (named) return wait_with_named(objs, count, all, ms);
+    if (has_timer) return wait_with_timers(objs, count, all, ms);
 
     struct timespec dl{};
     const bool timed = ms != INFINITE;

@@ -121,31 +121,13 @@ struct SemaphoreObj : Waitable {
     ~SemaphoreObj() override { pthread_mutex_destroy(&mu); }
 };
 
-struct TimerObj : Waitable {
-    bool manual = false;
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    pthread_t worker{};
-    bool worker_started = false;
-    bool stop = false;
-    uint64_t due_ns = 0;
+struct TimerObj : Obj {
+    const bool manual;
+    // The shared wait mutex guards the deadline and signal state, including auto-reset consumption.
+    uint64_t signaled_ns = 0;   // first unconsumed expiration, 0 when nonsignaled
+    uint64_t due_ns = 0;   // absolute CLOCK_MONOTONIC, 0 when disarmed
     uint64_t period_ns = 0;
-    uint64_t generation = 0;
-    TimerObj() : Waitable(Kind::Timer) {}
-    // The worker owns the mutex and the condition variable while it waits on them, so it has to be joined before they
-    // are destroyed: CloseHandle on a timer stops the worker first (os_posix.cpp).
-    ~TimerObj() override {
-        if (worker_started) {
-            pthread_mutex_lock(&mu);
-            stop = true;
-            due_ns = 0;
-            pthread_cond_broadcast(&cv);
-            pthread_mutex_unlock(&mu);
-            pthread_join(worker, nullptr);
-        }
-        pthread_mutex_destroy(&mu);
-        pthread_cond_destroy(&cv);
-    }
+    explicit TimerObj(bool manual_reset) : Obj(Kind::Timer), manual(manual_reset) {}
 };
 
 struct FindObj : Obj {
@@ -201,6 +183,16 @@ void make_deadline(struct timespec* ts, DWORD ms);
 bool past(const struct timespec& ts);
 bool signaled_of(Obj* o);
 void consume(Obj* o);
+
+// ---- waitable timer deadlines (os_posix_time.cpp) ------------------------------------------------------------------
+constexpr uint64_t kNsPerSecond = 1000000000;
+inline uint64_t monotonic_now_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * kNsPerSecond + ts.tv_nsec;
+}
+// Materialize elapsed expirations under g_wait_mu. Expirations coalesce into one signal.
+void timer_update(TimerObj* t, uint64_t now);
 
 // ---- the calling thread (os_posix_thread.cpp) --------------------------------------------------------------------
 DWORD self_tid();

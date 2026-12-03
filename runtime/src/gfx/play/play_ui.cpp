@@ -1115,8 +1115,12 @@ void audio_page(Page& p) {
         }
         ImGui::EndCombo();
     }
+#if defined(_WIN32)
     restart_badge();
     tip("Where the sound plays. The game opens its audio device once, so a new choice takes effect at the next start. [audio] device in the ini wins over this.");
+#else
+    tip("Where the sound plays. The running game opens another device within a second. NXRT_AUDIO_DEVICE overrides this choice.");
+#endif
     const bool surround = a.channels == 6;
     if (ImGui::BeginCombo("Speakers", surround ? "5.1 surround" : "Stereo")) {
         if (ImGui::Selectable("Stereo", !surround) && surround) {
