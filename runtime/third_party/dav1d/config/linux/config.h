@@ -1,6 +1,10 @@
 /* Based on the vendored config/config.h and the feature checks of upstream VideoLAN dav1d 1.5.1 (BSD-2-Clause, COPYING).
- * This is the x86-64 glibc configuration for -Denable_asm=false -Dbitdepths=8. L8 adds ELF assembly. */
+ * This is the x86-64 glibc configuration for -Dbitdepths=8, with ELF assembly when NXRT_DAV1D_ASM is on. */
 #pragma once
+
+#ifndef NXRT_DAV1D_ASM
+#define NXRT_DAV1D_ASM 0
+#endif
 
 #define ARCH_AARCH64 0
 #define ARCH_ARM 0
@@ -22,7 +26,7 @@
 #define ENDIANNESS_BIG 0
 
 #define HAVE_ALIGNED_ALLOC 1
-#define HAVE_ASM 0
+#define HAVE_ASM NXRT_DAV1D_ASM
 #define HAVE_AVX512ICL 0
 #define HAVE_C11_GENERIC 1
 #define HAVE_CLOCK_GETTIME 1

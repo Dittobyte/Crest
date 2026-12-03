@@ -33,8 +33,14 @@ if(NXRT_DAV1D)
     target_link_libraries(nxrt PUBLIC nxrt_dav1d)
     target_compile_definitions(nxrt PRIVATE NXRT_HAVE_DAV1D=1)
     if(NXRT_LINUX)
+        # A system dav1d header does not mean the vendored decoder is linked.
+        set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/../tests/test_linux_dav1d.cpp"
+                     APPEND PROPERTY COMPILE_DEFINITIONS NXRT_HAVE_DAV1D=1)
+    endif()
+    if(NXRT_LINUX AND NOT NXRT_DAV1D_ASM)
         target_compile_definitions(nxrt PRIVATE NXRT_DAV1D_ASM_BUILT=0)
-        message(STATUS "nxrt: dav1d is C only on Linux until L8 adds ELF assembly; 1440p movies may fall behind audio")
+        message(STATUS "nxrt: dav1d is C only (NXRT_DAV1D_ASM=OFF); 1440p movies may fall behind audio. "
+                       "With NASM 2.14+ installed, configure with -DNXRT_DAV1D_ASM=ON to build the assembly.")
     elseif(NXRT_DAV1D_ASM)
         target_compile_definitions(nxrt PRIVATE NXRT_DAV1D_ASM_BUILT=1)
         message(STATUS "nxrt: dav1d with its x86-64 assembly (NASM: ${NXRT_NASM})")

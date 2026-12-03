@@ -6,8 +6,14 @@
 # what meson writes for NASM on x86_64 Windows.
 # NASM: on PATH, in NXRT_NASM_DIR (cache variable) or in $ENV{NX_TOOLCHAIN}/bin, or name the exe with -DNXRT_NASM=<path>.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(NXRT_DAV1D_ASM OFF CACHE BOOL "Build dav1d's x86-64 assembly (Linux ELF assembly is planned for L8)" FORCE)
-    set(NXRT_DAV1D_ASM OFF)
+    set(NXRT_NASM_DIR "$ENV{NX_TOOLCHAIN}/bin" CACHE PATH "extra folder searched for nasm")
+    find_program(NXRT_NASM nasm HINTS "${NXRT_NASM_DIR}")
+    if(NXRT_NASM)
+        set(_d1d_asm_default ON)
+    else()
+        set(_d1d_asm_default OFF)
+    endif()
+    option(NXRT_DAV1D_ASM "Build dav1d's x86-64 assembly (needs NASM 2.14+)" ${_d1d_asm_default})
     set(_d1d_config "${CMAKE_CURRENT_SOURCE_DIR}/config/linux")
     set(_d1d_thread "${CMAKE_CURRENT_SOURCE_DIR}/src/posix/thread.c")
 else()
@@ -37,6 +43,20 @@ if(NXRT_DAV1D_ASM)
                filmgrain_avx2 ipred_avx2 loopfilter_avx2 looprestoration_avx2 mc_avx2
                filmgrain_sse ipred_sse loopfilter_sse looprestoration_sse mc_sse)
         set(_in "${CMAKE_CURRENT_SOURCE_DIR}/src/x86/${_a}.asm")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            # VideoLAN dav1d 1.5.1 (BSD-2-Clause, COPYING), src/meson.build: elf64 selects the System V ABI.
+            set(_out "${CMAKE_CURRENT_BINARY_DIR}/asm/${_a}.o")
+            add_custom_command(OUTPUT "${_out}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/asm"
+                COMMAND "${NXRT_NASM}" -f elf64 -I "${CMAKE_CURRENT_SOURCE_DIR}/src/" -I "${_d1d_config}/"
+                        -MQ "${_out}" -MD "${_out}.d" "${_in}" -o "${_out}"
+                DEPENDS "${_in}" "${_d1d_config}/config.asm" "${CMAKE_CURRENT_SOURCE_DIR}/src/ext/x86/x86inc.asm"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/src/x86/filmgrain_common.asm"
+                DEPFILE "${_out}.d"
+                COMMENT "NASM ${_a}.asm" VERBATIM)
+            list(APPEND _d1d_asm "${_out}")
+            continue()
+        endif()
         set(_out "${CMAKE_CURRENT_BINARY_DIR}/asm/${_a}.obj")
         add_custom_command(OUTPUT "${_out}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/asm"

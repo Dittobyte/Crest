@@ -127,7 +127,11 @@ constexpr const char* kTag = "movie";
 #endif
 // make-release.ps1 refuses a fefw_rt.dll holding "NXRT_DAV1D_ASM=OFF": only the C-only build has the string.
 #if NXRT_DAV1D_ASM_BUILT
+#if defined(_WIN32)
 constexpr const char* kDav1dBuild = "x86-64 assembly";
+#else
+constexpr const char* kDav1dBuild = "with its x86-64 assembly";
+#endif
 #else
 constexpr const char* kDav1dBuild = "C only (NXRT_DAV1D_ASM=OFF, slow)";
 #endif
@@ -1020,7 +1024,7 @@ bool install_movie_decoder_hle() {
 #if defined(_WIN32)
         NXLOG_W(kTag, "dav1d was built without its assembly: 1440p movies may fall behind their sound (a runtime built with NASM fixes it)");
 #else
-        NXLOG_W(kTag, "dav1d uses its C decoder on native Linux until L8: 1440p movies may fall behind their sound");
+        NXLOG_W(kTag, "dav1d was built without its assembly: 1440p movies may fall behind their sound (build with NASM and NXRT_DAV1D_ASM=ON)");
 #endif
 #endif
     });
