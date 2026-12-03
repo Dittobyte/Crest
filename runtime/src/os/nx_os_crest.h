@@ -76,7 +76,7 @@ struct SymbolInfo;
 }
 
 void nx_os_symbols_snapshot();
-size_t nx_os_symbols_load(bool include_static);
+size_t nx_os_symbols_load();
 size_t nx_os_symbols_count();
 std::string nx_os_symbols_path();
 nxrt::SymbolInfo nx_os_symbols_lookup(uint64_t host_addr);

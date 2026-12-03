@@ -14,6 +14,10 @@
 #include <optional>
 #include <thread>
 
+#if !defined(_WIN32)
+#include <filesystem>
+#endif
+
 #include "nxrt/kernel.h"
 #include "nxrt/memguard.h"
 #include "nxrt/config.h"
@@ -151,6 +155,7 @@ std::string json_escape(const std::string& s) {
 }
 
 void make_dirs(const std::string& path) {
+#if defined(_WIN32)
     std::string cur;
     for (size_t i = 0; i < path.size(); i++) {
         const char ch = path[i];
@@ -158,17 +163,29 @@ void make_dirs(const std::string& path) {
         if ((ch == '\\' || ch == '/') && i > 2) CreateDirectoryA(cur.c_str(), nullptr);
     }
     CreateDirectoryA(path.c_str(), nullptr);
+#else
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+#endif
 }
 
 std::string parent_dir(const std::string& p) {
+#if defined(_WIN32)
     const size_t i = p.find_last_of("\\/");
     return i == std::string::npos ? std::string() : p.substr(0, i);
+#else
+    return std::filesystem::path(p).parent_path().string();
+#endif
 }
 
 std::string join(const std::string& a, const std::string& b) {
+#if defined(_WIN32)
     if (a.empty()) return b;
     const char l = a.back();
     return (l == '\\' || l == '/') ? a + b : a + "\\" + b;
+#else
+    return (std::filesystem::path(a) / b).string();
+#endif
 }
 
 
@@ -419,7 +436,12 @@ bool init() {
         std::string rf = config_get_str("test", "regions", "");
         if (rf.empty()) {
             const std::string cand = join(parent_dir(s.script), "regions.tsv");
+#if defined(_WIN32)
             if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) rf = cand;
+#else
+            std::error_code ec;
+            if (std::filesystem::exists(cand, ec)) rf = cand;
+#endif
         }
         if (!rf.empty()) {
             std::string err;

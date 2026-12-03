@@ -53,7 +53,12 @@ std::mutex g_qmu;
 std::condition_variable g_qcv;
 std::vector<std::string> g_queue;          // formatted lines, newline included
 bool g_queue_flush = false;                // a queued warning: the writer flushes after this batch
+#if defined(_WIN32)
 bool g_writer_started = false;
+#else
+std::thread g_writer;
+bool g_writer_stopping = false;            // set with both g_mu and g_qmu held
+#endif
 int g_async = -1;                          // -1: not read yet
 
 // [log] repeat_limit (default 30; env NXRT_LOG_REPEAT_LIMIT; 0 = off): at most this many Info / Debug / Trace lines from one call site
@@ -92,7 +97,12 @@ void writer_loop() {
     for (;;) {
         {
             std::unique_lock<std::mutex> q(g_qmu);
+#if defined(_WIN32)
             g_qcv.wait(q, [] { return !g_queue.empty(); });
+#else
+            g_qcv.wait(q, [] { return g_writer_stopping || !g_queue.empty(); });
+            if (g_writer_stopping && g_queue.empty()) return;
+#endif
         }
         std::lock_guard<std::recursive_mutex> f(g_fmu);
         bool flush;
@@ -108,6 +118,28 @@ void writer_loop() {
         batch.clear();
     }
 }
+
+#if !defined(_WIN32)
+// Normal Linux exit runs static destructors with other threads still alive. Drain and join the writer
+// before the queue and its condition variable are destroyed. Late log calls write synchronously.
+void stop_writer_at_exit() {
+    {
+        std::lock_guard<std::recursive_mutex> g(g_mu);
+        std::lock_guard<std::mutex> q(g_qmu);
+        g_writer_stopping = true;
+    }
+    g_qcv.notify_one();
+    if (g_writer.joinable()) g_writer.join();
+}
+
+bool start_writer() {   // g_mu held
+    if (g_writer.joinable()) return true;
+    static const bool exit_hook = std::atexit(stop_writer_at_exit) == 0;
+    if (!exit_hook) return false;
+    g_writer = std::thread(writer_loop);
+    return true;
+}
+#endif
 
 bool async_on() { return g_async > 0; }   // g_mu held
 
@@ -315,7 +347,11 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     }
 
     std::lock_guard<std::recursive_mutex> g(g_mu);
+#if defined(_WIN32)
     const bool async = async_on();
+#else
+    const bool async = async_on() && !g_writer_stopping;
+#endif
     std::string note;   // a repeat-limit summary that goes before this line
     // the start-up settings dump ("config" lines, all from one format) is always kept whole
     if (g_repeat_limit > 0 && li > static_cast<int>(LogLevel::Warn) && fmt && !(tag && std::strcmp(tag, "config") == 0)) {
@@ -361,16 +397,22 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
         if (!note.empty()) out = note + "\n";
         out += line;
         out += '\n';
+#if defined(_WIN32)
         if (async && li > static_cast<int>(LogLevel::Error)) {
+#else
+        if (async && li > static_cast<int>(LogLevel::Error) && start_writer()) {
+#endif
             {
                 std::lock_guard<std::mutex> q(g_qmu);
                 g_queue.push_back(std::move(out));
                 if (li <= static_cast<int>(LogLevel::Warn)) g_queue_flush = true;
             }
+#if defined(_WIN32)
             if (!g_writer_started) {
                 g_writer_started = true;
                 std::thread(writer_loop).detach();
             }
+#endif
             g_qcv.notify_one();
         } else {
             // synchronous: errors (a crash report must be on disk), or [log] async = false (the old path: flush on warnings and every 100 lines)

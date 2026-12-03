@@ -359,7 +359,6 @@ SymbolInfo symbols_lookup(uint64_t host_addr) {
 
 #else
 #include "nx_os_crest.h"
-#include "nxrt/config.h"
 #include "nxrt/log.h"
 
 #include <cstdio>
@@ -386,7 +385,7 @@ std::string hex64(uint64_t v) {
 }  // namespace
 
 size_t symbols_load_map(const char* map_path) {
-    if (!map_path) return nx_os_symbols_load(config_get_bool("diag", "linux_elf_symbols", false));
+    if (!map_path) return nx_os_symbols_load();
     map_unavailable();
     return 0;
 }

@@ -14,6 +14,10 @@
 #include <string>
 #include <thread>
 
+#if !defined(_WIN32)
+#include <algorithm>
+#endif
+
 #include "nxrt/game.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -31,6 +35,13 @@ constexpr uint64_t kBase = 0x5000000000ull;          // the fake "main module" b
 const char* kWorld = "4b5e8635-0f43-4ffb-9427-2e62186e517d";
 const char* kAreaA = "4ca69978-0000-4000-8000-000000000001";
 const char* kAreaB = "4ca69978-0000-4000-8000-000000000002";
+
+#if !defined(_WIN32)
+std::string fixture_path(std::string p) {
+    std::replace(p.begin(), p.end(), '\\', '/');
+    return p;
+}
+#endif
 
 // A fake game whose memory has the shape the probes read: gpGameState -> CGameStateMP1 -> world array; CStateManager -> CGameState (igt),
 // GameLogic -> player -> transform. The toy simulation: UP walks +y, left stick strafes +x, A raises z, igt counts.
@@ -64,7 +75,11 @@ struct Rig {
 
     explicit Rig(const char* name) {
         cur = this;
+#if defined(_WIN32)
         out = std::string("tt_test_out\\") + name;
+#else
+        out = std::string("tt_test_out/") + name;
+#endif
         mgr = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x4f0000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         cgs = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x101000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         tt_guid_to_bytes(kWorld, gs);
@@ -132,16 +147,28 @@ void fake_quit(::Ctx* c) { Rig* r = Rig::cur; r->quit_reason = c->x[1]; r->pendi
 void on_exit_code(int code) { if (Rig::cur) Rig::cur->exit_code_seen = code; }
 
 std::string slurp(const std::string& p) {
+#if defined(_WIN32)
     std::ifstream f(p, std::ios::binary);
+#else
+    std::ifstream f(fixture_path(p), std::ios::binary);
+#endif
     std::stringstream ss;
     ss << f.rdbuf();
     return ss.str();
 }
+#if defined(_WIN32)
 void spit(const std::string& p, const std::string& t) { std::ofstream f(p, std::ios::binary); f << t; }
+#else
+void spit(const std::string& p, const std::string& t) { std::ofstream f(fixture_path(p), std::ios::binary); f << t; }
+#endif
 
 std::string scriptfile(const char* name, const std::string& text) {
     CreateDirectoryA("tt_test_out", nullptr);
+#if defined(_WIN32)
     const std::string p = std::string("tt_test_out\\") + name;
+#else
+    const std::string p = std::string("tt_test_out/") + name;
+#endif
     spit(p, text);
     return p;
 }
@@ -153,7 +180,14 @@ void begin(Rig& r, std::initializer_list<std::pair<const char*, std::string>> kv
     nxrt::config_set("test", "out", r.out.c_str());
     nxrt::config_set("test", "frame_source", "manual");
     nxrt::config_set("test", "game_base", std::to_string(kBase).c_str());
+#if defined(_WIN32)
     for (auto& p : kv) nxrt::config_set("test", p.first, p.second.c_str());
+#else
+    for (auto& p : kv) {
+        const bool path = !std::strcmp(p.first, "replay") || !std::strcmp(p.first, "record") || !std::strcmp(p.first, "regions");
+        nxrt::config_set("test", p.first, path ? fixture_path(p.second).c_str() : p.second.c_str());
+    }
+#endif
     r.layout();
     r.exit_code_seen = -999;
     r.pending = false;

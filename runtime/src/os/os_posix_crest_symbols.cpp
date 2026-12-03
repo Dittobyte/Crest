@@ -159,12 +159,15 @@ std::string display_name(const std::string& raw) {
     return pretty ? std::string(pretty.get()) : raw;
 }
 
-Snapshot load_symbols(bool include_static) {
+Snapshot load_symbols() {
     Snapshot snap = snapshot_images();
     for (Image& img : snap.images) {
-        read_symbols(img, include_static);
+        // The executable's private symbols are the counterpart to its Windows linker map.
+        // Shared libraries need only their dynamic symbols.
+        const bool main = img.path == "/proc/self/exe";
+        read_symbols(img, main);
         snap.count += img.entries.size();
-        if (img.path == "/proc/self/exe" && !img.entries.empty()) snap.path = img.path;
+        if (main && !img.entries.empty()) snap.path = img.path;
     }
     return snap;
 }
@@ -179,15 +182,8 @@ void nx_os_symbols_snapshot() {
     g_snapshot.compare_exchange_strong(empty, modules, std::memory_order_release, std::memory_order_relaxed);
 }
 
-size_t nx_os_symbols_load(bool include_static) {
-    const Snapshot* symbols;
-    if (include_static) {
-        static const auto* all = new const Snapshot(load_symbols(true));
-        symbols = all;
-    } else {
-        static const auto* dynamic = new const Snapshot(load_symbols(false));
-        symbols = dynamic;
-    }
+size_t nx_os_symbols_load() {
+    static const auto* symbols = new const Snapshot(load_symbols());
     g_snapshot.store(symbols, std::memory_order_release);
     return symbols->count;
 }

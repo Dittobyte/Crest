@@ -51,7 +51,11 @@ bool init(const InitOptions& opt) {
     cpu_limit_apply();          // [sched] cpu_limit (potato mode): before any thread pool sizes itself
     if (opt.load_symbols) {
         size_t n = symbols_load_map();
+#if defined(_WIN32)
         NXLOG_I("runtime", "host symbols: %zu from the linker map%s%s", n, n ? " " : " (no map next to the exe or in its PDB's folder: host frames show module+offset only)", n ? symbols_map_path().c_str() : "");
+#else
+        NXLOG_I("runtime", "host symbols: %zu from ELF (executable and loaded libraries)", n);
+#endif
     }
     if (opt.crash_handler) crash_install();
     bool ok = true;
