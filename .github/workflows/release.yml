@@ -191,7 +191,7 @@ jobs:
           apt-get update -q
           apt-get install -y --no-install-recommends ca-certificates curl gnupg git build-essential ninja-build nasm pkg-config python3-pip
           apt-get install -y --no-install-recommends libasound2-dev libpulse-dev libpipewire-0.3-dev
-          apt-get install -y --no-install-recommends libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev
+          apt-get install -y --no-install-recommends libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev
           apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev libdrm-dev libgbm-dev libudev-dev
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/llvm.asc
           gpg --dearmor -o /usr/share/keyrings/llvm.gpg /tmp/llvm.asc
