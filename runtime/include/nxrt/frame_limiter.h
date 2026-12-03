@@ -44,6 +44,12 @@ public:
     // Restart the schedule (after a pause, a minimise, a mode change).
     void reset_schedule();
 
+    // [latency] vblank_lock (vblank_lock.h; technique from Recompia): the period measured on the display replaces 1e9 / effective_fps() while
+    // now_ns() < valid_until_ns and the two are within 1 % of each other; a late frame then skips whole periods instead of moving the schedule.
+    // 0 (or an expired one): the schedule is exactly the free one. shift_schedule moves the schedule's next start (positive: later). Any thread.
+    void set_vblank_period(double period_ns, uint64_t valid_until_ns);
+    void shift_schedule(double ns);
+
     struct Stats {
         uint64_t frames = 0;            // frame intervals measured (begin_frame calls minus one)
         double mean_ms = 0;             // mean interval between frame starts

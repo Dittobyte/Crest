@@ -48,6 +48,8 @@ struct FrameLimiter::Impl {
     std::size_t late_n = 0, late_pos = 0;
     uint64_t overran_frames = 0;             // frames that did not have to wait
     uint64_t last_wait = 0, last_late = 0;
+    double vblank_period = 0.0;              // [latency] vblank_lock: the display's period (0: none), used while now < vblank_until
+    uint64_t vblank_until = 0;
 
     // Used only by begin_frame, which is called from one thread per limiter.
     double overshoot_ema_ns = 0.0;  // average of (actual wake - requested wake) of the timer
@@ -170,13 +172,19 @@ uint64_t FrameLimiter::begin_frame_nohook() {
         return entry;
     }
 
-    const double period = 1e9 / fps;
+    double period = 1e9 / fps;
     double next;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         const double now = static_cast<double>(entry);
+        // [latency] vblank_lock (technique from Recompia): the display's measured period, and a late frame keeps the phase
+        const bool vblank = s.vblank_period > 0.0 && entry < s.vblank_until && std::fabs(s.vblank_period - period) <= 0.01 * period;
+        if (vblank) period = s.vblank_period;
         if (!s.has_sched) {
             next = now;
+        } else if (vblank) {
+            next = s.sched_ns + period;
+            if (now > next + 0.5 * period) next += std::floor((now - next) / period) * period;  // missed slots: start now, on the last slot passed
         } else {
             next = s.sched_ns + period;
             if (now > next + kResyncPeriods * period) next = now;  // stall: restart from now, no catch-up burst
@@ -211,6 +219,17 @@ uint64_t FrameLimiter::begin_frame_nohook() {
         s.record_locked(start);
     }
     return start;
+}
+
+void FrameLimiter::set_vblank_period(double period_ns, uint64_t valid_until_ns) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->vblank_period = period_ns > 0.0 ? period_ns : 0.0;
+    impl_->vblank_until = period_ns > 0.0 ? valid_until_ns : 0;
+}
+
+void FrameLimiter::shift_schedule(double ns) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->has_sched) impl_->sched_ns += ns;
 }
 
 void FrameLimiter::reset_schedule() {
