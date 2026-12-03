@@ -460,8 +460,11 @@ built and tested before it is committed, and design and integration decisions ar
   into per-topic files (`6013477f`, `fa511025`), got SRWLOCK and condition variables on the futex (`b1d4b6d3`), `SuspendThread` and
   `GetThreadContext` through a signal on Linux (`368d0b02`, which covers the sampler and watchdog item of L11) and named mutexes seen
   by other processes (`435c7e24`, which covers the core-slot item of L6). The Android files (`os_android_*`) are not taken.
-  `os_posix_mem.cpp` there now reads Recompia-only state (`nxrt/notices.h`, `nxrt/platform_facts.h`, `zero_reclaim`, phone section
-  folders); those calls get a small seam (`nx_os_host_*` hooks the runtime fills in) instead of Crest copies of Recompia's headers.
+  **Decided with the owner (2026-12-03): Crest keeps its own copy**, separate from Recompia (no shared module or subtree): the copy
+  is trimmed to Linux x86-64 (no macOS or Android branches), and the Recompia-only state `os_posix_mem.cpp` reads there
+  (`nxrt/notices.h`, `nxrt/platform_facts.h`, `zero_reclaim`, phone section folders) is removed, not hooked. The first commit imports
+  the files unchanged so the history shows Crest's changes; `runtime/src/os/README.md` records the source commit, so later Recompia
+  fixes can be ported by a diff against `cc422cb3`.
 - **Crest-only platform needs** become `nx_os_*` functions declared in `runtime/src/os/nx_os_crest.h`, with an inline Windows side
   that calls exactly the Win32 function the code calls today (so the Windows build compiles to the same code) and a Linux side in
   `runtime/src/os/os_posix_crest_*.cpp`: the 64-bit address wait, thread affinity and nice, the `memfd_create` heap section, the
