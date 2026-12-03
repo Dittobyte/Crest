@@ -167,15 +167,6 @@ uint32_t save_screenshot(Request& req, Response& rsp) {
         return 0;
     }
 
-#if !defined(_WIN32)
-    if (!config_get_bool("album", "linux_screenshots", false)) {
-        static std::once_flag logged;
-        std::call_once(logged, [] { NXLOG_I("caps", "album screenshots are off on native Linux ([album] linux_screenshots = false)"); });
-        rsp.out.insert(rsp.out.end(), entry, entry + sizeof entry);
-        return 0;
-    }
-
-#endif
     const auto now = std::chrono::system_clock::now();
     const std::time_t t = std::chrono::system_clock::to_time_t(now);
     const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
