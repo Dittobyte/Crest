@@ -9,7 +9,8 @@
  *   .tab              a tab button; .tab.active is the open one (tabs are turned, never focused)
  *   [data-help]       text for the help box while the focus is inside
  */
-import { esc } from './util.js';
+import { listen } from '@tauri-apps/api/event';
+import { api, esc } from './util.js';
 
 const view = () => document.getElementById('view');
 const nav = () => document.getElementById('nav');
@@ -189,7 +190,7 @@ export function setKeys(list) {
       (k, i) =>
         `<button class="keytab ${k.run ? '' : 'plain'}" tabindex="-1" data-keytab="${i}" ${k.disabled ? 'disabled' : ''}>` +
         (k.kbd ? `<span class="key kbd">${esc(k.kbd === 'Enter' ? '↵' : k.kbd.toUpperCase())}</span>` : '') +
-        (k.pad ? `<span class="key pad">${esc(k.pad)}</span>` : '') +
+        (k.pad ? `<span class="key pad" data-pad-btn="${esc(k.pad)}">${esc(padLabel(family, k.pad))}</span>` : '') +
         `<span>${esc(k.label)}</span>${k.note ? `<span class="note">${esc(k.note)}</span>` : ''}</button>`,
     )
     .join('');
@@ -275,6 +276,53 @@ function onKeyDown(e) {
 
 // ----- controller -----
 const PAD = { 0: 'A', 1: 'B', 2: 'X', 3: 'Y', 4: 'L', 5: 'R', 9: '+', 12: 'up', 13: 'down', 14: 'left', 15: 'right' };
+
+// The names above are the standard mapping's positions (A is the bottom face button on every pad); the key help shows what the pad in use
+// prints there: a PlayStation pad's cross, a Nintendo pad's B. Xbox and XInput pads, Steam Input's virtual pad and the Steam Deck keep
+// the letters. From Recompia (same author): launcher/src/gamepad-nav-model.js padFamily / PAD_LABELS.
+const PAD_LABELS = {
+  xbox: { A: 'A', B: 'B', X: 'X', Y: 'Y', L: 'L', R: 'R', '+': '+' },
+  ps: { A: '✕', B: '○', X: '□', Y: '△', L: 'L1', R: 'R1', '+': '≡' },
+  ns: { A: 'B', B: 'A', X: 'Y', Y: 'X', L: 'L', R: 'R', '+': '+' },
+};
+const padLabel = (fam, name) => (PAD_LABELS[fam] ?? PAD_LABELS.xbox)[name] ?? name;
+let family = 'xbox';
+
+/** 'ps' (Sony), 'ns' (Nintendo) or 'xbox' from a Gamepad API id: Chromium and WebView2 end it with "Vendor: 054c Product: 0ce6",
+ *  Firefox starts it with "054c-0ce6-"; WebKit gives a name only (Sony's pads call themselves "Wireless Controller"). */
+function padFamily(id = '') {
+  const s = String(id);
+  const m = /vendor:\s*([0-9a-f]{4})/i.exec(s) || /^([0-9a-f]{4})-[0-9a-f]{4}-/i.exec(s);
+  const v = m ? parseInt(m[1], 16) : null;
+  if (v === 0x054c) return 'ps';
+  if (v === 0x057e) return 'ns';
+  if (v != null) return 'xbox';
+  if (/dualsense|dualshock|playstation|ps[345]\b|^wireless controller/i.test(s)) return 'ps';
+  if (/nintendo|pro controller|joy-?con|switch/i.test(s)) return 'ns';
+  return 'xbox';
+}
+
+/** The pad pressed last is of another family: the key help already drawn takes its labels. */
+function setFamily(next) {
+  if (next === family) return;
+  family = next;
+  document.body.dataset.pad = family;
+  for (const k of document.querySelectorAll('.key.pad[data-pad-btn]')) k.textContent = padLabel(family, k.dataset.padBtn);
+}
+
+// The pad from the launcher's own reader (src-tauri/src/pad.rs), for a webview with no Gamepad API: WebKitGTK on Linux and the
+// Steam Deck. Used only while navigator.getGamepads() gives none.
+let native = null;
+function feedNative(state) {
+  native = state && state.connected
+    ? {
+        id: `${state.name ?? ''}${state.vendor != null ? ` (Vendor: ${state.vendor.toString(16).padStart(4, '0')})` : ''}`,
+        buttons: (state.buttons || []).map((on) => ({ pressed: !!on })),
+        axes: [...(state.axes || [])],
+      }
+    : null;
+  if (native) startPolling();
+}
 const REPEAT_FIRST = 380;
 const REPEAT_NEXT = 120;
 const held = {};
@@ -300,20 +348,25 @@ function padAction(name) {
 
 function poll(now) {
   const pads = navigator.getGamepads ? [...navigator.getGamepads()].filter(Boolean) : [];
+  if (!pads.length && native) pads.push(native);
   if (!pads.length) {
+    for (const name of Object.keys(held)) delete held[name];   // a button held as the pad went (pad.rs sends none while unfocused) is up
     polling = false;
     return;
   }
   const down = {};
+  let used = null;   // the pad pressed or pushed this frame: its labels are shown
   for (const p of pads) {
-    for (const [i, name] of Object.entries(PAD)) if (p.buttons[i] && p.buttons[i].pressed) down[name] = true;
+    for (const [i, name] of Object.entries(PAD)) if (p.buttons[i] && p.buttons[i].pressed) { down[name] = true; used = p; }
     const [x, y] = p.axes;
+    if (Math.abs(x) > 0.6 || Math.abs(y) > 0.6) used = p;
     if (y < -0.6) down.up = true;
     if (y > 0.6) down.down = true;
     if (x < -0.6) down.left = true;
     if (x > 0.6) down.right = true;
   }
   if (document.hasFocus()) {
+    if (used) setFamily(padFamily(used.id));
     for (const name of Object.values(PAD)) {
       const h = held[name];
       if (!down[name]) {
@@ -342,6 +395,8 @@ export function initMenu(options) {
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('gamepadconnected', startPolling);
   startPolling();
+  listen('pad-state', (ev) => feedNative(ev.payload)).catch(() => {});
+  api('pad_poll').then(feedNative, () => {});   // a pad already connected before the first pad-state
   document.addEventListener('focusin', (e) => {
     const scope = scopeOf(e.target);
     if (scope === view()) lastKey.view = keyOf(e.target);
