@@ -45,6 +45,7 @@ private:
 // Started by the runtime when `[diag] soak_csv` (env NXRT_DIAG_SOAK_CSV) names a file; `[diag] soak_interval_s` (default 10) is the period.
 // Each line is a JSON object: t (seconds since start), frame, win_frames, ft_p50/ft_p99/ft_max (ms between presented frames in the window),
 // process figures (ws, private, peak_ws, pagefile, handles, threads, gdi, user, cpu_ms), then every gauge by name.
+// Linux reports footprint (RSS + swap) and swap instead of private and pagefile, counts file descriptors as handles, and has no gdi/user.
 void soak_start();
 void soak_stop();
 // Called by diag_frame_tick(): records the time of a presented frame for the window statistics. Cheap (two relaxed stores).

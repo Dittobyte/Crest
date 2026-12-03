@@ -6,6 +6,7 @@
 // build compiles to the same code; the Linux side lives in os_posix_crest_*.cpp.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -44,6 +45,37 @@ inline int nx_os_wcsicmp(const wchar_t* a, const wchar_t* b) {
     return wcscasecmp(a, b);
 #endif
 }
+
+// ---- single-consumer address wait (the NVN recording queue) -------------------------------------------------------------------------
+// Publish before waking. Wait may return early, so the caller rechecks the full value and its stop flag on return.
+#if defined(_WIN32)
+struct NxWait64;
+
+inline void nx_os_wait64(const std::atomic<uint64_t>* value, uint64_t seen, NxWait64*, uint32_t timeout_ms,
+                         const std::atomic<bool>* = nullptr) {
+    WaitOnAddress(const_cast<std::atomic<uint64_t>*>(value), &seen, sizeof seen, timeout_ms);
+}
+
+inline void nx_os_wake64_one(std::atomic<uint64_t>* value, NxWait64*) {
+    WakeByAddressSingle(value);
+}
+#else
+struct NxWait64 {
+    alignas(std::atomic_ref<uint32_t>::required_alignment) uint32_t seq = 0;
+};
+
+// Check stop after sampling the sequence so a shutdown wake cannot arrive before the wait and be missed.
+void nx_os_wait64(const std::atomic<uint64_t>* value, uint64_t seen, NxWait64* seq_word, uint32_t timeout_ms,
+                  const std::atomic<bool>* stop = nullptr);
+void nx_os_wake64_one(std::atomic<uint64_t>* value, NxWait64* seq_word);
+#endif
+
+// ---- the executable's image base (the flat call table's offsets are relative to it) -------------------------------------------------
+#if defined(_WIN32)
+inline uintptr_t nx_os_image_base() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
+#else
+uintptr_t nx_os_image_base();
+#endif
 
 // ---- thread context: the registers a fault handler, the sampler and the stack walk read ---------------------------------------------
 // Windows: the x64 CONTEXT. Linux: the shim's CONTEXT, filled from the signal's ucontext.
@@ -99,4 +131,28 @@ std::filesystem::path nx_os_executable_path(std::error_code& ec);
 void* nx_os_open_code_mod(const char* path, std::string& err);
 void* nx_os_code_mod_symbol(void* mod, const char* name);
 void nx_os_close_code_mod(void* mod);
+#endif
+
+#if !defined(_WIN32)
+// Native Linux counters, not Win32 private commit or a WDDM charge.
+struct NxOsProcessMemory {
+    uint64_t rss = 0;
+    uint64_t peak_rss = 0;
+    uint64_t swap = 0;
+    uint32_t threads = 0;
+    uint64_t footprint() const { return rss + swap; }
+};
+
+struct NxOsSystemMemory {
+    uint64_t total = 0;
+    uint64_t available = 0;
+    uint64_t commit_limit = 0;
+    uint64_t commit_headroom = 0;
+    bool has_commit = false;
+};
+
+bool nx_os_process_memory(NxOsProcessMemory& out);
+bool nx_os_system_memory(NxOsSystemMemory& out);
+uint64_t nx_os_process_page_faults();
+uint32_t nx_os_process_fd_count();
 #endif

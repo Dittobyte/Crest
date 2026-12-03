@@ -3,6 +3,9 @@
 // input recording / replay, crash and freeze plumbing. See include/nxrt/tt.h.
 #include <windows.h>
 #include <psapi.h>
+#if !defined(_WIN32)
+#include "../os/nx_os_crest.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -743,8 +746,13 @@ void frame_boundary(::Ctx* c) {
     s.last_ms = t;
     if (k - s.last_mem_frame >= 30 || k == 0) {
         s.last_mem_frame = k;
+#if defined(_WIN32)
         PROCESS_MEMORY_COUNTERS_EX pmc{};
         if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) s.mem_mb = static_cast<double>(memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage)) / 1048576.0;
+#else
+        NxOsProcessMemory pm;
+        if (nx_os_process_memory(pm)) s.mem_mb = static_cast<double>(pm.footprint()) / 1048576.0;
+#endif
         write_trace_line(s, k, h, g, valid, ms, s.mem_mb);
     } else {
         write_trace_line(s, k, h, g, valid, ms, 0);

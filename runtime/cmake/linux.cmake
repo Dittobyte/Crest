@@ -73,7 +73,6 @@ set(NXRT_LINUX_PENDING_TESTS
     memory              # L3 (heap commit and protection on the shim)
     svc_memory          # L3 (MapPhysicalMemory alias range)
     write_watch         # L3 (guard / decommit / recommit across owners)
-    svc_timezone        # L2 (host zone from the tz database)
     svc_common          # L4 (needs the Crest game module registered; core-only configure has none)
     kernel_starvation   # L6 (affinity and priority on Linux)
 )

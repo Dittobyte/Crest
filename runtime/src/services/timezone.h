@@ -31,6 +31,7 @@ void make_utc_rule(uint8_t* out /*kRuleSize bytes*/);
 // A rule for the host's Windows time zone with explicit transitions for the years 1970..2037 (falls back to the UTC rule and returns
 // false when the host zone cannot be read). *name_out receives a location name for GetDeviceLocationName ("Europe/Berlin" when the
 // Windows zone maps to one, else the Windows zone id; "UTC" for the fallback).
+// On Linux, the source is the TZif file selected by TZ or /etc/localtime. A file with no zoneinfo name is reported as "localtime".
 bool make_host_rule(uint8_t* out, std::string* name_out);
 
 // tzcode localtime for `posix` seconds under `rule`. False for an invalid rule.

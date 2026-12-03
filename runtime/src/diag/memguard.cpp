@@ -10,6 +10,9 @@
 
 #include <windows.h>
 #include <psapi.h>
+#if !defined(_WIN32)
+#include "../os/nx_os_crest.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -48,6 +51,13 @@ std::atomic<void (*)(MemGuardVideo*)> g_video{nullptr};
 
 constexpr double kBytesPerGb = 1073741824.0;
 
+#if !defined(_WIN32)
+bool linux_guard_rss_swap() {
+    static const bool enabled = config_get_bool("memory", "linux_guard_rss_swap", false);
+    return enabled;
+}
+#endif
+
 uint64_t gb_to_bytes(double gb) {
     const double b = gb * kBytesPerGb;
     if (b >= static_cast<double>(std::numeric_limits<uint64_t>::max())) return std::numeric_limits<uint64_t>::max();
@@ -63,20 +73,34 @@ void raise_peak(uint64_t f) {
 // The memory-limit report: same file as the crash report. The core of it (reason, footprint, frame times) is written first; the gauges follow
 // once read, on a helper thread because a gauge callback takes the lock of the thing it counts and that lock may be held by a stuck thread.
 void write_limit_report(uint64_t footprint, uint64_t limit) {
+#if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof pmc;
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
     const uint64_t priv = memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage);
+#else
+    NxOsProcessMemory pm;
+    const bool have_memory = nx_os_process_memory(pm);
+#endif
     char b[512];
     std::string text;
     std::snprintf(b, sizeof b, "MEMORY LIMIT EXCEEDED (reason: memory limit)\n  footprint %.2f GB is over the %.1f GB limit ([memory] limit_gb)\n",
                   static_cast<double>(footprint) / kBytesPerGb, static_cast<double>(limit) / kBytesPerGb);
     text += b;
+#if defined(_WIN32)
     std::snprintf(b, sizeof b, "  private commit %.2f GB (the footprint is that minus %.2f GB of video memory), working set %.2f GB, peak working set %.2f GB, peak footprint %.2f GB\n",
                   static_cast<double>(priv) / kBytesPerGb, static_cast<double>(priv > footprint ? priv - footprint : 0) / kBytesPerGb,
                   static_cast<double>(pmc.WorkingSetSize) / kBytesPerGb, static_cast<double>(pmc.PeakWorkingSetSize) / kBytesPerGb,
                   static_cast<double>(g_peak.load()) / kBytesPerGb);
     text += b;
+#else
+    if (have_memory) {
+        std::snprintf(b, sizeof b, "  RSS + swap %.2f GB, working set %.2f GB, peak working set %.2f GB, peak guard footprint %.2f GB\n",
+                      static_cast<double>(pm.footprint()) / kBytesPerGb, static_cast<double>(pm.rss) / kBytesPerGb,
+                      static_cast<double>(pm.peak_rss) / kBytesPerGb, static_cast<double>(g_peak.load()) / kBytesPerGb);
+        text += b;
+    }
+#endif
     std::snprintf(b, sizeof b, "  presented frames: %llu\n", static_cast<unsigned long long>(diag_frame_count()));
     text += b;
     text += frame_times_summary(30.0);
@@ -138,9 +162,14 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
 // What the machine has left, next to the footprint line: a game that runs out of video memory or of system commit fails in the
 // driver, far from the cause, and the log is then the only place that shows it.
 void log_system_memory() {
+#if defined(_WIN32)
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) return;
+#else
+    NxOsSystemMemory ms;
+    if (!nx_os_system_memory(ms)) return;
+#endif
     char video[288] = "";
     if (auto fn = g_video.load()) {
         MemGuardVideo v;
@@ -153,9 +182,18 @@ void log_system_memory() {
                           static_cast<double>(v.heap) / kBytesPerGb, static_cast<double>(v.driver_bytes) / kBytesPerGb,
                           static_cast<double>(v.alloc_taken) / kBytesPerGb, static_cast<double>(v.alloc_used) / kBytesPerGb);
     }
+#if defined(_WIN32)
     NXLOG_I("memory", "system: RAM %.1f GB free of %.1f GB, commit %.1f GB free of %.1f GB%s", static_cast<double>(ms.ullAvailPhys) / kBytesPerGb,
             static_cast<double>(ms.ullTotalPhys) / kBytesPerGb, static_cast<double>(ms.ullAvailPageFile) / kBytesPerGb,
             static_cast<double>(ms.ullTotalPageFile) / kBytesPerGb, video);
+#else
+    char commit[112] = "";
+    if (ms.has_commit)
+        std::snprintf(commit, sizeof commit, ", commit accounting: %.1f GB headroom of %.1f GB limit",
+                      static_cast<double>(ms.commit_headroom) / kBytesPerGb, static_cast<double>(ms.commit_limit) / kBytesPerGb);
+    NXLOG_I("memory", "system: RAM %.1f GB available of %.1f GB%s%s", static_cast<double>(ms.available) / kBytesPerGb,
+            static_cast<double>(ms.total) / kBytesPerGb, commit, video);
+#endif
     // Past the OS budget Windows moves video memory to system memory and the GPU reads it over PCIe: on an Arc B580 (#49) the frame
     // rate halved at 99% of the budget and fell to single digits past it. Said once per crossing, next to the figures above.
     static bool over = false;
@@ -164,8 +202,13 @@ void log_system_memory() {
         fn(&v);
         const bool now_over = v.exact && v.budget != 0 && v.usage * 20 > v.budget * 19;
         if (now_over && !over)
+#if defined(_WIN32)
             NXLOG_W("memory", "video memory is at %.0f%% of the OS budget: past it Windows moves video memory to system memory and the frame rate "
                               "drops. [gfx] texture_detail = half or a smaller [fefw] output use less", 100.0 * static_cast<double>(v.usage) / static_cast<double>(v.budget));
+#else
+            NXLOG_W("memory", "video memory is at %.0f%% of the reported budget",
+                    100.0 * static_cast<double>(v.usage) / static_cast<double>(v.budget));
+#endif
         over = now_over;
     }
 }
@@ -215,18 +258,31 @@ void guard_loop(Settings s) {
 }  // namespace
 
 uint64_t memguard_footprint() {
+#if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS_EX pmc{};
     pmc.cb = sizeof pmc;
     if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc))
         return 0;
     return memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage);
+#else
+    NxOsProcessMemory pm;
+    return nx_os_process_memory(pm) ? pm.footprint() : 0;
+#endif
 }
 
 void memguard_set_discount(uint64_t (*gpu_bytes)()) { g_discount.store(gpu_bytes); }
 void memguard_set_video(void (*fn)(MemGuardVideo*)) { g_video.store(fn); }
 
 uint64_t memguard_footprint_host() {
+#if defined(_WIN32)
     const uint64_t f = memguard_footprint();
+#else
+    NxOsProcessMemory pm;
+    if (!nx_os_process_memory(pm)) return 0;
+    // Keep the existing Linux limit behavior by default. RSS + swap does not include a WDDM charge to discount.
+    if (linux_guard_rss_swap()) return pm.footprint();
+    const uint64_t f = pm.rss;
+#endif
     auto fn = g_discount.load();
     const uint64_t d = fn ? fn() : 0;
     return d < f ? f - d : 0;

@@ -40,6 +40,7 @@ struct Load {
     double system_pct = 0;          // every process
     uint64_t working_set = 0;       // this process's physical memory
     uint64_t committed = 0;         // this process's private committed memory
+                                    // Linux: RSS + swap instead
     uint64_t ram_avail = 0;         // physical memory free for use
     uint32_t handles = 0;
 };

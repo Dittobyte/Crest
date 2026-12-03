@@ -304,7 +304,14 @@ Load sample() {
     } else {
         g_wall = 0;
     }
-    nx_os_cpu_memory(l);
+    NxOsProcessMemory process;
+    if (nx_os_process_memory(process)) {
+        l.working_set = process.rss;
+        l.committed = process.footprint();  // the Linux footprint proxy
+    }
+    NxOsSystemMemory system;
+    if (nx_os_system_memory(system)) l.ram_avail = system.available;
+    l.handles = nx_os_process_fd_count();
     return l;
 }
 #endif

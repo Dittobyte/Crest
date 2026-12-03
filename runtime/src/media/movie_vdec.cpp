@@ -164,6 +164,13 @@ void decoder_thread_begin(const char* name) {
     st.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
     st.StateMask = 0;   // explicitly not throttled
     SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
+#else
+    // No EcoQoS equivalent on Linux; leave scheduling to the OS (L6 covers host thread placement and priority).
+    static const bool noted = [] {
+        NXLOG_I(kTag, "decoder power throttling control is not available on Linux (L6)");
+        return true;
+    }();
+    (void)noted;
 #endif
 }
 
