@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// After Recompia (Dittobyte/Recompia, runtime/include/nxrt/fault_guard.h at cc422cb3).
+// After Recompia (Dittobyte/Recompia, runtime/include/nxrt/fault_guard.h at cc422cb3): the shared guarded call by featureJosh
+// (Recompia ea1e04ee, "Runtime: one guarded call for Windows, Linux and macOS").
 #pragma once
 
 #if !defined(_WIN32)

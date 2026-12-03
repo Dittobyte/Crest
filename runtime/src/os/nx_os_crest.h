@@ -2,7 +2,7 @@
 // nx_os_crest.h: Crest's own platform functions, one name for Windows and native Linux (docs/LINUX_NATIVE_PLAN.md section 6.1).
 //
 // The POSIX shim (src/os, from Recompia) answers the Win32 calls the runtime makes. What Crest needs beyond that does not become more
-// emulated Win32: it is a function here. The Windows side is inline and calls exactly what the code called before, so the Windows
+// emulated Win32: it is a function here. The Windows side is a macro or inline and calls exactly what the code called before, so the Windows
 // build compiles to the same code; the Linux side lives in os_posix_crest_*.cpp.
 #pragma once
 
@@ -22,29 +22,16 @@
 #endif
 
 // ---- C library names that differ (the CRT's underscore names on Windows) -----------------------------------------------------------
-inline int nx_os_stricmp(const char* a, const char* b) {
+// Windows: macros, so a call site expands to the very call it made before (the same code at every optimisation level, Debug too).
 #if defined(_WIN32)
-    return _stricmp(a, b);
+#define nx_os_stricmp _stricmp
+#define nx_os_strnicmp _strnicmp
+#define nx_os_wcsicmp _wcsicmp
 #else
-    return strcasecmp(a, b);
+inline int nx_os_stricmp(const char* a, const char* b) { return strcasecmp(a, b); }
+inline int nx_os_strnicmp(const char* a, const char* b, size_t n) { return strncasecmp(a, b, n); }
+inline int nx_os_wcsicmp(const wchar_t* a, const wchar_t* b) { return wcscasecmp(a, b); }
 #endif
-}
-
-inline int nx_os_strnicmp(const char* a, const char* b, size_t n) {
-#if defined(_WIN32)
-    return _strnicmp(a, b, n);
-#else
-    return strncasecmp(a, b, n);
-#endif
-}
-
-inline int nx_os_wcsicmp(const wchar_t* a, const wchar_t* b) {
-#if defined(_WIN32)
-    return _wcsicmp(a, b);
-#else
-    return wcscasecmp(a, b);
-#endif
-}
 
 // ---- single-consumer address wait (the NVN recording queue) -------------------------------------------------------------------------
 // Publish before waking. Wait may return early, so the caller rechecks the full value and its stop flag on return.
@@ -72,7 +59,7 @@ void nx_os_wake64_one(std::atomic<uint64_t>* value, NxWait64* seq_word);
 
 // ---- the executable's image base (the flat call table's offsets are relative to it) -------------------------------------------------
 #if defined(_WIN32)
-inline uintptr_t nx_os_image_base() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
+#define nx_os_image_base() reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))   // a macro: the expression dispatch.cpp had
 #else
 uintptr_t nx_os_image_base();
 #endif

@@ -19,6 +19,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-18 lld-18 ninja-build
+          cmake --version   # 3.29+ (CMAKE_LINKER_TYPE); the runner image ships a current CMake
           clang++-18 --version
 
       - name: Configure (core runtime, no graphics, no game module)
