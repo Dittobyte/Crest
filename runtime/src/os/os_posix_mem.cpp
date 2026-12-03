@@ -5,13 +5,14 @@
 // This is the one part of the shim that is not a rename. The guest address space is an identity map, so the runtime
 // reserves exact addresses, commits and decommits inside a reservation at guest granularity (4 KiB, mem::kPage), and
 // maps several views of one pagefile section so that the heap, the NVN memory pools and MapMemory aliases share pages
-// (include/nxrt/memory.h). The bookkeeping stays at guest granularity. When host pages are larger, mprotect uses
-// the union of the protections of all guest pages they cover. PAGE_EXECUTE* never adds PROT_EXEC because the
+// (include/nxrt/memory.h). Host and guest pages are both 4 KiB on Linux x86-64. PAGE_EXECUTE* never adds PROT_EXEC because the
 // recompiled game does not execute guest code from these mappings. A section is sparse POSIX shared memory:
 // ftruncate sets its size without charging pages until first touch, and mmap(MAP_SHARED) gives its views the same pages.
 #include "nx_os_internal.h"
 
 #if !defined(_WIN32)
+
+#include "nx_os_crest.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -35,6 +36,7 @@ namespace nxos {
 struct SectionObj : Obj {
     int fd = -1;
     uint64_t size = 0;
+    uintptr_t reserved_view = 0;   // the primary heap view, covering the whole section (g_reg_mu)
     std::string name;
     explicit SectionObj() : Obj(Kind::Section) {}
     ~SectionObj() override {
@@ -59,6 +61,13 @@ size_t host_page() {
 uintptr_t round_down(uintptr_t a) { return a & ~(static_cast<uintptr_t>(host_page()) - 1); }
 uintptr_t round_up(uintptr_t a) { return round_down(a + host_page() - 1); }
 
+bool page_range(uintptr_t addr, SIZE_T size, uintptr_t* first, uintptr_t* end) {
+    if (!size || size > UINTPTR_MAX - addr || addr + size > UINTPTR_MAX - (host_page() - 1)) return false;
+    *first = round_down(addr);
+    *end = round_up(addr + size);
+    return true;
+}
+
 // ---- region table ------------------------------------------------------------------------------------------------
 // Guest-granular bookkeeping for everything VirtualAlloc made or a section view mapped. Sorted by base, non-overlapping.
 struct Region {
@@ -67,6 +76,7 @@ struct Region {
     uintptr_t alloc_base = 0;   // base of the allocation this entry came from (VirtualAlloc / MapViewOfFile); 0 = its own
     DWORD state = MEM_FREE;   // MEM_RESERVE or MEM_COMMIT
     DWORD protect = PAGE_NOACCESS;
+    DWORD alloc_protect = PAGE_NOACCESS;
     bool own_mapping = false;   // mmap'd by us: MEM_RELEASE munmaps it
     bool section_view = false;
     uint64_t section_off = 0;
@@ -115,6 +125,20 @@ int region_split_at(uintptr_t a) {
 
 uintptr_t region_alloc(const Region& r) { return r.alloc_base ? r.alloc_base : r.base; }
 
+// A protection or state change may cross splits but never the end of one allocation.
+int region_range(uintptr_t base, uintptr_t end, bool committed_only) {
+    const int first = region_find(base);
+    if (first < 0) return -1;
+    const uintptr_t alloc = region_alloc(g_regions[static_cast<size_t>(first)]);
+    for (size_t i = static_cast<size_t>(first); i < g_regions.size(); ++i) {
+        const Region& r = g_regions[i];
+        if (r.base > base || region_alloc(r) != alloc || (committed_only && r.state != MEM_COMMIT)) break;
+        base = r.base + r.size;
+        if (base >= end) return first;
+    }
+    return -1;
+}
+
 // The entries of one allocation: a contiguous, sorted range (a region only splits into neighbours). Sets [first, last).
 bool region_alloc_range(uintptr_t alloc, size_t* first, size_t* last) {
     bool found = false;
@@ -129,18 +153,11 @@ bool region_alloc_range(uintptr_t alloc, size_t* first, size_t* last) {
     return found;
 }
 
-// Merges the neighbours in [first, last] that describe the same thing now: one state, one protection, one mapping, one section
-// slice. Splitting a region at both ends of every protect call otherwise leaves one entry per call behind, and every later call
-// walks the table: the write tracker arms and disarms the same pages thousands of times a second. The caller holds g_reg_mu.
-//
-// `last` is region_split_at()'s answer for the end of the range, which is -1 when the range runs past the final region; the
-// merge then walks to the end of the table. The region before `first` is considered too: restoring the protection a page
-// already had splits it off and leaves the entry before it describing the same thing, so a repeated arm/disarm of the same
-// pages would otherwise leave one entry per page.
-void region_coalesce(size_t first, int last) {
+// Merge matching neighbours at or inside the changed boundaries. Repeated protect/restore cycles must not fragment the table.
+// The caller holds g_reg_mu.
+void region_coalesce(size_t first, uintptr_t end) {
     if (g_regions.size() < 2) return;
-    const size_t end = last < 0 ? g_regions.size() : static_cast<size_t>(last);
-    for (size_t i = first > 0 ? first - 1 : 0; i < end && i + 1 < g_regions.size();) {
+    for (size_t i = first > 0 ? first - 1 : 0; i + 1 < g_regions.size() && g_regions[i + 1].base <= end;) {
         Region& x = g_regions[i];
         const Region& y = g_regions[i + 1];
         // Two allocations that happen to sit next to each other with the same state are not one region: merging them makes
@@ -183,47 +200,26 @@ DWORD protect_of_posix(int prot, bool writable_copy) {
     return PAGE_NOACCESS;
 }
 
-// The host protection of one host page: the union (most permissive) of the committed guest pages inside it. A 4 KiB guest
-// page cannot get a protection of its own if the host page is larger. Applying guest runs separately could remove write
-// access from a sibling guest page that still needs it. The caller holds g_reg_mu.
-//
-// *i is where the walk left off: the first region that can still overlap a later page. Both lists are sorted, so a range is
-// read in one forward pass over the table rather than once per page (the old form scanned every region for every page, and
-// write tracking applies a range thousands of times a second).
-int host_page_protect(uintptr_t h, size_t* i) {
-    const uintptr_t end = h + host_page();
-    int p = PROT_NONE;
-    for (size_t k = *i; k < g_regions.size(); ++k) {
-        const Region& r = g_regions[k];
-        if (r.base >= end) break;
-        if (r.base + r.size <= h) continue;
-        if (r.state == MEM_COMMIT) p |= prot_of(r.protect);
-    }
-    while (*i < g_regions.size() && g_regions[*i].base + g_regions[*i].size <= h) ++*i;
-    return p;
+// Keep Win32-only protection bits if the kernel still has the permissions the shim applied.
+DWORD effective_protect(DWORD recorded, DWORD host) {
+    if (!host || (!(host & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) && prot_of(recorded) == prot_of(host)))
+        return recorded;
+    return host;
 }
 
-// Applies the guest-granular table to the host pages covering [base, base+size). Call after the table was updated; the
-// pages outside [base, base+size) that share a host page with it are recomputed too. The caller holds g_reg_mu.
-//
-// One mprotect per run of pages that end up with the same protection, not one per page. This is the hot path of the write
-// tracker: a per-page call would split VMAs and flush TLBs repeatedly across the same range.
-bool apply_host_protect(uintptr_t base, uintptr_t size) {
-    if (size == 0) return true;
-    const uintptr_t page = host_page();
-    const uintptr_t a = round_down(base), b = round_up(base + size);
-    size_t i = 0;
-    while (i < g_regions.size() && g_regions[i].base + g_regions[i].size <= a) ++i;
-    uintptr_t run = a;
-    int run_prot = host_page_protect(a, &i);
-    for (uintptr_t h = a + page; h < b; h += page) {
-        const int p = host_page_protect(h, &i);
-        if (p == run_prot) continue;
-        if (::mprotect(reinterpret_cast<void*>(run), h - run, run_prot) != 0) return false;
-        run = h;
-        run_prot = p;
+bool permits_protect(const Region& r, DWORD protect) {
+    // The fd is writable even for a read-only view, so mprotect alone cannot enforce the view's access.
+    return !r.section_view || !(prot_of(protect) & PROT_WRITE) || (prot_of(r.alloc_protect) & PROT_WRITE);
+}
+
+void region_update(uintptr_t base, uintptr_t end, DWORD state, DWORD protect) {
+    const auto first = static_cast<size_t>(region_split_at(base));
+    region_split_at(end);
+    for (size_t i = first; i < g_regions.size() && g_regions[i].base < end; ++i) {
+        g_regions[i].state = state;
+        g_regions[i].protect = protect;
     }
-    return ::mprotect(reinterpret_cast<void*>(run), b - run, run_prot) == 0;
+    region_coalesce(first, end);
 }
 
 // ---- the free/occupied question for a fixed reservation -----------------------------------------------------------
@@ -254,12 +250,12 @@ bool region_overlaps(uintptr_t base, uintptr_t size) {
 // VirtualAlloc / VirtualFree / VirtualProtect / VirtualQuery
 // ==================================================================================================================
 LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect) {
-    if (size == 0) {
+    uintptr_t want, end;
+    if (!page_range(reinterpret_cast<uintptr_t>(addr), size, &want, &end) || (addr && !want)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    const uintptr_t want = reinterpret_cast<uintptr_t>(addr);
-    const uintptr_t bytes = static_cast<uintptr_t>(size);
+    const uintptr_t bytes = end - want;
     std::lock_guard<std::mutex> guard(g_reg_mu);
 
     if (type & MEM_RESERVE) {
@@ -277,6 +273,7 @@ LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect) {
             r.size = bytes;
             r.state = also_commit ? MEM_COMMIT : MEM_RESERVE;
             r.protect = protect;
+            r.alloc_protect = protect;
             r.own_mapping = true;
             r.alloc_base = r.base;
             region_insert(r);
@@ -289,14 +286,19 @@ LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect) {
         if (!reserve_exact(want, bytes)) {
             SetLastError(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
-        } else if (also_commit) {
-            ::mprotect(reinterpret_cast<void*>(want), bytes, prot_of(protect));
+        }
+        if (also_commit && ::mprotect(reinterpret_cast<void*>(want), bytes, prot_of(protect)) != 0) {
+            const int e = errno;
+            ::munmap(reinterpret_cast<void*>(want), bytes);
+            nxos_set_error_from_errno(e);
+            return nullptr;
         }
         Region r;
         r.base = want;
         r.size = bytes;
         r.state = also_commit ? MEM_COMMIT : MEM_RESERVE;
         r.protect = protect;
+        r.alloc_protect = protect;
         r.own_mapping = true;
         r.alloc_base = r.base;
         region_insert(r);
@@ -315,31 +317,45 @@ LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD protect) {
             r.size = bytes;
             r.state = MEM_COMMIT;
             r.protect = protect;
+            r.alloc_protect = protect;
             r.own_mapping = true;
             r.alloc_base = r.base;
             region_insert(r);
             return p;
         }
-        const int i = region_find(want);
-        if (i < 0 || g_regions[static_cast<size_t>(i)].base + g_regions[static_cast<size_t>(i)].size < want + bytes) {
+        const int i = region_range(want, end, false);
+        if (i < 0) {
             SetLastError(ERROR_INVALID_ADDRESS);
             return nullptr;
         }
-        // Mark [want, want+bytes) committed. A section view is already mapped (its pages read as zeros until touched),
-        // so committing only applies the protection; a plain reservation needs the mprotect as well.
-        const int lo = region_split_at(want);
-        const int hi = region_split_at(want + bytes);
-        for (int k = lo; k >= 0 && k < static_cast<int>(g_regions.size()); ++k) {
-            Region& r = g_regions[static_cast<size_t>(k)];
-            if (r.base >= want + bytes) break;
-            if (r.state != MEM_RESERVE) continue;
-            r.state = MEM_COMMIT;
-            r.protect = protect;
-        }
-        if (lo >= 0) region_coalesce(static_cast<size_t>(lo), hi);
-        if (!apply_host_protect(want, bytes)) {
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        const Region r = g_regions[static_cast<size_t>(i)];
+        if (!permits_protect(r, protect)) {
+            SetLastError(ERROR_ACCESS_DENIED);
             return nullptr;
+        }
+        // A section page may already be committed but protected after heap_decommit. Restore access in this view.
+        if (::mprotect(reinterpret_cast<void*>(want), bytes, prot_of(protect)) != 0) {
+            nxos_set_error_from_errno(errno);
+            return nullptr;
+        }
+        region_update(want, end, MEM_COMMIT, protect);
+        // Committing through an alias also commits the corresponding reserved pages in the primary view. Already
+        // committed pages keep their per-view protection, including no-access pages from heap_decommit.
+        if (r.section && r.section->reserved_view && region_alloc(r) != r.section->reserved_view) {
+            uintptr_t a = r.section->reserved_view + r.section_off + (want - r.base);
+            const uintptr_t stop = a + bytes;
+            while (a < stop) {
+                const Region& peer = g_regions[static_cast<size_t>(region_find(a))];
+                const uintptr_t next = std::min(stop, peer.base + peer.size);
+                if (peer.state == MEM_RESERVE) {
+                    if (::mprotect(reinterpret_cast<void*>(a), next - a, prot_of(peer.alloc_protect)) != 0) {
+                        nxos_set_error_from_errno(errno);
+                        return nullptr;
+                    }
+                    region_update(a, next, MEM_COMMIT, peer.alloc_protect);
+                }
+                a = next;
+            }
         }
         return reinterpret_cast<LPVOID>(want);
     }
@@ -364,47 +380,45 @@ BOOL VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
         SetLastError(ERROR_INVALID_ADDRESS);
         return FALSE;
     }
-    Region& r = g_regions[static_cast<size_t>(i)];
-    if (r.base != a) {
-        // Only the first page of a region can be released.
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    const Region& r = g_regions[static_cast<size_t>(i)];
 
     if (type & MEM_RELEASE) {
-        // The whole allocation goes, not only the entry the caller named: a VirtualProtect splits an allocation into several
-        // entries, and releasing just the first one left the rest mapped (an old leak, and with the merge above, guest memory
-        // that is still in use).
+        // A protection change can split an allocation into several entries, but release always frees the whole allocation.
         const uintptr_t alloc = region_alloc(r);
+        if (a != alloc || size || r.section_view) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         size_t first = static_cast<size_t>(i), last = first + 1;
         region_alloc_range(alloc, &first, &last);
         uintptr_t total = 0;
         for (size_t k = first; k < last; ++k) total += g_regions[k].size;
-        ::munmap(reinterpret_cast<void*>(alloc), total);
-        for (size_t k = first; k < last; ++k)
-            if (g_regions[k].section) release(g_regions[k].section);
+        if (::munmap(reinterpret_cast<void*>(alloc), total) != 0) {
+            nxos_set_error_from_errno(errno);
+            return FALSE;
+        }
         g_regions.erase(g_regions.begin() + static_cast<std::ptrdiff_t>(first), g_regions.begin() + static_cast<std::ptrdiff_t>(last));
         return TRUE;
     }
 
     if (type & MEM_DECOMMIT) {
         if (r.section_view) {
-            // Windows refuses VirtualFree(MEM_DECOMMIT) on a section view (ERROR_INVALID_PARAMETER); memory.cpp:574
-            // documents that and uses VirtualProtect instead, so refusing here keeps the two platforms identical.
+            // Heap sections use VirtualProtect to remove access from the primary view without discarding shared contents.
             SetLastError(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        const int lo = region_split_at(a);
-        const int hi = region_split_at(a + size);
-        for (int k = lo; k >= 0 && k < static_cast<int>(g_regions.size()); ++k) {
-            Region& q = g_regions[static_cast<size_t>(k)];
-            if (q.base >= a + size) break;
-            if (q.state != MEM_COMMIT) continue;
-            q.state = MEM_RESERVE;
-            q.protect = PAGE_NOACCESS;
+        uintptr_t first, end;
+        if (!page_range(a, size, &first, &end) || region_range(first, end, false) < 0 || !r.own_mapping) {
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return FALSE;
         }
-        if (lo >= 0) region_coalesce(static_cast<size_t>(lo), hi);
-        apply_host_protect(a, size);
+        // Replace only pages of this owned private reservation. They keep their address and read as zero after recommit.
+        if (::mmap(reinterpret_cast<void*>(first), end - first, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) {
+            nxos_set_error_from_errno(errno);
+            return FALSE;
+        }
+        region_update(first, end, MEM_RESERVE, PAGE_NOACCESS);
         return TRUE;
     }
 
@@ -413,32 +427,29 @@ BOOL VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
 }
 
 BOOL VirtualProtect(LPVOID addr, SIZE_T size, DWORD protect, PDWORD old_protect) {
-    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
-    if (a == 0 || size == 0) {
+    uintptr_t a, end;
+    if (!page_range(reinterpret_cast<uintptr_t>(addr), size, &a, &end) || !a) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::lock_guard<std::mutex> guard(g_reg_mu);
-    const int i = region_find(a);
+    const int i = region_range(a, end, true);
     if (i < 0) {
         SetLastError(ERROR_INVALID_ADDRESS);
         return FALSE;
     }
-    if (old_protect) *old_protect = g_regions[static_cast<size_t>(i)].protect;
-    const int lo = region_split_at(a);
-    const int hi = region_split_at(a + size);
-    for (int k = lo; k >= 0 && k < static_cast<int>(g_regions.size()); ++k) {
-        Region& r = g_regions[static_cast<size_t>(k)];
-        if (r.base >= a + size) break;
-        r.protect = protect;
-        if (r.state == MEM_RESERVE && (protect & 0xFF) != PAGE_NOACCESS) r.state = MEM_COMMIT;
-    }
-    if (lo >= 0) region_coalesce(static_cast<size_t>(lo), hi);
-    // A guest run that shares a host page with another must not undo its protection.
-    if (!apply_host_protect(a, size)) {
-        SetLastError(ERROR_INVALID_PARAMETER);
+    const Region& r = g_regions[static_cast<size_t>(i)];
+    if (!permits_protect(r, protect)) {
+        SetLastError(ERROR_ACCESS_DENIED);
         return FALSE;
     }
+    const DWORD old = old_protect ? effective_protect(r.protect, nx_os_ww_protection(a)) : 0;
+    if (::mprotect(reinterpret_cast<void*>(a), end - a, prot_of(protect)) != 0) {
+        nxos_set_error_from_errno(errno);
+        return FALSE;
+    }
+    region_update(a, end, MEM_COMMIT, protect);
+    if (old_protect) *old_protect = old;
     return TRUE;
 }
 
@@ -446,64 +457,58 @@ BOOL VirtualProtectEx(HANDLE, LPVOID addr, SIZE_T size, DWORD protect, PDWORD ol
     return VirtualProtect(addr, size, protect, old_protect);
 }
 
-namespace {
-
-// A page range that is not in the table: ask the kernel. Used by crash.cpp:88 (is this address readable?) and by
-// diag/testtools walks over the module image, which is in the table, so this is the malloc'd-memory case.
-bool host_region_of(uintptr_t a, uintptr_t* base, uintptr_t* size, int* prot) {
-    // No portable query: probe one page with mincore, and report a single page so the caller re-queries the next one.
-    unsigned char vec = 0;
-    if (::mincore(reinterpret_cast<void*>(round_down(a)), host_page(), &vec) != 0) return false;
-    *base = round_down(a);
-    *size = host_page();
-    *prot = PROT_READ | PROT_WRITE;
-    return true;
-}
-
-}  // namespace
-
 SIZE_T VirtualQuery(LPCVOID addr, MEMORY_BASIC_INFORMATION* mbi, SIZE_T len) {
     if (!mbi || len < sizeof(MEMORY_BASIC_INFORMATION)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t a = round_down(reinterpret_cast<uintptr_t>(addr));
     std::memset(mbi, 0, sizeof *mbi);
 
-    {
-        std::lock_guard<std::mutex> guard(g_reg_mu);
-        const int i = region_find(a);
-        if (i >= 0) {
-            const Region& r = g_regions[static_cast<size_t>(i)];
-            mbi->BaseAddress = reinterpret_cast<PVOID>(r.base);
-            mbi->AllocationBase = reinterpret_cast<PVOID>(r.base);
-            mbi->AllocationProtect = r.protect;
-            mbi->RegionSize = r.size;   // the whole region from BaseAddress, as Windows reports it (not the rest from `addr`)
-            mbi->State = r.state;
-            mbi->Protect = r.protect;
-            mbi->Type = r.section_view ? MEM_MAPPED : MEM_PRIVATE;
-            return sizeof *mbi;
-        }
+    std::lock_guard<std::mutex> guard(g_reg_mu);
+    const int i = region_find(a);
+    uintptr_t base = 0, end = 0;
+    // The table owns state and allocation bounds. Write-watch changes the kernel protection without taking this lock.
+    const DWORD host = nx_os_vm_protection(a, base, end);
+    if (i >= 0) {
+        const Region& r = g_regions[static_cast<size_t>(i)];
+        const uintptr_t first = host ? std::max(base, r.base) : r.base;
+        const uintptr_t last = host ? std::min(end, r.base + r.size) : r.base + r.size;
+        mbi->BaseAddress = reinterpret_cast<PVOID>(first);
+        mbi->AllocationBase = reinterpret_cast<PVOID>(region_alloc(r));
+        mbi->AllocationProtect = r.alloc_protect;
+        mbi->RegionSize = last - first;
+        mbi->State = r.state;
+        mbi->Protect = r.state == MEM_COMMIT ? effective_protect(r.protect, host) : 0;
+        mbi->Type = r.section_view ? MEM_MAPPED : MEM_PRIVATE;
+        return sizeof *mbi;
     }
 
-    uintptr_t base = 0, size = 0;
-    int prot = 0;
-    if (!host_region_of(a, &base, &size, &prot)) {
-        // Nothing there: report free space up to the next region the kernel knows about, which is what a caller
-        // walking the address space expects (nvn_gpu_pool.cpp:127 breaks on State != MEM_COMMIT).
+    if (!end) {
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return 0;
+    }
+    if (!host) {
+        // A fixed-address caller needs the length of the gap, not just whether its first page is free.
         mbi->BaseAddress = reinterpret_cast<PVOID>(a);
-        mbi->RegionSize = host_page();
+        mbi->RegionSize = end - a;
         mbi->State = MEM_FREE;
-        mbi->Protect = PAGE_NOACCESS;
-        mbi->Type = 0;
         return sizeof *mbi;
+    }
+    // A native VMA may extend past a boundary known only to the shim.
+    const auto next = std::upper_bound(g_regions.begin(), g_regions.end(), a,
+                                       [](uintptr_t p, const Region& r) { return p < r.base; });
+    if (next != g_regions.end()) end = std::min(end, next->base);
+    if (next != g_regions.begin()) {
+        const Region& prev = *(next - 1);
+        base = std::max(base, prev.base + prev.size);
     }
     mbi->BaseAddress = reinterpret_cast<PVOID>(base);
     mbi->AllocationBase = reinterpret_cast<PVOID>(base);
-    mbi->AllocationProtect = protect_of_posix(prot, false);
-    mbi->RegionSize = size;
+    mbi->AllocationProtect = host;
+    mbi->RegionSize = end - base;
     mbi->State = MEM_COMMIT;
-    mbi->Protect = protect_of_posix(prot, false);
+    mbi->Protect = host;
     mbi->Type = MEM_PRIVATE;
     return sizeof *mbi;
 }
@@ -633,35 +638,46 @@ HANDLE CreateFileMappingA(HANDLE file, void* sa, DWORD protect, DWORD hi, DWORD 
     return CreateFileMappingW(file, sa, protect, hi, lo, nullptr);
 }
 
-LPVOID MapViewOfFileEx(HANDLE section, DWORD access, DWORD hi, DWORD lo, SIZE_T size, LPVOID at) {
+namespace nxos {
+
+bool reserve_section_pages(void* addr, size_t size) {
+    uintptr_t base, end;
+    if (!page_range(reinterpret_cast<uintptr_t>(addr), size, &base, &end)) return false;
+    std::lock_guard<std::mutex> guard(g_reg_mu);
+    const int i = region_range(base, end, false);
+    if (i < 0) return false;
+    const Region& r = g_regions[static_cast<size_t>(i)];
+    if (!r.section || r.section->reserved_view != region_alloc(r)) return false;
+    if (::mprotect(reinterpret_cast<void*>(base), end - base, PROT_NONE) != 0) return false;
+    region_update(base, end, MEM_RESERVE, PAGE_NOACCESS);
+    return true;
+}
+
+LPVOID map_section_view(HANDLE section, DWORD access, uint64_t off, SIZE_T size, LPVOID at, bool reserved) {
     auto* s = as<SectionObj>(section, Kind::Section);
     if (!s) {
         SetLastError(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    const uint64_t off = (static_cast<uint64_t>(hi) << 32) | lo;
-    uint64_t bytes = size;
-    if (bytes == 0) bytes = s->size - off;   // a zero size maps to the end of the section
-    if (off >= s->size || off + bytes > s->size) {
+    if (off >= s->size || size > s->size - off) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    const int prot = (access & FILE_MAP_ALL_ACCESS & (FILE_MAP_READ | FILE_MAP_WRITE)) ? (PROT_READ | PROT_WRITE)
-                                                                                      : PROT_READ;
+    const uint64_t bytes = size ? size : s->size - off;   // a zero size maps to the end of the section
+    const int prot = (access & FILE_MAP_WRITE) ? PROT_READ | PROT_WRITE : PROT_READ;
     const uintptr_t want = reinterpret_cast<uintptr_t>(at);
     // Windows fails a fixed view when the range is occupied (ERROR_INVALID_ADDRESS); MAP_FIXED silently unmaps whatever
     // is there. MAP_FIXED_NOREPLACE lets callers such as heap_alias try the next address without destroying a mapping.
     const int flags = MAP_SHARED | (want ? MAP_FIXED_NOREPLACE : 0);
 
-    // The requested protection is applied per view: the pages are already backed by the section, and a view of pages
-    // the owner has not committed yet reads as zeros, which is what MapViewOfFile guarantees on Windows too.
-    void* p = ::mmap(want ? reinterpret_cast<void*>(want) : nullptr, bytes, prot, flags, s->fd,
-                     static_cast<off_t>(off));
-    if (p == MAP_FAILED && want && errno == EINVAL) {
-        // A kernel before 4.17 answers MAP_FIXED_NOREPLACE with EINVAL instead of EEXIST; that is the only case where the
-        // range is worth taking unconditionally (nothing else asked for it).
-        p = ::mmap(reinterpret_cast<void*>(want), bytes, prot, MAP_SHARED | MAP_FIXED, s->fd, static_cast<off_t>(off));
+    std::lock_guard<std::mutex> guard(g_reg_mu);
+    if (reserved && (!want || off || bytes != s->size || s->reserved_view)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
     }
+    // The primary heap view starts reserved. Other views keep their own protection and share the same sparse backing.
+    void* p = ::mmap(at, bytes, reserved ? PROT_NONE : prot, flags, s->fd,
+                     static_cast<off_t>(off));
     if (p == MAP_FAILED) {
         if (errno == EEXIST) SetLastError(ERROR_INVALID_ADDRESS);
         else nxos_set_error_from_errno(errno);
@@ -673,20 +689,27 @@ LPVOID MapViewOfFileEx(HANDLE section, DWORD access, DWORD hi, DWORD lo, SIZE_T 
         return nullptr;
     }
 
-    std::lock_guard<std::mutex> guard(g_reg_mu);
     Region r;
     r.base = reinterpret_cast<uintptr_t>(p);
-    r.size = bytes;
-    r.state = MEM_COMMIT;
-    r.protect = protect_of_posix(prot, false);
+    r.size = round_up(bytes);
+    r.state = reserved ? MEM_RESERVE : MEM_COMMIT;
+    r.alloc_protect = protect_of_posix(prot, false);
+    r.protect = reserved ? PAGE_NOACCESS : r.alloc_protect;
     r.own_mapping = false;
     r.section_view = true;
     r.section_off = off;
     r.section = s;
     r.alloc_base = r.base;
+    if (reserved) s->reserved_view = r.base;
     retain(s);
     region_insert(r);
     return p;
+}
+
+}  // namespace nxos
+
+LPVOID MapViewOfFileEx(HANDLE section, DWORD access, DWORD hi, DWORD lo, SIZE_T size, LPVOID at) {
+    return nxos::map_section_view(section, access, (static_cast<uint64_t>(hi) << 32) | lo, size, at, false);
 }
 
 LPVOID MapViewOfFile(HANDLE section, DWORD access, DWORD hi, DWORD lo, SIZE_T size) {
@@ -701,7 +724,7 @@ BOOL UnmapViewOfFile(LPCVOID view) {
     }
     std::lock_guard<std::mutex> guard(g_reg_mu);
     const int i = region_find(a);
-    if (i < 0 || g_regions[static_cast<size_t>(i)].base != a) {
+    if (i < 0 || region_alloc(g_regions[static_cast<size_t>(i)]) != a || !g_regions[static_cast<size_t>(i)].section_view) {
         SetLastError(ERROR_INVALID_ADDRESS);
         return FALSE;
     }
@@ -716,6 +739,7 @@ BOOL UnmapViewOfFile(LPCVOID view) {
         nxos_set_error_from_errno(errno);
         return FALSE;
     }
+    if (r.section->reserved_view == a) r.section->reserved_view = 0;
     for (size_t k = first; k < last; ++k)
         if (g_regions[k].section) release(g_regions[k].section);
     g_regions.erase(g_regions.begin() + static_cast<std::ptrdiff_t>(first), g_regions.begin() + static_cast<std::ptrdiff_t>(last));

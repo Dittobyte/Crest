@@ -132,6 +132,14 @@ void* nx_os_open_code_mod(const char* path, std::string& err);
 void* nx_os_code_mod_symbol(void* mod, const char* name);
 void nx_os_close_code_mod(void* mod);
 
+// Map the primary heap view as reserved until VirtualAlloc commits pages in it.
+void* nx_os_heap_reserve_view(void* section, void* addr, size_t size);
+bool nx_os_heap_cancel_lazy(void* addr, size_t size);
+
+// Query the containing Linux VMA, or return 0 and the next VMA's start in end for a gap.
+// On failure both bounds stay unchanged. This query is for callers outside signal handlers.
+uint32_t nx_os_vm_protection(uintptr_t addr, uintptr_t& base, uintptr_t& end);
+
 // Write-watch overlays the guest heap's base protection. These calls use the kernel view, not the shim's mapping table.
 // These calls are allocation-free and may run in the SIGSEGV handler. The query returns 0 if no mapping can be found.
 bool nx_os_ww_protect(void* addr, size_t size, uint32_t protection);
