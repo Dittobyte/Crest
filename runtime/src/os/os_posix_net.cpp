@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_net.cpp: the POSIX side of src/os/compat/winsock2.h and iphlpapi.h.
 //
 // Only the calls whose Windows and BSD semantics differ are here (see the comment at the top of winsock2.h); the rest
@@ -25,9 +26,7 @@
 #include <poll.h>
 #include <string.h>
 #include <unistd.h>
-#if !defined(__APPLE__)
 #include <sys/ioctl.h>
-#endif
 
 #include <algorithm>
 #include <string>
@@ -58,12 +57,7 @@ int closesocket(SOCKET s) {
 int ioctlsocket(SOCKET s, long cmd, unsigned long* arg) {
     if (cmd == FIONREAD && arg) {   // bytes waiting to be read
         int n = 0;
-#if defined(__APPLE__)
-        socklen_t len = sizeof n;   // the header's FIONREAD is Linux's number; Darwin answers the same through SO_NREAD
-        if (::getsockopt(s, SOL_SOCKET, SO_NREAD, &n, &len) != 0) return SOCKET_ERROR;
-#else
         if (::ioctl(s, FIONREAD, &n) != 0) return SOCKET_ERROR;
-#endif
         *arg = static_cast<unsigned long>(n);
         return 0;
     }
@@ -255,16 +249,11 @@ std::vector<Adapter> collect_adapters() {
             it = out.end() - 1;
             it->name = i->ifa_name;
             it->if_type = (i->ifa_flags & IFF_LOOPBACK) ? IF_TYPE_SOFTWARE_LOOPBACK : IF_TYPE_ETHERNET_CSMACD;
-#if defined(__APPLE__)
-            it->mtu = i->ifa_data ? static_cast<unsigned long>(static_cast<struct if_data*>(i->ifa_data)->ifi_mtu)
-                                  : 1500ul;
-#else
             // Linux keeps the MTU in the kernel, not in getifaddrs' ifa_data (that is the per-address stats block).
             struct ifreq ifr = {};
             std::snprintf(ifr.ifr_name, sizeof ifr.ifr_name, "%s", i->ifa_name);
             if (::ioctl(g_if_mtu_sock(), SIOCGIFMTU, &ifr) == 0 && ifr.ifr_mtu > 0)
                 it->mtu = static_cast<unsigned long>(ifr.ifr_mtu);
-#endif
         }
         unsigned long prefix = 0;
         if (i->ifa_netmask) {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_diag.h: part of src/os/nx_os.h for the POSIX build -- diagnostics: times, memory counters, thread snapshots (os_posix_diag.cpp).
 #pragma once
 

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// <mmsystem.h> for the POSIX build: the timer-resolution pair the audio thread boost raises
-// (services/audren/Integration/ThreadBoost.h). macOS has no 15.6 ms tick to shorten, so both are no-ops that succeed;
-// they are declared in src/os/nx_os.h.
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+// <mmsystem.h> for Linux. The audio thread's timer-resolution requests succeed without changing the host timer.
 #pragma once
 #include "nx_os.h"
 

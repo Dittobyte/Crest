@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // <mmreg.h> for the POSIX build: the wave format the XAudio2 sink describes. That sink is Windows-only; the layout is
 // repeated here because include/nxrt/audio_sink.h names it.
 #pragma once

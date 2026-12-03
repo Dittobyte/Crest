@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_time.cpp: time for src/os/nx_os.h -- the performance counter, tick counts, system and file times, the
 // timer-resolution calls (mmsystem.h) and the waitable timers, each with a worker thread on the shared wait rule.
 #include "nx_os_internal.h"
@@ -11,10 +12,6 @@
 #include <pthread.h>
 #include <time.h>
 
-#if defined(__APPLE__)
-#include <mach/mach_time.h>
-#endif
-
 #include <atomic>
 #include <cstdint>
 
@@ -25,29 +22,15 @@ using namespace nxos;
 // ==================================================================================================================
 BOOL QueryPerformanceCounter(LARGE_INTEGER* out) {
     if (!out) return FALSE;
-#if defined(__APPLE__)
-    out->QuadPart = static_cast<LONGLONG>(mach_absolute_time());
-#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     out->QuadPart = static_cast<LONGLONG>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
-#endif
     return TRUE;
 }
 
 BOOL QueryPerformanceFrequency(LARGE_INTEGER* out) {
     if (!out) return FALSE;
-#if defined(__APPLE__)
-    // mach_absolute_time counts timebase ticks; report the frequency in the same unit so ns = ticks * 1e9 / freq.
-    static const double ticks_per_ns = [] {
-        mach_timebase_info_data_t tb{};
-        mach_timebase_info(&tb);
-        return static_cast<double>(tb.denom) / static_cast<double>(tb.numer);
-    }();
-    out->QuadPart = static_cast<LONGLONG>(ticks_per_ns * 1e9);
-#else
     out->QuadPart = 1000000000LL;
-#endif
     return TRUE;
 }
 
@@ -159,7 +142,7 @@ BOOL LocalFileTimeToFileTime(const FILETIME* ft, LPFILETIME utc) {
     return TRUE;
 }
 
-// macOS has no timer-resolution knob: the scheduler is not on a 15.6 ms tick, so these are no-ops that succeed.
+// These timer-resolution requests are no-ops on Linux.
 DWORD timeBeginPeriod(UINT) { return 0; }
 DWORD timeEndPeriod(UINT) { return 0; }
 
@@ -220,8 +203,7 @@ HANDLE nxos_create_waitable_timer(const char* name, DWORD flags, DWORD) {
     (void)name;
     auto* t = new TimerObj();
     t->manual = (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0;
-    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION asks for a timer that is not quantised to the scheduler tick. On macOS
-    // pthread_cond_timedwait on CLOCK_MONOTONIC is already sub-millisecond, so the flag needs no separate path.
+    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION uses the same worker and timed wait as other timers.
     // Joinable, not detached: ~TimerObj joins it so the mutex and the condition variable outlive the wait (see
     // nx_os_internal.h). A detached worker would be waiting on destroyed objects the moment CloseHandle ran.
     if (pthread_create(&t->worker, nullptr, timer_worker, t) != 0) {

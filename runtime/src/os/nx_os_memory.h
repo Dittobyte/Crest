@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_memory.h: part of src/os/nx_os.h for the POSIX build -- virtual memory, sections and process memory (os_posix_mem.cpp).
 #pragma once
 
@@ -72,7 +73,6 @@ typedef struct _SYSTEM_INFO {
     WORD wProcessorRevision;
 } SYSTEM_INFO, *LPSYSTEM_INFO;
 
-#define PROCESSOR_ARCHITECTURE_ARM64 12
 #define PROCESSOR_ARCHITECTURE_AMD64 9
 
 typedef struct _MEMORYSTATUSEX {
@@ -94,10 +94,6 @@ BOOL VirtualProtect(LPVOID addr, SIZE_T size, DWORD protect, PDWORD old_protect)
 BOOL VirtualProtectEx(HANDLE proc, LPVOID addr, SIZE_T size, DWORD protect, PDWORD old_protect);
 SIZE_T VirtualQuery(LPCVOID addr, MEMORY_BASIC_INFORMATION* mbi, SIZE_T len);
 SIZE_T VirtualQueryEx(HANDLE proc, LPCVOID addr, MEMORY_BASIC_INFORMATION* mbi, SIZE_T len);
-// macOS: [start, end) of the executable's __GUEST segment (cmake/guest_segment.py, 0x7000000000 + 72 GiB, slid by dyld).
-// False when the binary has none (a dylib, a unit test). The guest layout must fit inside it: see src/mem/memory.cpp.
-// Android: the whole guest layout (nxrt/memory.h), reserved PROT_NONE by the first question. Linux: none.
-bool nxos_guest_reservation(uint64_t* start, uint64_t* end);
 
 // Gives this thread a signal stack (64 KiB), so a handler can run when the thread's own stack is exhausted. Without it a
 // stack overflow is reported as a second fault inside the handler (the report then runs on the exhausted stack and dies),

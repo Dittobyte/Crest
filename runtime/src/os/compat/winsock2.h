@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // <winsock2.h> for the POSIX build.
 //
 // BSD sockets are the same API Winsock wraps, so the calls that only differ in a name (socket, bind, listen, connect,

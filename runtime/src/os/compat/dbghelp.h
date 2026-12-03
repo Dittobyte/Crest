@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // <dbghelp.h> for the POSIX build: UnDecorateSymbolName.
 //
-// Windows symbol files hold MSVC-decorated names; the port has no .map to read (diag/symbols.cpp falls back to the
-// embedded table), but the undecoration entry point is kept so that file compiles, and it demangles Itanium ABI
-// names through __cxa_demangle -- which is what a macOS binary's symbols actually are.
+// The shim demangles Itanium ABI names with __cxa_demangle when available.
 #pragma once
 #include "nx_os.h"
 

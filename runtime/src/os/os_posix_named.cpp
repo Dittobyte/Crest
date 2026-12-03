@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_named.cpp: the part of a Win32 object name that other processes see. On Windows a named mutex lives in a
 // namespace every process of the session shares, so CreateMutex in a second process answers ERROR_ALREADY_EXISTS;
 // the shim's names (os_posix_sync.cpp) are a list inside one process. kernel/sched.cpp claims its console core slot that way,
@@ -12,7 +13,7 @@
 // the name in this process the same object, and two fds of one process would see each other's flock.
 //
 // The lock files stay behind (removing one could race a process that is opening it); they are empty and live in
-// $XDG_RUNTIME_DIR (Linux, a per-user tmpfs), $TMPDIR (macOS, per user) or /tmp, with the uid in the name.
+// $XDG_RUNTIME_DIR, $TMPDIR or /tmp, in that order, with the uid in the name.
 #include "nx_os_internal.h"
 
 #if !defined(_WIN32)

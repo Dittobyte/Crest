@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// <objbase.h> for the POSIX build: COM is absent. The callers (album.cpp, audio_xaudio2.cpp, movie_mf.cpp) are
-// Windows-only and are not built for macOS; CoInitializeEx/CoCreateInstance here only keep the shared headers compiling.
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+// <objbase.h> for Linux. The declarations and stubs let shared code build without implementing COM.
 #pragma once
 #include "nx_os.h"

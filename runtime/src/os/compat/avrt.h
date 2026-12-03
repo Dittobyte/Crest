@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // <avrt.h> for the POSIX build: MMCSS thread characteristics.
 //
-// Windows' Multimedia Class Scheduler boosts an audio thread above everything else; macOS reaches the same place through
-// a QoS class, which the shim's SetThreadPriority already applies (os_posix_thread.cpp: QOS_CLASS_USER_INTERACTIVE for
-// THREAD_PRIORITY_TIME_CRITICAL). So AvSetMmThreadCharacteristicsW reports failure and
-// services/audren/Integration/ThreadBoost.h takes its SetThreadPriority fallback, which is the right one here.
+// MMCSS registration fails on Linux, so ThreadBoost falls back to SetThreadPriority, which only stores the value.
 #pragma once
 #include "nx_os.h"
 

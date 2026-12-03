@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_diag.cpp: what the diag layer and the scheduler ask of src/os/nx_os.h -- the debugger check, thread and process
 // times, the memory counters, thread snapshots, MMCSS (none), the processor number and topology, and the IsBad*Ptr walks.
 #include "nx_os_internal.h"
@@ -12,13 +13,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/task_info.h>
-#include <sys/sysctl.h>
-#include <sys/user.h>
-#endif
-
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -31,13 +25,6 @@ using namespace nxos;
 // diagnostics
 // ==================================================================================================================
 BOOL IsDebuggerPresent(void) {
-#if defined(__APPLE__)
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(getpid())};
-    struct kinfo_proc info{};
-    size_t size = sizeof info;
-    if (sysctl(mib, 4, &info, &size, nullptr, 0) != 0) return FALSE;
-    return (info.kp_proc.p_flag & P_TRACED) ? TRUE : FALSE;
-#elif defined(__linux__)
     // /proc/self/status "TracerPid": non-zero while a debugger is attached.
     std::FILE* f = std::fopen("/proc/self/status", "r");
     if (!f) return FALSE;
@@ -52,9 +39,6 @@ BOOL IsDebuggerPresent(void) {
     }
     std::fclose(f);
     return traced;
-#else
-    return FALSE;
-#endif
 }
 
 void DebugBreak(void) { __builtin_trap(); }
@@ -110,23 +94,6 @@ BOOL GetProcessTimes(HANDLE, LPFILETIME created, LPFILETIME exited, LPFILETIME k
 
 BOOL GetProcessMemoryInfo(HANDLE, PROCESS_MEMORY_COUNTERS* pmc, DWORD) {
     if (!pmc) return FALSE;
-#if defined(__APPLE__)
-    // phys_footprint is what the OS charges the process (Activity Monitor's "Memory"): resident pages plus compressed and the
-    // IOKit/Metal memory the GPU driver holds for it. getrusage's ru_maxrss is a *peak* of resident pages only, so a guard
-    // built on it sees neither the current size nor the video memory -- on a 16 GiB host the pools alone are ~5 GiB.
-    task_vm_info_data_t vi{};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vi), &count) == KERN_SUCCESS) {
-        const SIZE_T fp = static_cast<SIZE_T>(vi.phys_footprint);
-        pmc->WorkingSetSize = static_cast<SIZE_T>(vi.resident_size);
-        pmc->PeakWorkingSetSize = static_cast<SIZE_T>(vi.resident_size_peak);
-        pmc->PagefileUsage = fp;
-        pmc->PeakPagefileUsage = fp;   // task_vm_info has no peak footprint; memguard keeps its own peak
-        if (pmc->cb >= sizeof(PROCESS_MEMORY_COUNTERS_EX))
-            static_cast<PROCESS_MEMORY_COUNTERS_EX*>(static_cast<void*>(pmc))->PrivateUsage = fp;
-        return TRUE;
-    }
-#elif defined(__linux__)
     // /proc/self/status has both numbers the guard needs: VmRSS (now) and VmHWM (the peak). getrusage's ru_maxrss is the
     // peak only, so a guard built on it would report a high-water mark that never comes back down.
     if (std::FILE* f = std::fopen("/proc/self/status", "r")) {
@@ -149,15 +116,10 @@ BOOL GetProcessMemoryInfo(HANDLE, PROCESS_MEMORY_COUNTERS* pmc, DWORD) {
             return TRUE;
         }
     }
-#endif
     struct rusage ru{};
     getrusage(RUSAGE_SELF, &ru);
-    const SIZE_T rss = static_cast<SIZE_T>(ru.ru_maxrss);   // bytes on Darwin, KiB on Linux
-#if defined(__APPLE__)
-    const SIZE_T rss_bytes = rss;
-#else
+    const SIZE_T rss = static_cast<SIZE_T>(ru.ru_maxrss);   // KiB on Linux
     const SIZE_T rss_bytes = rss * 1024;
-#endif
     pmc->WorkingSetSize = rss_bytes;
     pmc->PeakWorkingSetSize = rss_bytes;
     pmc->PagefileUsage = rss_bytes;
@@ -213,8 +175,7 @@ BOOL Thread32Next(HANDLE h, PTHREADENTRY32 te) {
 // <avrt.h> declares these inside extern "C": the definitions must match, or the call sites link to C++-mangled names.
 extern "C" {
 HANDLE AvSetMmThreadCharacteristicsW(LPCWSTR, LPDWORD index) {
-    // No MMCSS on macOS: the caller (services/audren/Integration/ThreadBoost.h) falls back to SetThreadPriority, which
-    // maps to a QoS class and is what actually raises an audio thread's priority here.
+    // The audio thread falls back to SetThreadPriority, which stores the requested priority without applying it.
     if (index) *index = 0;
     SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
     return nullptr;
@@ -229,22 +190,15 @@ BOOL AvSetMmThreadPriority(HANDLE, int) { return TRUE; }
 // processor topology and the odds and ends the diag layer reaches for
 // ==================================================================================================================
 BOOL GetThreadIdealProcessorEx(HANDLE, PPROCESSOR_NUMBER out) {
-    // There is no "ideal processor" to read back on macOS: the scheduler decides. A caller that only wants a label
-    // gets failure and prints nothing, which is better than a fabricated number in a diagnostics line.
+    // The shim does not track an ideal processor. Report failure rather than a fabricated value.
     if (out) std::memset(out, 0, sizeof *out);
     SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
     return FALSE;
 }
 
 DWORD GetCurrentProcessorNumber(void) {
-#if defined(__APPLE__)
-    // thread_info(THREAD_BASIC_INFO) carries cpu_usage, not the cpu id; the portable answer is the mach thread's
-    // last run-on processor through thread_get_assignment, which needs a thread port. Report 0 (the only CPU group).
-    return 0;
-#else
     const int cpu = sched_getcpu();
     return cpu > 0 ? static_cast<DWORD>(cpu) : 0;
-#endif
 }
 
 DWORD GetCurrentProcessorNumberEx(PPROCESSOR_NUMBER out) {
@@ -300,8 +254,7 @@ BOOL IsBadWritePtr(LPVOID addr, UINT_PTR size) {
     return FALSE;
 }
 
-// The host's cores, one entry per core, in the shape kernel/sched.cpp reads. Windows groups processors above 64 per
-// group; the shim keeps one group, which is what a Mac has.
+// Report one entry per physical core in the format kernel/sched.cpp reads. The shim uses one group of up to 64 CPUs.
 BOOL GetLogicalProcessorInformationEx(int relationship, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX* buffer, PDWORD len) {
     if (!len) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -317,24 +270,11 @@ BOOL GetLogicalProcessorInformationEx(int relationship, SYSTEM_LOGICAL_PROCESSOR
     if (cores > 64) cores = 64;   // one GROUP_AFFINITY word
 
     const DWORD entry = sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
-    // macOS numbers the performance cores first (hw.perflevel0) and the efficiency cores after them (hw.perflevel1),
-    // which is the order kernel/sched.cpp wants: a higher EfficiencyClass is a faster core.
-    long performance = 0;
-#if defined(__APPLE__)
-    size_t perf_len = sizeof performance;
-    if (sysctlbyname("hw.perflevel0.logicalcpu", &performance, &perf_len, nullptr, 0) != 0) performance = 0;
-    if (performance <= 0 || performance > cores) performance = cores;
-#endif
     // One entry per PHYSICAL core, its mask holding every hardware thread of that core, as the Windows API reports it:
     // sched.cpp's cores_fastest_first() takes one thread per entry and expects the entries to be distinct cores. One entry
-    // per logical CPU made SMT siblings look like separate cores, so a 4-core/8-thread CPU offered 8 entries for 4 cores and
-    // take_core_slot() picked 6 of them: two physical cores carried two console cores each while two carried one, the case
-    // place_on_few_cores() exists for (#694). That fallback only runs when the core count is below the console's six, so the
-    // entry count being inflated kept it from ever running. A CPU with a core per entry (6 cores, 12 threads) landed on six
-    // distinct ones by numbering alone, so only the smaller CPUs were affected.
+    // per logical CPU would make SMT siblings look like separate cores and inflate the core count used by the scheduler.
     struct SiblingGroup { DWORD_PTR mask; long first; };
     std::vector<SiblingGroup> groups;
-#if defined(__linux__)
     for (long i = 0; i < cores; ++i) {
         // thread_siblings_list is "0,6" or a range such as "0-5": its first number is the group's lowest CPU, which keys the group.
         char path[96], buf[128] = {};
@@ -351,9 +291,6 @@ BOOL GetLogicalProcessorInformationEx(int relationship, SYSTEM_LOGICAL_PROCESSOR
             if (g.first == lowest) { g.mask |= own; merged = true; break; }
         if (!merged) groups.push_back({own, lowest});
     }
-#endif
-    if (groups.empty())      // no topology to read (macOS, or a kernel without sysfs): every logical CPU its own entry, as before
-        for (long i = 0; i < cores; ++i) groups.push_back({static_cast<DWORD_PTR>(1) << i, i});
     std::stable_sort(groups.begin(), groups.end(), [](const SiblingGroup& a, const SiblingGroup& b) { return a.first < b.first; });
     const DWORD need = entry * static_cast<DWORD>(groups.size());
     if (!buffer || *len < need) {
@@ -366,7 +303,7 @@ BOOL GetLogicalProcessorInformationEx(int relationship, SYSTEM_LOGICAL_PROCESSOR
         std::memset(out, 0, entry);
         out->Relationship = RelationProcessorCore;
         out->Size = entry;
-        out->Processor.EfficiencyClass = groups[k].first < performance ? 1 : 0;
+        out->Processor.EfficiencyClass = 0;   // the shim does not classify Linux cores by efficiency
         out->Processor.GroupCount = 1;
         out->Processor.GroupMask[0].Mask = groups[k].mask;
         out = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(reinterpret_cast<unsigned char*>(out) + entry);
@@ -376,8 +313,7 @@ BOOL GetLogicalProcessorInformationEx(int relationship, SYSTEM_LOGICAL_PROCESSOR
 }
 
 DWORD SetThreadIdealProcessorEx(HANDLE, const PROCESSOR_NUMBER* ideal, PDWORD previous) {
-    // The hint is advisory on Windows and absent on macOS: the scheduler decides. Report the current processor as both
-    // the previous and the new ideal, which is what the caller (kernel/sched.cpp) treats as "no change".
+    // The shim ignores the hint. Report the current processor as both the previous and the new ideal.
     const DWORD current = GetCurrentProcessorNumber();
     if (previous) *previous = current;
     (void)ideal;

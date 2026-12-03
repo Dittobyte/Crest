@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// <shellapi.h> for the POSIX build: the shell is absent. src/host_device.cpp opens the store page for a Steam Deck
-// helper and probes the "SteamDeck" environment variable; neither path exists on macOS.
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+// <shellapi.h> for Linux. The shim does not implement native shell integration.
 #pragma once
 #include "nx_os.h"
 

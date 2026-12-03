@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_process.h: part of src/os/nx_os.h for the POSIX build -- environment and process creation, the console, the UI language and COM (os_posix_process.cpp).
 #pragma once
 

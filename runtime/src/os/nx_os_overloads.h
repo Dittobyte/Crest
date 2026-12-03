@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_overloads.h: part of src/os/nx_os.h for the POSIX build -- the C++ overloads for the path and name parameters, and the inline helpers over the parts before it.
 #pragma once
 
@@ -15,9 +16,7 @@
 std::string nxos_utf8(const char* s);
 std::string nxos_utf8(const wchar_t* s);
 
-// The folder a program keeps its per-user data in, without a trailing separator: $HOME/Library/Application Support on macOS and
-// Linux (".", not "", when HOME is unset); on Android the working directory, which is the game folder the runtime was started in
-// (--game), because an app's private storage is out of the player's reach. The services' save folder default builds on it.
+// Legacy per-user data path: append /Library/Application Support to HOME, or to "." when HOME is unset or empty.
 std::string nxos_app_data_dir();
 
 NX_OS_INLINE HANDLE CreateFileW(LPCWSTR p, DWORD a, DWORD sh, void* sa, DWORD d, DWORD f, HANDLE t) {

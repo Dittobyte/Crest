@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_process.cpp: the process's surroundings for src/os/nx_os.h -- environment variables, process creation (none),
 // the computer and user names, the console and message boxes, COM (none), the shell (shellapi.h: none) and the UI language.
 #include "nx_os_internal.h"
@@ -66,7 +67,7 @@ DWORD ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD cap) {
 }
 
 BOOL CreateProcessW(LPCWSTR, LPWSTR, void*, void*, BOOL, DWORD, void*, LPCWSTR, STARTUPINFOW*, PROCESS_INFORMATION* pi) {
-    // The one caller (host_device.cpp) probes a Steam Deck helper; there is none on macOS.
+    // The shim does not provide Win32 process launching.
     if (pi) std::memset(pi, 0, sizeof *pi);
     SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
     return FALSE;
@@ -148,16 +149,14 @@ HINSTANCE ShellExecuteA(HWND, LPCSTR verb, LPCSTR file, LPCSTR params, LPCSTR di
 }
 
 BOOL ShellExecuteExA(SHELLEXECUTEINFOA* info) {
-    // Opening a URL or a folder through the shell. macOS has "open", but the only caller is the Steam Deck helper path
-    // in src/host_device.cpp, which does not exist here: report failure so the caller logs and moves on.
+    // Native shell integration is not implemented.
     if (info) info->hProcess = nullptr;
     SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
     return FALSE;
 }
 
 LANGID GetUserDefaultUILanguage(void) {
-    // The UI language, from the locale the process was started with. services/common.cpp only asks which language the
-    // system menu strings should be in, and the locale is what decides that on macOS.
+    // Derive the UI language from the process locale.
     const char* lang = getenv("LC_ALL");
     if (!lang || !*lang) lang = getenv("LC_MESSAGES");
     if (!lang || !*lang) lang = getenv("LANG");

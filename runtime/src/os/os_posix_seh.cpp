@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_seh.cpp: structured exceptions for src/os/nx_os.h -- the vectored handlers, the top-level filter, RaiseException,
 // the guarded call (the __try/__except stand-in) and the signal handler they all run from, with its altstack and fault ring.
 #include "nx_os_internal.h"
@@ -14,11 +15,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#else
 #include <ucontext.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -30,12 +27,8 @@
 using namespace nxos;
 
 // ==================================================================================================================
-// structured exceptions: BSD signals, not mach ports
-//
-// A BSD signal handler runs on the faulting thread and returning from it resumes the faulting instruction, which is
-// what write_watch.cpp needs (un-protect the page, return, the store retries). A mach exception port would hand the
-// fault to a helper thread and need thread_set_state to resume: more machinery for less. The CONTEXT is built from
-// the ucontext_t register file, so a crash report carries the real pc/lr/sp/fp.
+// Structured exceptions run on the faulting thread. If a vectored handler makes a page writable and asks to continue,
+// returning from the signal handler retries the instruction. The shim reads RIP, RSP and RBP from ucontext_t.
 // ==================================================================================================================
 namespace {
 
@@ -71,7 +64,7 @@ struct FaultRec {
     uint64_t guard_ptr;   // t_guard at the time of the fault
     uint64_t slot;        // &t_guard, to tell a TLS mix-up from a plain null
     const char* name;     // the thread's name (t_thread_name)
-    uint64_t tp_ro;       // tpidrro_el0 at the fault: the thread pointer the TLS access uses
+    uint64_t tp_ro;       // first thread-pointer slot in the diagnostic output
     uint64_t tp;
     uint32_t sig;
     uint32_t guard;
@@ -82,15 +75,9 @@ std::atomic<uint32_t> g_fault_seq{0};
 void record_fault(int sig, uint64_t pc, uint64_t sp, bool guard) {
     const uint32_t i = g_fault_seq.fetch_add(1, std::memory_order_relaxed);
     uint64_t tp_ro = 0, tp = 0;
-#if defined(__aarch64__)
-    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp_ro));
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
-#elif defined(__x86_64__)
-    // x86-64 has a single thread pointer: %fs:0 is the TCB's own address, which is what a TLS access adds to. Both fields carry
-    // it so the record keeps its shape (the Apple report reads them side by side).
+    // On glibc x86-64, %fs:0 holds the thread control block's address. Keep both diagnostic fields populated.
     __asm__ volatile("movq %%fs:0, %0" : "=r"(tp));
     tp_ro = tp;
-#endif
     g_fault_ring[i % 8] = FaultRec{pc, sp, reinterpret_cast<uint64_t>(t_guard), reinterpret_cast<uint64_t>(&t_guard),
                                    t_thread_name, tp_ro, tp, static_cast<uint32_t>(sig), guard ? 1u : 0u};
 }
@@ -110,26 +97,10 @@ DWORD code_of_signal(int sig) {
 void fill_context(CONTEXT* cx, void* uctx) {
     std::memset(cx, 0, sizeof *cx);
     auto* uc = static_cast<ucontext_t*>(uctx);
-#if defined(__APPLE__) && defined(__aarch64__)
-    const auto& ss = uc->uc_mcontext->__ss;
-    for (int i = 0; i < 29; i++) cx->x[i] = ss.__x[i];
-    cx->fp = ss.__fp;
-    cx->lr = ss.__lr;
-    cx->sp = ss.__sp;
-    cx->pc = ss.__pc;
-    cx->Cpsr = ss.__cpsr;
-#elif defined(__x86_64__)
     const auto& g = uc->uc_mcontext.gregs;
     cx->pc = static_cast<ULONGLONG>(g[REG_RIP]);
     cx->sp = static_cast<ULONGLONG>(g[REG_RSP]);
     cx->fp = static_cast<ULONGLONG>(g[REG_RBP]);
-#elif defined(__aarch64__)
-    for (int i = 0; i < 29; i++) cx->x[i] = uc->uc_mcontext.regs[i];
-    cx->sp = uc->uc_mcontext.sp;
-    cx->pc = uc->uc_mcontext.pc;
-#else
-    (void)uc;
-#endif
 }
 
 // Runs the registered handlers in order. No allocation and no lock: safe from the signal handler. True when a handler
@@ -194,9 +165,8 @@ void handler(int sig, siginfo_t* info, void* uctx) {
     EXCEPTION_RECORD rec{};
     rec.ExceptionCode = code_of_signal(sig);
     rec.ExceptionAddress = info ? info->si_addr : nullptr;
-    // The Win32 access parameters the vectored handlers read (mem::ww::on_fault, the GPU guards): [0] 1 = write (a fault on a
-    // page this process made read-only is a write; Darwin reports protection faults as SIGBUS and gives no direction), [1] the
-    // address. Without them every handler saw NumberParameters 0 and let the fault through (write-watch, 2026-11-10).
+    // Preserve the write-watch convention for SIGSEGV/SIGBUS: [0] is 1 (write), [1] is the fault address.
+    // This shim does not distinguish read and write faults.
     if (sig == SIGSEGV || sig == SIGBUS) {
         rec.NumberParameters = 2;
         rec.ExceptionInformation[0] = 1;
@@ -225,14 +195,10 @@ void handler(int sig, siginfo_t* info, void* uctx) {
 void install_signals() {
     if (g_signals_installed.exchange(true)) return;
     nxos_install_altstack();   // the main thread; every other thread installs its own when it starts
-    // Bind every libc stub the signal path calls, now, on a normal stack. The first call through an unbound PLT stub goes to
-    // dyld's binder, and a binder call made from inside the handler (write/pthread_self in note_fault, siglongjmp for a
-    // guarded copy) faults again and recurses through the handler until the altstack is gone: that was the nvn-pool-land
-    // SIGILL with the handler/note_fault stack on 2026-11-10.
+    // Resolve these libc calls on a normal stack before the signal handler can call through an unbound PLT stub.
     {
         // Volatile sinks: the compiler drops calls whose result is unused (it did), and the stubs stayed unbound.
         static volatile intptr_t bind_sink = 0;
-        // pthread_t is a pointer on Darwin, unsigned long on glibc and long on bionic: a C cast to uintptr_t takes all three.
         bind_sink = static_cast<intptr_t>((uintptr_t)::pthread_self());
         bind_sink = static_cast<intptr_t>(::write(-1, "x", 1));   // fd -1: fails with EBADF, binds the stub
         sigjmp_buf jb;
@@ -355,16 +321,9 @@ void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR* args)
 
 void nxos_install_altstack(void) {
     stack_t cur{};
-#if defined(__ANDROID__)
-    // bionic gives every thread a 16 KiB one of its own, too small for the handler (VEH chain, crash report): replaced below.
-    if (sigaltstack(nullptr, &cur) == 0 && (cur.ss_flags & SS_DISABLE) == 0 && cur.ss_size >= 64 * 1024) return;
-#else
     if (sigaltstack(nullptr, &cur) == 0 && (cur.ss_flags & SS_DISABLE) == 0) return;   // already installed
-#endif
-    // A separate mapping, NOT a thread_local buffer: macOS puts the TLS block at the bottom of the thread's stack, so a static
-    // altstack sat exactly where a stack overflow lands and the handler then overwrote the thread's deepest live frames (the
-    // land thread's overflow turned into handler->note_fault recursion on 2026-11-10). 64 KiB of stack over a 64 KiB guard.
-    // Linux has the same requirement for the same reason: a guest thread that overflows must be reported, not lost.
+    // Keep the alternate stack separate from the regular stack so a stack overflow can still be reported.
+    // Give it 64 KiB of stack above a 64 KiB guard.
     static thread_local char* alt = nullptr;
     if (!alt) {
         void* p = ::mmap(nullptr, 2 * 64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);

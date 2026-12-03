@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_module.h: part of src/os/nx_os.h for the POSIX build -- modules and symbols, the registry stand-in (os_posix_module.cpp).
 #pragma once
 
@@ -20,7 +21,7 @@ BOOL GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE* out);
 #define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
 #define LOAD_WITH_ALTERED_SEARCH_PATH 0x00000008
 
-// ---- registry (none on macOS: the callers fall back) -------------------------------------------------------------
+// ---- registry (unsupported: callers use their fallback) -------------------------------------------------------------
 #define HKEY_CLASSES_ROOT ((HKEY)(uintptr_t)0x80000000)
 #define HKEY_CURRENT_USER ((HKEY)(uintptr_t)0x80000001)
 #define HKEY_LOCAL_MACHINE ((HKEY)(uintptr_t)0x80000002)

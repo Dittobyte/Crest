@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_string.cpp: strings for src/os/nx_os.h -- UTF-8 <-> wchar_t conversion, the lstr* and ordinal compares,
 // FormatMessageW, OutputDebugString and nxos_utf8.
 #include "nx_os_internal.h"

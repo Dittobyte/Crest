@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_sync.cpp: synchronisation for src/os/nx_os.h -- SRWLOCK, CONDITION_VARIABLE, CRITICAL_SECTION, and the waitable
 // objects: WaitForSingleObject / WaitForMultipleObjects, events, (named) mutexes and semaphores. Every wait follows the one
 // rule at the top of os_posix.cpp: an atomic predicate per object, one process-wide condition variable. Waitable timers are
@@ -19,62 +20,8 @@
 
 using namespace nxos;
 
-// ==================================================================================================================
-// SRWLOCK: a real reader/writer lock over one pthread mutex plus one condition variable
-//
-// `readers` is the state: > 0 = that many shared holders, 0 = free, -1 = one exclusive holder. The exclusive holder
-// does NOT keep the mutex: SleepConditionVariableSRW needs it held to hand to pthread_cond_wait, and it releases the
-// write lock atomically by clearing `readers` and broadcasting just before the wait. A thread that wants the exclusive
-// lock always takes the mutex first, sees `readers == 0`, sets -1 and lets go; a waker that needs the exclusive lock
-// to signal cannot slip into the window between the clear and the cond_wait, because it blocks on the mutex that the
-// waiter still holds there. That is exactly the Win32 contract (a condition variable wait on an SRWLOCK must hold it
-// exclusively), and it is why no wakeup can be lost.
-//
-// SRWLOCK and CONDITION_VARIABLE are one pointer each because static storage zeroed by the loader must be a valid
-// unlocked lock (os/sync.cpp:110 says so, and KThread::cv_storage is one void*), while a Darwin pthread_mutex_t is 64
-// bytes whose zeroed state is not initialised. The pthread objects are allocated on first use instead.
-// ==================================================================================================================
+// Critical sections are backed by recursive pthread mutexes. SRWLOCK and CONDITION_VARIABLE live in os_posix_futex_sync.cpp.
 namespace {
-
-#if !defined(__linux__)   // Linux and Android: os_posix_futex_sync.cpp
-struct SrwImpl {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    int readers = 0;
-};
-
-pthread_mutex_t g_srw_init_mu = PTHREAD_MUTEX_INITIALIZER;
-
-SrwImpl* srw_get(SRWLOCK* lock) {
-    SrwImpl* impl = static_cast<SrwImpl*>(__atomic_load_n(&lock->impl, __ATOMIC_ACQUIRE));
-    if (impl) return impl;
-    pthread_mutex_lock(&g_srw_init_mu);
-    impl = static_cast<SrwImpl*>(lock->impl);
-    if (!impl) {
-        impl = new SrwImpl();
-        __atomic_store_n(&lock->impl, impl, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_srw_init_mu);
-    return impl;
-}
-
-pthread_mutex_t g_cv_init_mu = PTHREAD_MUTEX_INITIALIZER;
-
-pthread_cond_t* cv_get(CONDITION_VARIABLE* cv) {
-    pthread_cond_t* impl = static_cast<pthread_cond_t*>(__atomic_load_n(&cv->impl, __ATOMIC_ACQUIRE));
-    if (impl) return impl;
-    pthread_mutex_lock(&g_cv_init_mu);
-    impl = static_cast<pthread_cond_t*>(cv->impl);
-    if (!impl) {
-        impl = new pthread_cond_t();
-        pthread_cond_init(impl, nullptr);
-        __atomic_store_n(&cv->impl, impl, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&g_cv_init_mu);
-    return impl;
-}
-
-#endif  // !__linux__
 
 struct CsImpl {
     pthread_mutex_t mu;
@@ -102,128 +49,9 @@ CsImpl* cs_get(CRITICAL_SECTION* cs) {
 
 }  // namespace
 
-#if !defined(__linux__)   // Linux and Android: os_posix_futex_sync.cpp
-void InitializeSRWLock(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    impl->readers = 0;
-    pthread_cond_broadcast(&impl->cv);
-    pthread_mutex_unlock(&impl->mu);
-}
-
-void AcquireSRWLockExclusive(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    while (impl->readers != 0) pthread_cond_wait(&impl->cv, &impl->mu);
-    impl->readers = -1;
-    pthread_mutex_unlock(&impl->mu);
-}
-
-void ReleaseSRWLockExclusive(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    impl->readers = 0;
-    pthread_cond_broadcast(&impl->cv);
-    pthread_mutex_unlock(&impl->mu);
-}
-
-void AcquireSRWLockShared(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    while (impl->readers < 0) pthread_cond_wait(&impl->cv, &impl->mu);
-    impl->readers++;
-    pthread_mutex_unlock(&impl->mu);
-}
-
-void ReleaseSRWLockShared(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    if (--impl->readers == 0) pthread_cond_broadcast(&impl->cv);
-    pthread_mutex_unlock(&impl->mu);
-}
-
-BOOLEAN TryAcquireSRWLockExclusive(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    if (impl->readers != 0) {
-        pthread_mutex_unlock(&impl->mu);
-        return 0;
-    }
-    impl->readers = -1;
-    pthread_mutex_unlock(&impl->mu);
-    return 1;
-}
-
-BOOLEAN TryAcquireSRWLockShared(PSRWLOCK lock) {
-    SrwImpl* impl = srw_get(lock);
-    pthread_mutex_lock(&impl->mu);
-    if (impl->readers < 0) {
-        pthread_mutex_unlock(&impl->mu);
-        return 0;
-    }
-    impl->readers++;
-    pthread_mutex_unlock(&impl->mu);
-    return 1;
-}
-
-void InitializeConditionVariable(PCONDITION_VARIABLE cv) { (void)cv_get(cv); }
-
-BOOL SleepConditionVariableSRW(PCONDITION_VARIABLE cv, PSRWLOCK lock, DWORD ms, ULONG) {
-    pthread_cond_t* cond = cv_get(cv);
-    SrwImpl* impl = srw_get(lock);
-
-    pthread_mutex_lock(&impl->mu);
-    if (impl->readers != -1) {
-        // Not held exclusively: the Win32 contract is broken at the call site. Releasing `readers` would corrupt the
-        // lock, so report failure instead of pretending.
-        pthread_mutex_unlock(&impl->mu);
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    impl->readers = 0;   // release the write lock, still holding mu: atomic with the wait below
-    pthread_cond_broadcast(&impl->cv);
-
-    int rc;
-    if (ms == INFINITE) {
-        rc = pthread_cond_wait(cond, &impl->mu);
-    } else {
-        struct timespec dl;
-        make_deadline(&dl, ms);
-        rc = pthread_cond_timedwait(cond, &impl->mu, &dl);
-    }
-    // Reacquire the write lock while still holding mu.
-    while (impl->readers != 0) pthread_cond_wait(&impl->cv, &impl->mu);
-    impl->readers = -1;
-    pthread_mutex_unlock(&impl->mu);
-
-    if (rc == ETIMEDOUT) {
-        SetLastError(ERROR_TIMEOUT);
-        return FALSE;
-    }
-    return TRUE;
-}
-
-BOOL SleepConditionVariableCS(PCONDITION_VARIABLE, PCRITICAL_SECTION, DWORD) {
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return FALSE;
-}
-
-void WakeConditionVariable(PCONDITION_VARIABLE cv) {
-    // A never-used condition variable has no waiter: signalling it is a no-op, and every caller re-checks a flag
-    // under the lock before waiting (kernel_sync.cpp block_on_wake, os/sync.cpp wait_step), so nothing is lost.
-    pthread_cond_t* impl = static_cast<pthread_cond_t*>(__atomic_load_n(&cv->impl, __ATOMIC_ACQUIRE));
-    if (impl) pthread_cond_signal(impl);
-}
-
-void WakeAllConditionVariable(PCONDITION_VARIABLE cv) {
-    pthread_cond_t* impl = static_cast<pthread_cond_t*>(__atomic_load_n(&cv->impl, __ATOMIC_ACQUIRE));
-    if (impl) pthread_cond_broadcast(impl);
-}
-
-#endif  // !__linux__
 
 // ==================================================================================================================
-// CRITICAL_SECTION (the vendored Link Play module only)
+// CRITICAL_SECTION
 // ==================================================================================================================
 void InitializeCriticalSection(PCRITICAL_SECTION cs) { (void)cs_get(cs); }
 void EnterCriticalSection(PCRITICAL_SECTION cs) { pthread_mutex_lock(&cs_get(cs)->mu); }

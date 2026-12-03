@@ -1,19 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// os_posix_futex_sync.cpp: SRWLOCK and CONDITION_VARIABLE on Linux and Android, straight on the futex (os_posix.cpp keeps the pthread
-// version for macOS). The guest kernel takes these on every sync SVC (kernel_sync.cpp g_k), every handle lookup (handles.cpp) and
-// every write-watch fault, so their cost is paid tens of thousands of times a second. The pthread version paid a mutex round trip per
-// call and a condition broadcast per release, and bionic's broadcast always enters the kernel (glibc's skips it when nobody waits):
-// one futex system call per lock release on a phone, and every release woke every thread waiting for the lock.
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+// os_posix_futex_sync.cpp: SRWLOCK and CONDITION_VARIABLE over Linux futexes. Uncontended operations stay in user space.
 //
 // Both objects are one pointer of zeroed static storage (nx_os.h), used here as two 32-bit words.
 // SRWLOCK: the lock word (0 free, kWriter one exclusive holder, n > 0 that many shared holders; bit 31 set by a thread that is about to
-// sleep on it) and the count of threads in a sleep loop. The algorithm is musl's pthread_rwlock (MIT, adapted; notice in runtime/THIRD_PARTY_NOTICES.md): an uncontended acquire or release
+// sleep on it) and the count of threads in a sleep loop. The algorithm adapts musl's pthread_rwlock (MIT, notice below): an uncontended acquire or release
 // is one compare-and-swap; a release enters the kernel only when somebody sleeps (the last shared holder wakes one, the exclusive holder
 // wakes all). Like Win32's SRW lock it is not fair; a waiter spins about 100 rounds before it sleeps.
 // CONDITION_VARIABLE: a sequence word and the count of sleepers. A sleeper counts itself and reads the sequence while it still holds
 // the lock, then releases it and waits for the sequence to change; a wake moves the sequence and wakes one (or all) only when somebody
 // sleeps. A wake between the release and the wait changes the word first, so the futex returns at once and no wake is lost. Spurious
 // returns are allowed by the Win32 contract (every caller re-checks its condition).
+/*
+musl as a whole is licensed under the following standard MIT license:
+
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+*/
 #include "nx_os_internal.h"
 
 #if defined(__linux__)
@@ -47,11 +68,7 @@ long futex_wait(uint32_t* w, uint32_t expected, const timespec* rel) {
 void futex_wake(uint32_t* w, int n) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, n, nullptr, nullptr, 0); }
 
 void relax() {
-#if defined(__aarch64__)
-    __asm__ __volatile__("yield");
-#elif defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
-#endif
 }
 
 bool try_shared(uint32_t* l) {

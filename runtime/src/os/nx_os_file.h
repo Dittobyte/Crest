@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_file.h: part of src/os/nx_os.h for the POSIX build -- files and folders (os_posix_file.cpp).
 #pragma once
 
@@ -82,7 +83,7 @@ typedef struct _WIN32_FIND_DATAA {
     CHAR cAlternateFileName[14];
 } WIN32_FIND_DATAA, *PWIN32_FIND_DATAA, *LPWIN32_FIND_DATAA;
 
-// The path/name parameters accept const wchar_t* (a Win32 LPCWSTR, UTF-32 on Darwin) and, in C++, const char*
+// The path/name parameters accept const wchar_t* (UTF-32 on Linux) and, in C++, const char*
 // (std::filesystem::path::c_str() on POSIX, UTF-8). nxos_* take UTF-8.
 HANDLE nxos_create_file(const char* path, DWORD access, DWORD share, void* sa, DWORD disposition, DWORD flags);
 BOOL nxos_delete_file(const char* path);

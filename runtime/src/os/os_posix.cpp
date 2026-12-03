@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix.cpp: the POSIX side of src/os/nx_os.h -- the handle plumbing every file of the shim shares (nx_os_internal.h),
 // the last-error slot and the handle calls. The rest of the shim is split by job: os_posix_thread.cpp (threads and
 // thread identity), os_posix_sync.cpp (locks, events, mutexes, semaphores and the waits), os_posix_time.cpp (clocks and
@@ -45,11 +46,7 @@ void wait_note() {
     pthread_mutex_unlock(&g_wait_mu);
 }
 
-// A condition variable deadline. pthread_cond_timedwait reads the condition variable's clock, which is CLOCK_REALTIME
-// unless pthread_condattr_setclock said otherwise -- and Darwin has no pthread_condattr_setclock at all, while several
-// of the objects here are PTHREAD_COND_INITIALIZER statics that cannot take an attribute. One clock for every condvar in
-// the process therefore: the realtime clock. The cost is that a wall-clock jump moves a pending timeout; the runtime
-// never sets the clock, and Win32's own absolute-timeout path has the same property.
+// These pthread condition variables use the default CLOCK_REALTIME clock. Wall-clock jumps move pending timeouts.
 void make_deadline(struct timespec* ts, DWORD ms) {
     clock_gettime(CLOCK_REALTIME, ts);
     ts->tv_sec += static_cast<time_t>(ms / 1000);

@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// os_posix_suspend.cpp: SuspendThread / ResumeThread / GetThreadContext for a running thread on Linux, which the
-// diagnostics that read another thread's registers rely on (diag/sampler.cpp, diag/watchdog.cpp). Linux has no
-// thread_suspend (macOS uses the mach call, os_posix_thread.cpp), so the suspender sends the thread a real-time signal with
-// tgkill; the handler copies the registers out of its ucontext, publishes kStopped and waits on a futex until
-// ResumeThread sets kRunning. The handler only touches atomics, the futex syscall and errno (async-signal-safe), and
-// reads the thread's object through thread_if_known(), which never allocates. tgkill rather than pthread_kill: a thread
-// that exits between the check and the signal makes tgkill fail with ESRCH, where pthread_kill on a finished detached
-// thread is undefined. SA_RESTART restarts the interrupted system calls that can be restarted; the rest see EINTR,
-// which their callers already retry (Sleep, the wait plumbing).
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+// os_posix_suspend.cpp: SuspendThread / ResumeThread / GetThreadContext for a running thread. The sampler and watchdog
+// use these to read another thread's registers. The suspender uses tgkill to send a real-time signal. The handler copies
+// registers from its ucontext, publishes kStopped and waits on a futex until ResumeThread sets kRunning. It only uses
+// atomics, the futex syscall, errno and the existing thread object. Unlike pthread_kill on a finished detached thread,
+// tgkill fails with ESRCH if the target has exited. SA_RESTART restarts eligible system calls; others see EINTR.
 #include "nx_os_internal.h"
 
 #if defined(__linux__)
@@ -40,9 +37,7 @@ long futex(std::atomic<int>* word, int op, int val, const struct timespec* timeo
 }
 
 void save_registers(ThreadObj* t, const ucontext_t* uc) {
-#if defined(__x86_64__)
-    // CONTEXT is the arm64 register file on every POSIX target (nx_os.h); on x86-64, pc/sp/fp carry rip/rsp/rbp (the
-    // stack walker follows the rbp chain, whose two-word records match arm64's) and x[] the other integer registers.
+    // The stack walker follows RBP through the saved fp. Preserve the register order used by the shim's CONTEXT.
     const greg_t* g = uc->uc_mcontext.gregs;
     static constexpr int kGeneral[] = {REG_RAX, REG_RBX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, REG_R8,  REG_R9,
                                        REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
@@ -50,18 +45,6 @@ void save_registers(ThreadObj* t, const ucontext_t* uc) {
     t->sig_pc = static_cast<uint64_t>(g[REG_RIP]);
     t->sig_sp = static_cast<uint64_t>(g[REG_RSP]);
     t->sig_fp = static_cast<uint64_t>(g[REG_RBP]);
-    t->sig_lr = 0;
-#elif defined(__aarch64__)
-    const auto& m = uc->uc_mcontext;
-    for (int i = 0; i < 29; i++) t->sig_x[i] = m.regs[i];
-    t->sig_fp = m.regs[29];
-    t->sig_lr = m.regs[30];
-    t->sig_sp = m.sp;
-    t->sig_pc = m.pc;
-#else
-    (void)t;
-    (void)uc;
-#endif
 }
 
 void on_stop_signal(int, siginfo_t*, void* uc) {
@@ -152,7 +135,6 @@ bool signal_context(ThreadObj* t, CONTEXT* ctx) {
     if (t->sig_state.load(std::memory_order_acquire) != kStopped) return false;
     for (int i = 0; i < 29; i++) ctx->x[i] = t->sig_x[i];
     ctx->fp = t->sig_fp;
-    ctx->lr = t->sig_lr;
     ctx->sp = t->sig_sp;
     ctx->pc = t->sig_pc;
     ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // <bcrypt.h> for the POSIX build: BCryptGenRandom over arc4random_buf. The runtime uses it for the relay server's
 // session tokens and for nn::csrng (services/misc.cpp), so it has to be a real CSPRNG, not a stand-in.
 #pragma once

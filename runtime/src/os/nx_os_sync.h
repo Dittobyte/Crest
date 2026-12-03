@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_sync.h: part of src/os/nx_os.h for the POSIX build -- SRWLOCK, CONDITION_VARIABLE, CRITICAL_SECTION, events, mutexes, semaphores, waits and waitable timers (os_posix_sync.cpp, os_posix_time.cpp).
 #pragma once
 
@@ -7,9 +8,8 @@
 #endif
 
 // ---- synchronisation primitives ----------------------------------------------------------------------------------
-// SRWLOCK and CONDITION_VARIABLE are one pointer each: static storage zeroed by the loader must be a valid unlocked
-// lock (os/sync.cpp relies on that, and KThread::cv_storage is one void*), and a Darwin pthread_mutex_t is 64 bytes
-// whose zeroed state is not initialised. The pthread objects are allocated on first use instead.
+// SRWLOCK and CONDITION_VARIABLE each use one pointer-sized slot. Zeroed static storage is valid,
+// and the Linux futex implementation uses the slot as two 32-bit words.
 typedef struct {
     void* impl;
 } SRWLOCK, *PSRWLOCK, *LPSRWLOCK;

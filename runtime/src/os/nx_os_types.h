@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_types.h: part of src/os/nx_os.h for the POSIX build -- the calling conventions, the Win32 integer and character types, status codes, handles and error codes (os_posix.cpp).
 #pragma once
 
@@ -303,8 +304,7 @@ typedef const CLSID& REFCLSID;
 #define ERROR_CANCELLED 1223L
 
 // The MSVC CRT's _wfopen: a wide path and a mode. On POSIX the path is converted to UTF-8 first.
-// FILE comes from <stdio.h>: glibc's `typedef struct _IO_FILE FILE` happens to match a repeated typedef, Darwin's
-// `struct __sFILE` does not, so the typedef is not repeated here.
+// FILE comes from <stdio.h>.
 FILE* nxos_wfopen(const wchar_t* path, const char* mode);
 FILE* nxos_wfreopen(const wchar_t* path, const char* mode, FILE* stream);
 #if defined(__cplusplus)
@@ -339,7 +339,7 @@ void SetLastError(DWORD err);
 void nxos_set_error_from_errno(int err);
 
 // The MSVC CRT's localtime_s takes (tm*, const time_t*); POSIX's localtime_r takes (const time_t*, tm*). Same result,
-// zero on success. Only the C++ call sites use it (games/pkp/pkp_save_uuid.cpp).
+// zero on success. The C++ caller in services/album.cpp uses it for local timestamps.
 #if defined(__cplusplus)
 inline int localtime_s(struct tm* out, const time_t* t) { return localtime_r(t, out) ? 0 : -1; }
 #endif

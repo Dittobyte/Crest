@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_seh.h: part of src/os/nx_os.h for the POSIX build -- structured exceptions, thread contexts and the guarded call (os_posix_seh.cpp).
 #pragma once
 
@@ -6,9 +7,8 @@
 #error "nx_os_seh.h is a part of nx_os.h: include nx_os.h"
 #endif
 
-// ---- structured exceptions (mach exception port, see os_posix.cpp) -----------------------------------------------
+// ---- structured exceptions (signals, see os_posix_seh.cpp) -----------------------------------------------
 #define CONTEXT_AMD64 0x00100000
-#define CONTEXT_ARM64 0x00400000
 #define CONTEXT_CONTROL 0x00100001
 #define CONTEXT_INTEGER 0x00100002
 #define CONTEXT_SEGMENTS 0x00100004
@@ -38,14 +38,15 @@ typedef struct _EXCEPTION_RECORD {
 } EXCEPTION_RECORD, *PEXCEPTION_RECORD;
 
 typedef struct _CONTEXT {
-    // AArch64 register file, in the order a crash report prints it. Only pc/sp/lr/fp and x0..x28 are filled in.
+    // Retain the imported context layout for diagnostics. Faults fill pc/sp/fp (RIP/RSP/RBP). Thread snapshots
+    // also copy the other x86-64 general registers into the first 14 slots of x[]. This is not a Win64 CONTEXT.
     ULONGLONG x[29];
     ULONGLONG fp;
     ULONGLONG lr;
     ULONGLONG sp;
     ULONGLONG pc;
     DWORD Cpsr;
-    DWORD ContextFlags;   // CONTEXT_*: the arm64 file has no separately selectable parts
+    DWORD ContextFlags;
 } CONTEXT, *PCONTEXT, *LPCONTEXT;
 
 typedef struct _EXCEPTION_POINTERS {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_file.cpp: the POSIX side of src/os/nx_os.h -- CreateFileW/ReadFile/WriteFile and the directory walks.
 //
 // Two Win32 behaviours are load-bearing here and are reproduced exactly:
@@ -8,8 +9,7 @@
 //     ERROR_HANDLE_EOF (fs_volume.cpp:101 branches on exactly that).
 //
 // Windows path separators are accepted: the callers build paths with L"\\" in places (nvn_shaders.cpp:1132) while
-// std::filesystem::path on POSIX uses '/'. A backslash is a legal file name character on macOS, so it is rewritten
-// only as a separator, which is what it always is at these call sites.
+// std::filesystem::path on Linux uses '/'. The shim treats backslashes passed in paths as separators.
 #include "nx_os_internal.h"
 
 #if !defined(_WIN32)
@@ -62,13 +62,8 @@ void fill_find_data(const std::string& name, const struct stat& st, WIN32_FIND_D
     data->dwFileAttributes = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
     data->nFileSizeHigh = static_cast<DWORD>(static_cast<uint64_t>(st.st_size) >> 32);
     data->nFileSizeLow = static_cast<DWORD>(static_cast<uint64_t>(st.st_size) & 0xFFFFFFFFu);
-#if defined(__APPLE__)
-    set_time(&data->ftCreationTime, st.st_birthtimespec);
-    set_time(&data->ftLastWriteTime, st.st_mtimespec);
-#else
     set_time(&data->ftCreationTime, st.st_ctim);
     set_time(&data->ftLastWriteTime, st.st_mtim);
-#endif
     data->ftLastAccessTime = data->ftLastWriteTime;
     // cFileName is a WCHAR array: the name is UTF-8 here, so convert it. A name longer than MAX_PATH-1 is truncated,
     // which no caller in this tree produces (they all list romfs files with short names).
@@ -203,7 +198,7 @@ BOOL FlushFileBuffers(HANDLE h) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    // fsync works on a directory fd on Darwin too, which is how a rename is made durable (fs_volume.cpp:697).
+    // Syncing the directory fd makes a rename durable.
     if (::fsync(f->fd) != 0) {
         nxos_set_error_from_errno(errno);
         return FALSE;
@@ -453,13 +448,8 @@ BOOL nxos_get_file_attributes_ex(const char* path, WIN32_FILE_ATTRIBUTE_DATA* da
         ft->dwLowDateTime = static_cast<DWORD>(v & 0xFFFFFFFFu);
         ft->dwHighDateTime = static_cast<DWORD>(v >> 32);
     };
-#if defined(__APPLE__)
-    put(&data->ftCreationTime, st.st_birthtimespec);
-    put(&data->ftLastWriteTime, st.st_mtimespec);
-#else
     put(&data->ftCreationTime, st.st_ctim);
     put(&data->ftLastWriteTime, st.st_mtim);
-#endif
     data->ftLastAccessTime = data->ftLastWriteTime;
     return TRUE;
 }
@@ -601,12 +591,8 @@ BOOL nxos_find_next(HANDLE h, WIN32_FIND_DATAW* data) {
 }
 
 std::string nxos_app_data_dir() {
-#if defined(__ANDROID__)
-    return ".";
-#else
     const char* home = getenv("HOME");
     return std::string(home && *home ? home : ".") + "/Library/Application Support";
-#endif
 }
 
 #endif  // !_WIN32

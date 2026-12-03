@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // nx_os_thread.h: part of src/os/nx_os.h for the POSIX build -- the process and thread handles, threads and fibers (os_posix_thread.cpp, os_posix_fiber.cpp).
 #pragma once
 
@@ -80,8 +81,8 @@ BOOL SetThreadStackGuarantee(PULONG guarantee);
 BOOL IsBadReadPtr(LPCVOID addr, UINT_PTR size);
 BOOL IsBadWritePtr(LPVOID addr, UINT_PTR size);
 
-// Processor topology (kernel/sched.cpp maps the guest's three cores onto host processors). Windows answers through
-// GetLogicalProcessorInformationEx; the shim answers from sysctl, in the same structure.
+// Processor topology (kernel/sched.cpp maps guest cores onto host processors). The shim uses sysfs to report
+// physical cores and their SMT siblings in the same structure as Windows.
 typedef struct _GROUP_AFFINITY {
     DWORD_PTR Mask;
     WORD Group;
@@ -115,8 +116,7 @@ BOOL GetLogicalProcessorInformationEx(int relationship, SYSTEM_LOGICAL_PROCESSOR
 BOOL GetProcessAffinityMask(HANDLE proc, PDWORD_PTR proc_mask, PDWORD_PTR sys_mask);
 BOOL SetPriorityClass(HANDLE proc, DWORD cls);
 
-// Power throttling (kernel/sched.cpp turns Windows 11's EcoQoS off for the whole process). macOS has no such state: the
-// scheduler decides, and there is no timer-resolution floor to opt out of, so SetProcessInformation reports failure.
+// The shim does not implement Windows process power throttling. SetProcessInformation reports failure.
 #define PROCESS_POWER_THROTTLING_CURRENT_VERSION 1
 #define PROCESS_POWER_THROTTLING_EXECUTION_SPEED 0x1
 #define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4

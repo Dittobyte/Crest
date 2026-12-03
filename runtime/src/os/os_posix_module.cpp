@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 // os_posix_module.cpp: modules and paths for src/os/nx_os.h -- LoadLibrary over dlopen, GetProcAddress, the module file
 // name, the registry stand-in (no registry here: every key is "not found") and the wide-path fopen / freopen.
 #include "nx_os_internal.h"
@@ -8,10 +9,6 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
-
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -49,17 +46,12 @@ HMODULE nxos_load_library(const char* path, DWORD) {
     std::string p = native_path(path);
     void* dl = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!dl) {
-        // Win32 module names carry a .dll suffix; a POSIX build's plugins are .dylib/.so. Try the obvious rewrite
-        // before giving up, so one configured name works on both platforms (temporal_ffx.cpp:90 loads "ffx_fsr3").
+        // Try the Linux .so suffix if loading the requested name fails.
         std::string alt = p;
         const size_t dot = alt.find_last_of('.');
         const size_t slash = alt.find_last_of('/');
         if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) alt.erase(dot);
-#if defined(__APPLE__)
-        alt += ".dylib";
-#else
         alt += ".so";
-#endif
         dl = dlopen(alt.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (dl) p = alt;
     }
@@ -129,14 +121,6 @@ DWORD nxos_get_module_file_name(HMODULE mod, char* out, DWORD cap) {
     std::string path;
     if (!mod) {
         path = main_module()->path;
-#if defined(__ANDROID__)
-        // An app has no program folder of its own: the runtime library sits in the read-only nativeLibraryDir. Files the runtime
-        // keeps "next to the exe" (crash and freeze reports, asset folders) belong in the game folder, the working directory
-        // after --game, so the program answers as if it lived there.
-        char cwd[4096];
-        const size_t slash = path.find_last_of('/');
-        if (getcwd(cwd, sizeof cwd)) path = std::string(cwd) + "/" + (slash == std::string::npos ? path : path.substr(slash + 1));
-#endif
     } else {
         auto* m = as<ModuleObj>(mod, Kind::Module);
         if (!m) {
@@ -146,18 +130,12 @@ DWORD nxos_get_module_file_name(HMODULE mod, char* out, DWORD cap) {
         path = m->path;
     }
     if (path.empty()) {
-#if defined(__APPLE__)
-        char buf[4096];
-        uint32_t n = static_cast<uint32_t>(sizeof buf);
-        if (_NSGetExecutablePath(buf, &n) == 0) path = buf;
-#else
         char buf[4096];
         const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
         if (n > 0) {
             buf[n] = 0;
             path = buf;
         }
-#endif
     }
     const size_t n = std::min<size_t>(path.size(), cap - 1);
     std::memcpy(out, path.data(), n);
@@ -168,7 +146,7 @@ DWORD nxos_get_module_file_name(HMODULE mod, char* out, DWORD cap) {
 DWORD GetModuleFileNameA(HMODULE mod, LPSTR out, DWORD cap) { return nxos_get_module_file_name(mod, out, cap); }
 
 // ==================================================================================================================
-// registry: macOS has none. Every key reports "not found" so the callers take their fallback path.
+// registry: lookups report "not found" so callers take their fallback path.
 // ==================================================================================================================
 LONG RegOpenKeyExA(HKEY, LPCSTR, DWORD, DWORD, PHANDLE out) {
     if (out) *out = nullptr;
