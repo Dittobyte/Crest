@@ -48,11 +48,11 @@ pub fn fwd(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// A path as Crest.exe sees it. On Windows that is the path itself. On Linux Crest.exe runs under Wine/Proton, where the host's `/`
+/// A path as the game sees it. On Windows and native Linux that is the path itself. Under Wine/Proton, the host's `/`
 /// is drive Z: (every Wine and Proton prefix maps it), so an absolute path becomes `Z:/...`; a relative one stays as it is.
-pub fn game_path(p: &Path) -> String {
+pub fn game_path(p: &Path, native: bool) -> String {
     let s = fwd(p);
-    if cfg!(windows) || !s.starts_with('/') {
+    if cfg!(windows) || native || !s.starts_with('/') {
         s
     } else {
         format!("Z:{s}")
@@ -202,11 +202,11 @@ mod tests {
 
     #[test]
     fn game_paths_for_wine() {
-        assert_eq!(game_path(Path::new("save")), "save");
+        assert_eq!(game_path(Path::new("save"), false), "save");
         if cfg!(windows) {
-            assert_eq!(game_path(Path::new(r"C:\games\fefw\exefs")), "C:/games/fefw/exefs");
+            assert_eq!(game_path(Path::new(r"C:\games\fefw\exefs"), false), "C:/games/fefw/exefs");
         } else {
-            assert_eq!(game_path(Path::new("/home/deck/fefw/exefs")), "Z:/home/deck/fefw/exefs");
+            assert_eq!(game_path(Path::new("/home/deck/fefw/exefs"), false), "Z:/home/deck/fefw/exefs");
         }
     }
 

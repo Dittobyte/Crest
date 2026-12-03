@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Linux: adds Crest.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and
-//! from the Steam Deck's Game Mode. Steam gives an added .exe Proton by itself, so only the shortcut is written.
+//! Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's
+//! Game Mode. Steam gives Crest.exe Proton by itself. A separate shortcut targets the native Crest without a compatibility tool.
 //!
 //! Steam keeps shortcuts.vdf in memory and writes it back when it exits, so the file is only changed while Steam is closed: a
 //! running Steam is asked to shut down first (and started again afterwards with the same command line). The file is binary
@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const APP_NAME: &str = "Fire Emblem: Fortune's Weave (recomp)";
+const NATIVE_APP_NAME: &str = "Fire Emblem: Fortune's Weave (recomp, native)";
 
 // ----- binary KeyValues (shortcuts.vdf) -----
 
@@ -141,9 +142,10 @@ fn quoted(p: &Path) -> String {
     format!("\"{}\"", p.display())
 }
 
-/// Whether a shortcut entry starts this Crest.exe (the one the launcher added, or one the player added by hand).
-fn is_ours(e: &[(Vec<u8>, Node)], exe: &Path) -> bool {
+/// Match a native shortcut by its own ID so it cannot inherit another shortcut's compatibility settings.
+fn is_ours(e: &[(Vec<u8>, Node)], exe: &Path, native: bool) -> bool {
     str_of(e, "Exe").trim().trim_matches('"') == exe.to_string_lossy()
+        && (!native || get(e, "appid") == Some(&Node::Int(shortcut_id(&quoted(exe), NATIVE_APP_NAME))))
 }
 
 const DIR_VAR: &str = "NXRT_LAUNCHER_DIR=\"";
@@ -166,9 +168,8 @@ pub fn launch_options(existing: &str, dir: Option<&str>) -> String {
     }
 }
 
-/// Adds or updates the Crest.exe shortcut in a parsed shortcuts.vdf. Returns whether it was there already. `launcher_dir`: the
-/// NXRT_LAUNCHER_DIR the game needs (None when it finds the upscalers next to itself).
-pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, launcher_dir: Option<&str>) -> Result<bool, String> {
+/// Adds or updates the selected executable's shortcut. The native ELF gets its own ID, not the PE shortcut's Proton choice.
+pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, native: bool) -> Result<bool, String> {
     if top.is_empty() {
         top.push((b"shortcuts".to_vec(), Node::Map(vec![])));
     }
@@ -176,7 +177,8 @@ pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, laun
         return Err("shortcuts.vdf has no shortcuts list".into());
     };
     let exe_q = quoted(exe);
-    if let Some((_, Node::Map(e))) = list.iter_mut().find(|(_, v)| matches!(v, Node::Map(e) if is_ours(e, exe))) {
+    let launcher_dir = if native { None } else { launcher_dir };
+    if let Some((_, Node::Map(e))) = list.iter_mut().find(|(_, v)| matches!(v, Node::Map(e) if is_ours(e, exe, native))) {
         // keep the player's name, artwork id and options; only make sure it still starts in the run folder
         set(e, "Exe", Node::Str(exe_q.into_bytes()));
         set(e, "StartDir", Node::Str(quoted(start_dir).into_bytes()));
@@ -186,9 +188,10 @@ pub fn upsert(top: &mut Vec<(Vec<u8>, Node)>, exe: &Path, start_dir: &Path, laun
     }
     let index = (0..).map(|n: usize| n.to_string()).find(|n| !list.iter().any(|(k, _)| k == n.as_bytes())).unwrap();
     let s = |v: &str| Node::Str(v.as_bytes().to_vec());
+    let app_name = if native { NATIVE_APP_NAME } else { APP_NAME };
     let entry = vec![
-        (b"appid".to_vec(), Node::Int(shortcut_id(&exe_q, APP_NAME))),
-        (b"AppName".to_vec(), s(APP_NAME)),
+        (b"appid".to_vec(), Node::Int(shortcut_id(&exe_q, app_name))),
+        (b"AppName".to_vec(), s(app_name)),
         (b"Exe".to_vec(), s(&exe_q)),
         (b"StartDir".to_vec(), s(&quoted(start_dir))),
         (b"icon".to_vec(), s("")),
@@ -295,23 +298,23 @@ pub struct State {
     /// Steam is installed for this user (Linux only)
     pub available: bool,
     pub running: bool,
-    /// a shortcut to this Crest.exe exists already (as saved on disk)
+    /// a shortcut to the selected executable exists already (as saved on disk)
     pub added: bool,
 }
 
-pub fn state(exe: &Path) -> State {
+pub fn state(exe: &Path, native: bool) -> State {
     let Some(inst) = find_install().filter(|_| cfg!(target_os = "linux")) else {
         return State { available: false, running: false, added: false };
     };
     let added = accounts(&inst.root).iter().any(|a| {
         fs::read(a.join("config").join("shortcuts.vdf")).ok().and_then(|d| parse(&d).ok()).is_some_and(|top| {
-            matches!(get(&top, "shortcuts"), Some(Node::Map(l)) if l.iter().any(|(_, v)| matches!(v, Node::Map(e) if is_ours(e, exe))))
+            matches!(get(&top, "shortcuts"), Some(Node::Map(l)) if l.iter().any(|(_, v)| matches!(v, Node::Map(e) if is_ours(e, exe, native))))
         })
     });
     State { available: true, running: running().is_some(), added }
 }
 
-fn update_file(path: &Path, exe: &Path, start_dir: &Path, launcher_dir: Option<&str>) -> Result<bool, String> {
+fn update_file(path: &Path, exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, native: bool) -> Result<bool, String> {
     let old = fs::read(path).ok();
     let mut top = match &old {
         Some(d) => {
@@ -323,7 +326,7 @@ fn update_file(path: &Path, exe: &Path, start_dir: &Path, launcher_dir: Option<&
         }
         None => vec![],
     };
-    let existed = upsert(&mut top, exe, start_dir, launcher_dir)?;
+    let existed = upsert(&mut top, exe, start_dir, launcher_dir, native)?;
     // the file as it was before the launcher first changed it: a later Add to Steam does not replace it
     let backup = path.with_extension("vdf.fefw-backup");
     if let (Some(d), false) = (&old, backup.exists()) {
@@ -336,12 +339,15 @@ fn update_file(path: &Path, exe: &Path, start_dir: &Path, launcher_dir: Option<&
     Ok(existed)
 }
 
-/// Adds Crest.exe to every Steam account on this PC. `close_steam`: a running Steam may be shut down (and is started again).
+/// Adds the game to every Steam account on this PC. `close_steam`: a running Steam may be shut down (and is started again).
 /// `reads`: the folders the game reads (the run folder, the dump, the package), named for Flatpak Steam's sandbox.
-pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[PathBuf], close_steam: bool) -> Result<String, String> {
+pub fn add(exe: &Path, start_dir: &Path, launcher_dir: &Path, reads: &[PathBuf], close_steam: bool, native: bool) -> Result<String, String> {
     if !cfg!(target_os = "linux") {
         return Err("Add to Steam is for Linux, where Steam runs Crest.exe with Proton.".into());
     }
+    // The PE game needs the launcher's upscaler DLLs when they aren't in the run folder.
+    let launcher_dir = (!native && start_dir != launcher_dir).then(|| crate::dump::game_path(launcher_dir, native));
+    let launcher_dir = launcher_dir.as_deref();
     // Steam keeps these quoted ("...") in the file and in the launch options, with no escaping
     if [exe.to_string_lossy(), start_dir.to_string_lossy()].iter().chain(launcher_dir.map(Into::into).iter()).any(|p| p.contains('"')) {
         return Err("The game's folder has a \" in its path, which a Steam shortcut cannot hold. Move it to a folder without one.".into());
@@ -370,7 +376,7 @@ pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[Pa
     // every account, also after one fails, so one odd file does not keep the game from the others
     let (mut updated, mut added, mut failed) = (0, 0, vec![]);
     for a in &accts {
-        match update_file(&a.join("config").join("shortcuts.vdf"), exe, start_dir, launcher_dir) {
+        match update_file(&a.join("config").join("shortcuts.vdf"), exe, start_dir, launcher_dir, native) {
             Ok(true) => updated += 1,
             Ok(false) => added += 1,
             Err(e) => failed.push(e),
@@ -402,7 +408,11 @@ pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[Pa
         let head = if done == 0 { "Not added to Steam".to_string() } else { format!("Added for {done} of {} Steam accounts", accts.len()) };
         return Err(format!("{head}: {}", failed.join(" ")));
     }
-    let mut msg = if added == 0 {
+    let mut msg = if native && added == 0 {
+        "Crest was already in Steam; its shortcut now starts in the run folder. Leave Steam's forced compatibility tool off for this shortcut.".to_string()
+    } else if native {
+        format!("Added to Steam as \"{NATIVE_APP_NAME}\". Steam starts it without Proton.")
+    } else if added == 0 {
         "Crest.exe was already in Steam; its shortcut now starts in the run folder.".to_string()
     } else {
         format!("Added to Steam as \"{APP_NAME}\". Steam runs it with Proton.")
@@ -420,10 +430,12 @@ pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[Pa
         msg += &format!(" Flatpak Steam cannot open these folders by itself: run flatpak override --user {} com.valvesoftware.Steam", args.join(" "));
     }
     // Proton runs in the Steam Linux Runtime's container, which sees only the home folder, /mnt, /media and /run/media (#142)
-    let all: Vec<PathBuf> = reads.iter().cloned().chain([start_dir.to_path_buf()]).collect();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(m) = crate::play::container_mounts(&all, home.as_deref()) {
-        msg += &format!(" Steam's Proton cannot see {m} by itself: in the game's Properties in Steam, put STEAM_COMPAT_MOUNTS={m} in front of %command% in the launch options, or move those folders into your home folder and run Set up again.");
+    if !native {
+        let all: Vec<PathBuf> = reads.iter().cloned().chain([start_dir.to_path_buf()]).collect();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(m) = crate::play::container_mounts(&all, home.as_deref()) {
+            msg += &format!(" Steam's Proton cannot see {m} by itself: in the game's Properties in Steam, put STEAM_COMPAT_MOUNTS={m} in front of %command% in the launch options, or move those folders into your home folder and run Set up again.");
+        }
     }
     Ok(msg)
 }
@@ -483,13 +495,13 @@ mod tests {
     fn add_then_find_and_round_trip() {
         let exe = Path::new("/home/deck/Games/fefw/Crest.exe");
         let mut top = vec![];
-        assert!(!upsert(&mut top, exe, Path::new("/home/deck/Games/fefw"), None).unwrap());
+        assert!(!upsert(&mut top, exe, Path::new("/home/deck/Games/fefw"), None, false).unwrap());
         let bytes = write(&top);
         assert_eq!(&bytes[..14], b"\x00shortcuts\x00\x000\x00");
         let mut back = parse(&bytes).unwrap();
         assert_eq!(write(&back), bytes);
         // a second add updates the same entry, no duplicate
-        assert!(upsert(&mut back, exe, Path::new("/elsewhere"), Some("Z:/l")).unwrap());
+        assert!(upsert(&mut back, exe, Path::new("/elsewhere"), Some("Z:/l"), false).unwrap());
         let Some(Node::Map(l)) = get(&back, "shortcuts") else { panic!() };
         assert_eq!(l.len(), 1);
         let Node::Map(e) = &l[0].1 else { panic!() };
@@ -503,10 +515,38 @@ mod tests {
         let exe = Path::new("/g/Crest.exe");
         let mine = vec![(b"appid".to_vec(), Node::Int(123)), (b"appname".to_vec(), Node::Str(b"FE".to_vec())), (b"Exe".to_vec(), Node::Str(b"\"/g/Crest.exe\"".to_vec()))];
         let mut top = vec![(b"shortcuts".to_vec(), Node::Map(vec![(b"0".to_vec(), Node::Map(mine))]))];
-        assert!(upsert(&mut top, exe, Path::new("/g"), None).unwrap());
+        assert!(upsert(&mut top, exe, Path::new("/g"), None, false).unwrap());
         let Some(Node::Map(l)) = get(&top, "shortcuts") else { panic!() };
         let Node::Map(e) = &l[0].1 else { panic!() };
         assert_eq!(str_of(e, "appname"), "FE");
         assert!(matches!(get(e, "appid"), Some(Node::Int(123))));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn native_shortcut_has_its_own_id_and_no_proton_options() {
+        let run = Path::new("/home/deck/Crest run");
+        let mut top = vec![];
+        for runner in ["wine", "native"] {
+            let native = crate::host::native_game(runner);
+            let exe = run.join(crate::host::game_exe_name(native));
+            assert!(!upsert(&mut top, &exe, run, Some("Z:/package"), native).unwrap());
+        }
+        let native_exe = run.join("Crest");
+        assert!(upsert(&mut top, &native_exe, run, Some("Z:/package"), true).unwrap());
+        let back = parse(&write(&top)).unwrap();
+        let Some(Node::Map(list)) = get(&back, "shortcuts") else { panic!() };
+        assert_eq!(list.len(), 2);
+        let (Node::Map(pe), Node::Map(elf)) = (&list[0].1, &list[1].1) else { panic!() };
+        assert!(is_ours(pe, &run.join("Crest.exe"), false));
+        assert_eq!(str_of(pe, "LaunchOptions"), "NXRT_LAUNCHER_DIR=\"Z:/package\" %command%");
+        assert!(is_ours(elf, &native_exe, true));
+        assert_eq!(str_of(elf, "StartDir"), quoted(run));
+        assert_eq!(str_of(elf, "LaunchOptions"), "");
+        assert!(get(elf, "CompatTool").is_none());
+        assert_ne!(get(elf, "appid"), get(pe, "appid"));
+        let mut other = elf.clone();
+        set(&mut other, "appid", Node::Int(123));
+        assert!(!is_ours(&other, &native_exe, true), "a hand-added ELF may have its own forced Proton setting");
     }
 }

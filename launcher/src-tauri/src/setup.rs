@@ -36,7 +36,7 @@ pub const STEPS: [(&str, &str); 8] = [
     ("ini", "Write Crest.ini"),
 ];
 
-/// The steps of the release package (no toolchain on the player's PC: the bundled Python and Zig build Crest.exe).
+/// The steps of the release package (the bundled Python and Zig build the selected executable).
 pub const PACKAGE_STEPS: [(&str, &str); 3] = [
     ("build", "Recompile the game code from your dump"),
     ("shaders", "Translate the shaders"),
@@ -58,6 +58,7 @@ pub struct Paths {
     pub game_dir: PathBuf,
     /// the release package's tools/ folder (tools/build/fefw_build.py next to the launcher); None in a checkout
     pub package: Option<PathBuf>,
+    pub native: bool,
     /// The lighting shader edit (on for every player since its A/B; it was a Set up box): after the shaders are translated,
     /// tools/shaders/lighting_edit.py makes an edited copy of the lighting shader that the runtime uses ([nvn] edited_shaders)
     pub lighting_edit: bool,
@@ -88,8 +89,8 @@ impl Paths {
     }
     pub fn exe(&self) -> PathBuf {
         match &self.package {
-            Some(_) => self.in_game(&["Crest.exe"]),
-            None => exe_path(&self.repo),
+            Some(_) => self.in_game(&[crate::host::game_exe_name(self.native)]),
+            None => exe_path(&self.repo, self.native),
         }
     }
     pub fn harness(&self) -> PathBuf {
@@ -364,17 +365,33 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
     h.finish()
 }
 
-/// The last `fefw_build.py --check`: (done.json mtime and size, Crest.exe mtime, the mods' exefs files, the game's
-/// Crest.ini mtime: Set up reads `[mods] exefs_order` there) -> current. The tools do not change while the launcher runs and a
-/// finished build rewrites done.json, so one Python run per finished build, mod set and ini is enough.
-type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>);
+/// Inputs to the last `fefw_build.py --check`. The exe path distinguishes targets even when both files have the same timestamp.
+#[derive(PartialEq)]
+struct CheckKey {
+    exe: PathBuf,
+    done_time: Option<std::time::SystemTime>,
+    done_len: u64,
+    exe_time: Option<std::time::SystemTime>,
+    native_runtime_time: Option<std::time::SystemTime>,
+    mods_stamp: u64,
+    ini_time: Option<std::time::SystemTime>,
+}
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
 fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
-    let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()), mods_exefs_stamp(p), mtime(&p.in_game(&["Crest.ini"])));
+    let exe = p.exe();
+    let (Ok(dm), true) = (fs::metadata(&done), exe.is_file()) else { return false };
+    let key = CheckKey {
+        exe_time: mtime(&exe),
+        exe,
+        done_time: dm.modified().ok(),
+        done_len: dm.len(),
+        native_runtime_time: if p.native { mtime(&p.game_dir.join(crate::host::NATIVE_RUNTIME)) } else { None },
+        mods_stamp: mods_exefs_stamp(p),
+        ini_time: mtime(&p.in_game(&["Crest.ini"])), // Set up reads [mods] exefs_order
+    };
     if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
             return *b;
@@ -382,6 +399,7 @@ fn package_build_ok(p: &Paths) -> bool {
     }
     let mut cmd = Command::new(p.python());
     cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
+    crate::host::player_target(&mut cmd, p.native);
     // the build for this processor (cpu.rs): a Crest.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
         cmd.args(["--cpu", v]);
@@ -406,7 +424,10 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
     which("python3").unwrap_or(bundled)
 }
 
-pub fn exe_path(repo: &Path) -> PathBuf {
+pub fn exe_path(repo: &Path, native: bool) -> PathBuf {
+    if native {
+        return repo.join("game-build").join("fefw").join("build").join("linux").join(crate::host::game_exe_name(native));
+    }
     repo.join("game-build").join("fefw").join("build").join("release").join("Crest.exe")
 }
 
@@ -576,7 +597,7 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
         "python" => python_ok(p),
         "exefs" => exefs_ok(p),
         "lift" => libs_ok(p) && mod_sites_problem(p).is_none() && mods_missing_lift_sites(p).is_empty(),
-        "exe" => exe_ok(p),
+        "exe" => !p.native && exe_ok(p),
         "textures" => textures_ok(p),
         "harness" => p.harness().is_file() && shaders_ok(p),
         "shaders" => shaders_ok(p) && lighting_ok(p),
@@ -586,8 +607,8 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
     list
         .iter()
         .map(|(id, title)| StepState {
-            id: id.to_string(),
-            title: title.to_string(),
+            id: if *id == "exe" && p.native { "native_exe".into() } else { id.to_string() },
+            title: if *id == "exe" && p.native { "Build Crest".into() } else { title.to_string() },
             state: if running == Some(*id) { "running".into() } else if done(id) { "done".into() } else { "todo".into() },
             detail: if *id == "lift" && p.package.is_none() { missing_sites_detail(p) } else { String::new() },
         })
@@ -848,9 +869,14 @@ pub struct Tool {
     pub hint: String,
 }
 
-pub fn check_tools(package: bool) -> Vec<Tool> {
+const NATIVE_CHECKOUT: &str = "Native Set up needs the Linux release package. To build from a checkout, see the native Linux developer build in docs/BUILDING.md.";
+
+pub fn check_tools(package: bool, native: bool) -> Vec<Tool> {
     if package {
         return vec![]; // everything the release package needs is in it
+    }
+    if native {
+        return vec![Tool { name: "Linux release package".into(), ok: false, found: String::new(), hint: NATIVE_CHECKOUT.into() }];
     }
     let pf = |rel: &str| PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join(rel);
     let pf86 = |rel: &str| PathBuf::from(std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into())).join(rel);
@@ -908,6 +934,8 @@ fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result
     if !package_build_ok(p) {
         let mut c = Command::new(p.python());
         c.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--exefs").arg(&p.exefs).arg("--game").arg(game);
+        // The player builder also stages libfefw_rt.so beside the native executable.
+        crate::host::player_target(&mut c, p.native);
         c.args(["--jobs", &jobs.to_string()]);
         let variant = crate::cpu::build_variant();
         if let Some(v) = variant {
@@ -1040,6 +1068,9 @@ fn translate_shaders(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<b
 fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     if let Some(tools) = &p.package {
         return run_package_steps(r, p, tools, jobs);
+    }
+    if p.native {
+        return Err(NATIVE_CHECKOUT.into());
     }
     let repo = &p.repo;
     let py = p.python();
@@ -1214,6 +1245,39 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn setup_check_does_not_reuse_the_other_targets_cached_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("crest-target-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let tools = root.join("package/tools");
+        let run = root.join("separate run");
+        let mut p = Paths {
+            repo: root.clone(),
+            exefs: root.join("dump/exefs"),
+            romfs: root.join("dump/romfs"),
+            dlc: None,
+            game_dir: run.clone(),
+            package: Some(tools.clone()),
+            native: false,
+            lighting_edit: false,
+        };
+        fs::create_dir_all(tools.join("python/bin")).unwrap();
+        fs::create_dir_all(run.join("build")).unwrap();
+        let python = tools.join("python/bin/python3");
+        fs::write(&python, "#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do\n  if [ \"$1\" = --target ]; then [ \"$2\" = windows ]; exit; fi\n  shift\ndone\nexit 1\n").unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(p.python(), python);
+        fs::write(run.join("build/done.json"), "{}").unwrap();
+        fs::write(run.join("Crest.exe"), "fixture").unwrap();
+        fs::hard_link(run.join("Crest.exe"), run.join("Crest")).unwrap(); // same timestamps
+        assert!(package_build_ok(&p));
+        p.native = crate::host::native_game("native");
+        assert!(!package_build_ok(&p));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn romfs_count_counts_files_and_bytes() {
         let d = std::env::temp_dir().join(format!("crest-romfs-count-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -1257,6 +1321,7 @@ mod tests {
             dlc: None,
             game_dir: game.clone(),
             package: None,
+            native: false,
             lighting_edit: false,
         };
         // main's NSO header with its build ID at +0x40

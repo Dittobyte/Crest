@@ -1,5 +1,6 @@
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
+import { nativeGame } from '../host.js';
 
 /*
  * Mods: the installed mods as the game finds them (mods.rs), in the order the game uses them, with their parts, their RomFS clashes,
@@ -29,6 +30,7 @@ export async function render(el, ctx) {
   let setup = await api('setup_status').catch(() => null);
   let building = setup && setup.progress && setup.progress.state === 'running' ? setup.progress : null;
   const cfg = await api('get_config').catch(() => ({}));
+  const native = nativeGame(cfg.runner);
   const browseOn = !!cfg.mods_browse;
   const registry = !!(cfg.mods_registry || '').trim();
   let tab = 0; // 0 installed, 1 browse
@@ -65,7 +67,7 @@ export async function render(el, ctx) {
     if (m.off_by_name) chips.push(`<span class="chip warn">${esc(t('mods.offByName'))}</span>`);
     if (m.has_romfs) chips.push(`<span class="chip ${m.romfs_on && !m.off_by_name ? 'ok' : ''}">${icon('layers')}${esc(t('mods.partRomfs'))}</span>`);
     if (m.patches) chips.push(`<span class="chip ${m.exefs_on && !m.off_by_name ? 'ok' : ''}">${icon('file-code')}${esc(t(m.patches === 1 ? 'mods.partPatch' : 'mods.partPatches', { count: m.patches }))}</span>`);
-    if (m.dlls) chips.push(`<span class="chip ${m.exefs_on && !m.off_by_name && snap.dll_mods ? 'ok' : 'warn'}">${icon('plug')}${esc(t('mods.partDll'))}</span>`);
+    if (m.dlls) chips.push(`<span class="chip ${!native && m.exefs_on && !m.off_by_name && snap.dll_mods ? 'ok' : 'warn'}">${icon('plug')}${esc(t('mods.partDll'))}</span>`);
     if (m.sites) chips.push(`<span class="chip">${esc(t('mods.partSites'))}</span>`);
     if (needsBuild(m)) chips.push(`<span class="chip warn">${icon('hammer')}${esc(t('mods.needsBuild'))}</span>`);
     return chips.join('');
@@ -237,6 +239,7 @@ export async function render(el, ctx) {
         ${browseOn ? tabsBar() : ''}
         <div class="page-scroll">
           ${error ? `<div class="banner danger">${icon('circle-x')}<div>${esc(error)}</div></div>` : ''}
+          ${native ? `<div class="banner info">${icon('info')}<div>${esc(t('mods.nativeDllNote'))}</div></div>` : ''}
           ${running() ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('mods.gameRunning'))}</div></div>` : ''}
           ${workCard()}
           ${tab === 1 ? browseView() : installedView(tops)}
@@ -337,7 +340,7 @@ export async function render(el, ctx) {
             <button class="btn quiet" id="mods-refresh">${icon('refresh-cw')}${esc(t('mods.refresh'))}</button></div>
           <p class="dim">${esc(introText(patches))}</p>
           ${patches ? `<div class="banner info">${icon('hammer')}<div>${esc(t('mods.patchesNote'))}</div></div>` : ''}
-          ${snap.mods.some((m) => m.dlls) && !snap.dll_mods ? `<div class="banner warn">${icon('plug')}<div>${esc(t('mods.dllOff'))}</div></div>` : ''}
+          ${!native && snap.mods.some((m) => m.dlls) && !snap.dll_mods ? `<div class="banner warn">${icon('plug')}<div>${esc(t('mods.dllOff'))}</div></div>` : ''}
         </div>
         ${buildBanner()}
         ${installCard()}

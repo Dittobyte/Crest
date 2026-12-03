@@ -110,14 +110,15 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
 /// The ini values setup owns: where the game code, the romfs, the dumped add-on content, the mods, the shader cache and the texture
 /// cache are. With no dlc/ in the dump, [aoc] dir is empty: no add-on content.
 fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
+    let game_path = |dir: &Path| crate::dump::game_path(dir, p.native);
     vec![
-        ("fs", "exefs", crate::dump::game_path(&p.plain_exefs())),
+        ("fs", "exefs", game_path(&p.plain_exefs())),
         ("fs", "main", String::new()),
-        ("fs", "romfs", crate::dump::game_path(&p.romfs)),
-        ("fs", "mods", crate::dump::game_path(&p.mods())),
-        ("aoc", "dir", p.dlc.as_deref().map(crate::dump::game_path).unwrap_or_default()),
-        ("nvn", "shader_cache", crate::dump::game_path(&p.spirv())),
-        ("nvn", "bc7_cache", crate::dump::game_path(&p.bc7())),
+        ("fs", "romfs", game_path(&p.romfs)),
+        ("fs", "mods", game_path(&p.mods())),
+        ("aoc", "dir", p.dlc.as_deref().map(game_path).unwrap_or_default()),
+        ("nvn", "shader_cache", game_path(&p.spirv())),
+        ("nvn", "bc7_cache", game_path(&p.bc7())),
     ]
 }
 
@@ -129,7 +130,7 @@ fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
 pub fn relative_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = game_ini(dir);
     let Some(mut ini) = load(&path) else { return Ok(()) };
-    let prefix = format!("{}/", crate::dump::game_path(dir).trim_end_matches('/'));
+    let prefix = format!("{}/", crate::dump::game_path(dir, p.native).trim_end_matches('/'));
     let mut changed = false;
     for (s, k, _) in owned(p) {
         let v = ini.get(s, k).unwrap_or_default().replace('\\', "/");
@@ -194,7 +195,7 @@ pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = game_ini(dir);
     let new = !path.exists();
     let mut ini = load(&path).unwrap_or_else(|| {
-        Ini::parse("; Crest.ini: settings of Crest.exe. Every key is described in runtime/docs/CONFIG.md. The launcher writes [fs], [aoc] and [nvn] paths.\n")
+        Ini::parse(&format!("; Crest.ini: settings of {}. Every key is described in runtime/docs/CONFIG.md. The launcher writes [fs], [aoc] and [nvn] paths.\n", crate::host::game_exe_name(p.native)))
     });
     let mut changed = new;
     let _ = fs::create_dir_all(p.mods());
@@ -241,6 +242,7 @@ mod tests {
             dlc: Some(elsewhere.join("dlc")),
             game_dir: dir.clone(),
             package: Some(dir.join("tools")),
+            native: false,
             lighting_edit: false,
         };
         ensure_play_paths(&dir, &p).unwrap();
@@ -253,7 +255,7 @@ mod tests {
         assert_eq!(ini.get("nvn", "bc7_cache").unwrap_or_default(), "shader_cache/bc7");
         assert_eq!(ini.get("fs", "save_dir").unwrap_or_default(), "save");
         // outside the game folder: left absolute
-        assert_eq!(ini.get("aoc", "dir").unwrap_or_default(), crate::dump::game_path(&elsewhere.join("dlc")));
+        assert_eq!(ini.get("aoc", "dir").unwrap_or_default(), crate::dump::game_path(&elsewhere.join("dlc"), false));
         let _ = fs::remove_dir_all(&dir);
     }
     use super::*;
@@ -273,8 +275,36 @@ mod tests {
             dlc: None,
             game_dir: game.to_path_buf(),
             package: None,
+            native: false,
             lighting_edit: false,
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn setup_rewrites_only_owned_ini_paths_when_the_runner_changes() {
+        let dir = tmp("runner");
+        let mut p = paths_with(&dir, &dir);
+        p.package = Some(dir.join("tools"));
+        p.dlc = Some(dir.join("dlc"));
+        fs::write(game_ini(&dir), "[fs]\nsave_dir = my saves\n[dlss]\nupscaler = dlss\n").unwrap();
+        for runner in ["", "native", "wine"] {
+            p.native = crate::host::native_game(runner);
+            assert!(!play_paths_ok(&dir, &p));
+            ensure_play_paths(&dir, &p).unwrap();
+            assert!(play_paths_ok(&dir, &p));
+            let ini = load(&game_ini(&dir)).unwrap();
+            let prefix = if p.native { "" } else { "Z:" };
+            for (s, k, sub) in [
+                ("fs", "exefs", "exefs"), ("fs", "romfs", "romfs"), ("fs", "mods", "mods"), ("aoc", "dir", "dlc"),
+                ("nvn", "shader_cache", "shader_cache/spirv"), ("nvn", "bc7_cache", "shader_cache/bc7"),
+            ] {
+                assert_eq!(ini.get(s, k).unwrap(), format!("{prefix}{}", dir.join(sub).display()));
+            }
+            assert_eq!(ini.get("fs", "save_dir").unwrap(), "my saves");
+            assert_eq!(ini.get("dlss", "upscaler").unwrap(), "dlss");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -125,8 +125,12 @@ tools/python/bin/python3 -I tools/build/fefw_build.py --exefs /path/to/exefs --g
 The build command links the executable only. For rendering, translate your dump's shaders and set `[nvn] shader_cache`
 to the SPIR-V folder as in the developer build above.
 
-Use the command line for setup and play until L10 wires the AppImage to the native player (see `LINUX_NATIVE_PLAN.md`).
-To build `Crest.exe` for an external Proton or Wine runner, pass `--target windows` instead. The Windows runtime and SDK
+In the Linux release AppImage, choose **Settings → Launcher → Runner → Native (no Proton)**, save, then run **Set up**.
+The default is still Proton or Wine. Run Set up again after switching targets, including before using the matching Steam shortcut.
+The native shortcut starts `Crest` directly. Windows code mods (`exefs/*.dll`), vendor upscalers and frame generation require the Windows build.
+If you set a custom save folder with a Wine drive path such as `Z:/home/deck/saves`, set it to the equivalent Linux path before native play.
+
+To manually build `Crest.exe` for an external Proton or Wine runner, pass `--target windows` instead. The Windows runtime and SDK
 remain in the Linux package. To update a manual install, extract the new tarball over it and rerun the same build command.
 The launcher follows this repository's releases (`Dittobyte/Crest`). A fork can build one that follows its own: `FEFW_UPDATE_REPO=<owner>/<repo>` at build time, and `FEFW_BUILD_ID=<tag>`
 when its release tags are not version numbers (any other latest tag then counts as an update).

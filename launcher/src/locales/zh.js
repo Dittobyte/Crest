@@ -498,6 +498,11 @@ export const zh = {
     'settings.runner.label': '运行器（Wine / Proton）',
     'settings.runner.placeholder': '优先用 Steam 自带的 Proton，其次 umu-run，最后 wine',
     'settings.runner.hint': '在 Linux 上启动 Crest.exe 的命令，例如 umu-run（Proton）或 wine。留空时依次尝试 Steam 自带的 Proton、umu-run、wine。Crest.exe 的路径会加在其后。',
+    // Untranslated Runner choices use the English source.
+    'settings.runner.auto': undefined,
+    'settings.runner.native': undefined,
+    'settings.runner.custom': undefined,
+    'settings.runner.modeHint': undefined,
 
     // ----- 关于 -----
     'about.launcherWord': '启动器',

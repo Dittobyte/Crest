@@ -79,6 +79,7 @@ export const en = {
     'mods.offByParentHint': 'This mod is off because a folder above it starts with - or _: rename that folder to switch it on.',
     'mods.installWinHint': 'Renames the installed top-level mods to 01-name, 02-name, ... with the new ones first, so they win where files clash.',
     'mods.needsBuild': 'Needs a build',
+    'mods.nativeDllNote': 'Windows code mods (exefs/*.dll) do not load in native Linux mode. Use Proton or Wine to run them.',
     'mods.buildNeeded': 'Code patches or hooks need a build.',
     'mods.buildNeededRest': 'They are compiled into the game, so they take effect after the game is built again: {list}. Build now runs Setup from here: only its unfinished steps run, and unchanged code comes from its cache.',
     'mods.buildNow': 'Build now',
@@ -184,6 +185,7 @@ export const en = {
     'play.buildTitle': "Building pipelines",
     'play.buildSkip': "Skip",
     'play.buildHint': "Crest.exe builds the pipelines your earlier sessions recorded, on most of the processor, so the game does not compile them while you play. Skip keeps what is built so far.",
+    'play.buildNativeHint': "Crest builds the pipelines your earlier sessions recorded so it does not compile them while you play. Skip keeps what is built so far.",
     'play.buildPipelines': "Build pipelines",
     'play.buildPipelinesHint': "Builds the pipelines your earlier sessions recorded into the pipeline cache now, with no game running (about a minute after a graphics driver update, a few seconds otherwise). Less stutter on the first visit to each place.",
     'play.buildStarting': "Building pipelines...",
@@ -228,6 +230,7 @@ export const en = {
     'play.addToSteam': 'Add to Steam',
     'play.updateSteam': 'Update Steam shortcut',
     'play.addToSteamHint': 'Adds Crest.exe to Steam as a non-Steam game (Steam runs it with Proton), for Big Picture and the Steam Deck\'s Game Mode.',
+    'play.addToSteamNativeHint': 'Adds the native Crest to Steam without Proton, for Big Picture and Steam Deck Game Mode.',
     'play.footer': "In the game: F1 opens the runtime's settings overlay. Settings here edit Crest.ini and controls.ini and apply at the next start.",
 
     // ----- setup -----
@@ -366,6 +369,7 @@ export const en = {
     'settings.srTier.dlaa': 'DLAA',
     'settings.upscaler.label': 'Upscaler',
     'settings.upscaler.hint': "Stands in for the console's DLSS. TAAU needs no extra files. FSR 3 needs AMD's files in upscalers/fsr; XeSS needs Intel's libxess.dll in upscalers/xess and the Visual C++ 2015-2022 runtime; DLSS needs NVIDIA's (see the README). If a file is missing the game says which in Crest.log and uses TAAU. Applies at the next start.",
+    'settings.upscaler.nativeHint': 'Vendor upscalers and frame generation are unavailable natively. Crest uses TAAU if a vendor upscaler was selected. Applies at the next start.',
     'settings.upscaler.taau': 'Built-in temporal (TAAU)',
     'settings.upscaler.dlss': 'NVIDIA DLSS (RTX; needs the Streamline files)',
     'settings.upscaler.fsr3': "AMD FSR 3 upscaling (any GPU; needs AMD's files)",
@@ -523,6 +527,10 @@ export const en = {
     'settings.runner.label': 'Runner (Wine / Proton)',
     'settings.runner.placeholder': 'Steam\'s Proton if installed, else umu-run, else wine',
     'settings.runner.hint': 'The command that starts Crest.exe on Linux, for example umu-run (Proton) or wine. Empty: Steam\'s Proton (Experimental, else the newest installed) in the Steam Linux Runtime, else umu-run, else wine. The path to Crest.exe is added after it.',
+    'settings.runner.auto': 'Automatic (Proton / Wine)',
+    'settings.runner.native': 'Native (no Proton)',
+    'settings.runner.custom': 'Custom command',
+    'settings.runner.modeHint': 'Automatic uses Steam’s Proton, then umu-run, then Wine. Run Set up again after switching to or from native.',
 
     // ----- about -----
     'about.launcherWord': 'launcher',

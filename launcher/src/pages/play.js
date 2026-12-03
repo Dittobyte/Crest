@@ -1,6 +1,7 @@
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
 import { statusText, stepTitle } from '../rusttext.js';
+import { nativeGame } from '../host.js';
 
 const hex = (c) => '0x' + (c >>> 0).toString(16).toUpperCase().padStart(8, '0');
 
@@ -20,7 +21,7 @@ function statusChip(s) {
 const statusMsg = (s) => statusText(s);
 
 /* The pipeline build before play (pipelines.rs, S1): its progress and the Skip button. */
-function buildHtml(s) {
+function buildHtml(s, native) {
   if (s.state !== 'building') return '';
   const pct = s.total ? Math.min(100, Math.round((100 * s.done) / s.total)) : 0;
   return `
@@ -28,7 +29,7 @@ function buildHtml(s) {
       <h2>${icon('loader-circle', 'spin')}${esc(t('play.buildTitle'))}<span class="grow"></span><button class="btn" id="skip-build">${esc(t('play.buildSkip'))}</button></h2>
       <p class="dim">${esc(statusMsg(s))}</p>
       <progress max="100" ${s.total ? `value="${pct}"` : ''}></progress>
-      <p class="faint">${esc(t('play.buildHint'))}</p>
+      <p class="faint">${esc(t(native ? 'play.buildNativeHint' : 'play.buildHint'))}</p>
     </div>`;
 }
 
@@ -47,11 +48,12 @@ function reportHtml(s) {
 
 export async function render(el, ctx) {
   const [cfg, ov] = await Promise.all([api('get_config'), api('get_overview')]);
+  const native = nativeGame(cfg.runner);
   const setup = ov.repo_ok ? await api('setup_status') : null;
   const report = cfg.dump_dir && ov.repo_ok ? await api('validate_dump', { path: cfg.dump_dir }) : null;
   const chosen = report && report.chosen;
   let status = await api('game_status');
-  // Linux: Crest.exe as a non-Steam game (steam.rs)
+  // Linux: the selected executable as a non-Steam game (steam.rs)
   let steam = await api('steam_status').catch(() => ({ available: false }));
   let addingSteam = false;
 
@@ -72,7 +74,7 @@ export async function render(el, ctx) {
         ${problems.map((p) => `<div class="banner danger">${icon('circle-x')}<div>${esc(p)}</div></div>`).join('')}
 
         <button id="play" tabindex="-1" hidden ${ready && !running ? '' : 'disabled'}></button>
-        ${buildHtml(status)}
+        ${buildHtml(status, native)}
         ${reportHtml(status)}
 
         <div class="card">
@@ -84,7 +86,7 @@ export async function render(el, ctx) {
             <dd>${report && report.dlc && report.dlc.length ? `${esc(t(report.dlc.length === 1 ? 'play.dlcFound' : 'play.dlcFoundMany', { count: report.dlc.length }))}<div class="path">${esc(report.dlc_dir)}</div>` : `<span class="faint">${esc(t('play.dlcNone'))}</span>`}</dd>
             <dt>${esc(t('play.setup'))}</dt>
             <dd>${setup && setup.complete ? esc(t('common.complete')) : `<span class="faint">${esc(left.length ? t('common.todo', { list: left.join(', ') }) : t('common.notStarted'))}</span>`}</dd>
-            <dt>${esc(t('play.exe'))}</dt>
+            <dt>${esc(native ? 'Crest' : t('play.exe'))}</dt>
             <dd>${ov.exe_exists ? esc(t('common.built')) : `<span class="faint">${esc(t('common.notBuiltYet'))}</span>`}<div class="path">${esc(ov.exe)}</div></dd>
             <dt>${esc(t('play.runFolder'))}</dt>
             <dd><div class="path">${esc(ov.game_dir)}</div></dd>
@@ -93,7 +95,7 @@ export async function render(el, ctx) {
             <button class="btn" id="open-dir" data-help="${esc(t('play.runFolderContents'))}" ${ov.repo_ok ? '' : 'disabled'}>${icon('folder-open')}${esc(t('play.openRunFolder'))}</button>
             <button class="btn" id="open-mods" data-help="${esc(t('play.modsHint'))}" ${ov.repo_ok ? '' : 'disabled'}>${icon('package')}${esc(t('play.openModsFolder'))}</button>
             <button class="btn" id="build-pipelines" data-help="${esc(t('play.buildPipelinesHint'))}" ${ready && !running ? '' : 'disabled'}>${icon('gauge')}${esc(t('play.buildPipelines'))}</button>
-            ${steam.available ? `<button class="btn" id="add-steam" title="${esc(t('play.addToSteamHint'))}" ${ov.exe_exists && !addingSteam ? '' : 'disabled'}>${icon(addingSteam ? 'loader-circle' : 'gamepad-2', addingSteam ? 'spin' : '')}${esc(t(steam.added ? 'play.updateSteam' : 'play.addToSteam'))}</button>` : ''}
+            ${steam.available ? `<button class="btn" id="add-steam" title="${esc(t(native ? 'play.addToSteamNativeHint' : 'play.addToSteamHint'))}" ${(native ? ready : ov.exe_exists) && !addingSteam ? '' : 'disabled'}>${icon(addingSteam ? 'loader-circle' : 'gamepad-2', addingSteam ? 'spin' : '')}${esc(t(steam.added ? 'play.updateSteam' : 'play.addToSteam'))}</button>` : ''}
           </div>
         </div>
         <p class="faint">${esc(t('play.footer'))}</p>
