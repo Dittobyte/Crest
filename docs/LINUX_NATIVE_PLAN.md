@@ -562,4 +562,9 @@ pages that name `Crest.exe`; `cargo test`, `clippy`. The Steam Deck check is by 
 | Step | Status | Commits | Notes |
 |---|---|---|---|
 | Plan | done | this section | |
-| L1-L10 | not started | | |
+| L1 | done, reviewer pass running | `b7c994e`..`5af01d0` (`claude/linux-l1`) | Core runtime and `nxrt_tests` build with Clang 23.1.5; 71/71 groups pass outside `linux_pending` (6 groups owned by L2/L3/L4/L6). Windows check (xwin, clang-cl, object by object against `6cec13b`): code, data and relocations identical in all 617 objects; `tt_core` differs in local symbol names only (`nxft_id_<line>`), `play_ui_about` embeds `__DATE__`/`__TIME__` (differs between two builds of one commit). |
+| L2 | done, reviewer pass pending | `07da587` (`claude/linux-l2`) | 76/81 groups pass; `svc_timezone` fixed. Windows check: identical except `config.cpp`'s known-key table (new key `memory.linux_guard_rss_swap`, Linux A/B, off). |
+| L3 | in progress | `ce3ed3d` | memfd section, lazy commit off on Linux, write-watch on the signal handler (`write_watch` and a 4,096-page storm test pass). Open: `memory`, `svc_memory`, `crash` (protection semantics in the shim). |
+| L4 | in progress | | 4a/4b done (graphics configure, ASTC from source, vendor upscaler stand-ins, HDR via SDL); 4c running. |
+| L5 | inputs ready | `d568a98` (`claude/l5a-lift`) | All six modules lift and compile as ELF archives (6 min, 22 CPU min); 12,012 shaders translated. Risk to check first: `heap_section = auto` takes the section natively, and the doc row says Linux GPU drivers import only anonymous memory (black picture under Wine with a section). |
+| L6-L10 | not started | | |
