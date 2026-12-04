@@ -2,6 +2,9 @@
 #include "nxrt/log.h"
 
 #include "nxrt/config.h"
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
 
 #include <windows.h>
 
@@ -163,6 +166,11 @@ Resolved resolve(const LogOptions& opt) {
     r.keep_previous = opt.keep_previous;
     if (const char* e = std::getenv("NXRT_LOG"); e && *e) {
         r.path = e;
+#if !defined(_WIN32)
+        // NXRT_LOG bypasses the config lookup, but accepts the same Wine root paths as [log] path.
+        if (r.path.size() >= 2 && r.path[1] == ':' && ((e[0] >= 'A' && e[0] <= 'Z') || (e[0] >= 'a' && e[0] <= 'z')))
+            nx_os_resolve_config_path(r.path, "log", "path");
+#endif
     } else if (config_has("log", "path")) {
         r.path = config_get_str("log", "path");
     }

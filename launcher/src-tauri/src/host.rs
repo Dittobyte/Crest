@@ -14,7 +14,7 @@ pub fn game_exe_name(native: bool) -> &'static str {
 
 pub const NATIVE_RUNTIME: &str = "libfefw_rt.so";
 
-/// L9's player builder defaults to ELF on Linux, so the Proton path must ask for PE explicitly.
+/// Builds and checks both pass the selected target explicitly on Linux.
 pub fn player_target(cmd: &mut Command, native: bool) {
     if cfg!(target_os = "linux") {
         cmd.args(["--target", if native { "linux" } else { "windows" }]);

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """First-run game build of the release package: turns the player's own dump into Crest.exe or Crest on their PC.
 
-    python -I tools/build/fefw_build.py --exefs <dump>/updates/<v>/exefs --game <install folder> [--jobs N] [--keep] [--cpu V]
-    python -I tools/build/fefw_build.py --check --game <install folder> [--cpu V]
+    python -I tools/build/fefw_build.py --exefs <dump>/updates/<v>/exefs --game <install folder> [--jobs N] [--keep] [--cpu V] [--target linux]
+    python -I tools/build/fefw_build.py --check --game <install folder> [--cpu V] [--target linux]
 
 --cpu picks the build for the processor (CPU_VARIANTS): fma (FMA3 + AVX, the default and faster one) or compat (no FMA3: Sandy
 Bridge, Ivy Bridge, Xeon E5 v1/v2, AMD Bulldozer, ...; issue 33). auto (the default; the launcher passes the one it detected) asks the
-bundled Zig what this processor has. The target and variant are part of the build stamp. Linux builds Crest by default,
-or Crest.exe for Proton/Wine with --target windows.
+bundled Zig what this processor has. The target and variant are part of the build stamp. On Linux the default is Crest.exe
+for Proton/Wine; pass --target linux to build native Crest.
 
 The package ships no game code. This script
   1. verifies the dump's ExeFS against dump_hashes.json (the supported build: sha256 of every module + main's build ID) and writes
@@ -17,14 +17,16 @@ The package ships no game code. This script
      an earlier build made from the same inputs is reused (fefw-recomp #208, metrist38),
   4. links sdk/fefw_stub.cpp and the lifted objects against sdk/fefw_rt.lib (Windows) or sdk/libfefw_rt.so (Linux),
   5. deletes the generated sources and other build files, keeping the lifted code's objects (all of build/ with --keep), and
-     records the result in <game>/build/done.json.
+     records the result in <game>/build/done.json (Windows) or <game>/build/done-linux.json (native Linux).
 
-The build stamp (state.json, done.json) is the dump (main build ID, module hashes) plus tool_stamp(): everything in this
-package that goes into Crest.exe (lifter sources, main.sites, compile flags and processor variant, the SDK files with fefw_rt.lib). A release that
-changes any of them makes an older stamp stale: Set up then lifts and links again (the old Crest.exe stays until the new
-one is linked over it) and compiles the units whose inputs changed (object_key: the unit's source, the headers, the flags, Zig's
-version). Deleting <game>/build/objcache makes the next build compile everything. --check compares <game>/build/done.json with this package's tools only (no
-dump check, well under a second) and prints one JSON line {"current": bool, "reason": text}; exit 0 current, 3 not.
+The build stamp (state.json for the shared work in progress, and the target's finished record) is the dump (main build ID,
+module hashes) plus tool_stamp(): everything in this package that goes into the executable (lifter sources, main.sites, compile
+flags and processor variant, the SDK files and runtime library). A release that changes any of them makes an older stamp stale:
+Set up then lifts and links again (the old executable stays until the new one is linked over it) and compiles the units whose
+inputs changed (object_key: the unit's source, the headers, the flags, Zig's
+version). Deleting <game>/build/objcache makes the next build compile everything. --check compares the selected target's finished
+record with this package's tools only (no dump check, well under a second) and prints one JSON line {"current": bool, "reason": text};
+exit 0 current, 3 not.
 
 Resumable: a module's lift counts once its marker file is written, an object once it is renamed into place (its name carries
 its own hash, so one damaged since is compiled again), so a stopped build continues where it stopped. A file named <game>/build/cancel stops it (the launcher's Pause).
@@ -52,7 +54,7 @@ ZIG = os.path.join(HERE, 'zig', 'zig.exe' if WINDOWS else 'zig')
 LINUX = sys.platform.startswith('linux')
 LINUX_TRIPLE = 'x86_64-linux-gnu.2.35'
 WINDOWS_TRIPLE = 'x86_64-windows-gnu'
-TARGET = LINUX_TRIPLE if LINUX else WINDOWS_TRIPLE
+TARGET = WINDOWS_TRIPLE
 FORMAT = 2          # bump when the build layout or the stamp changes: older builds (partial or done) are then started over
 # the lifter as game-build/scripts/make-release.ps1 ships it: paths under RECOMP, the same in the zip (tools/build/recomp/...)
 # and in the repo (recomp/...)
@@ -111,6 +113,10 @@ LINUX_LIFTED_FLAGS = LINUX_PIE + ['-fno-stack-protector', '-mcx16']
 
 def exe_name():
     return 'Crest' if TARGET == LINUX_TRIPLE else 'Crest.exe'
+
+
+def done_name():
+    return 'done-linux.json' if TARGET == LINUX_TRIPLE else 'done.json'
 
 
 def runtime_lib():
@@ -354,11 +360,11 @@ def pick_variant(want):
 
 
 def check(game, variant):
-    """Whether the executable and <game>/build/done.json match the target, tools and processor: (current, reason)."""
+    """Whether the executable and its finished build record match the target, tools and processor: (current, reason)."""
     exe = exe_name()
     if not os.path.isfile(os.path.join(game, exe)):
         return False, '%s is not built yet' % exe
-    done = read_json(os.path.join(game, 'build', 'done.json'))
+    done = read_json(os.path.join(game, 'build', done_name()))
     if not isinstance(done, dict):
         return False, '%s has no finished build record' % exe
     if done.get('format') != FORMAT or not isinstance(done.get('tools'), dict):
@@ -1602,11 +1608,11 @@ def main():
     ap.add_argument('--game')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument('--keep', action='store_true', help='keep the generated sources and all build files')
-    ap.add_argument('--check', action='store_true', help='only say whether <game>/build/done.json matches these tools')
+    ap.add_argument('--check', action='store_true', help="only say whether the selected target's build record matches these tools")
     ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat or auto (CPU_VARIANTS)')
     if LINUX:
-        ap.add_argument('--target', choices=('linux', 'windows'), default='linux',
-                        help='native Linux (default) or Windows for Proton/Wine')
+        ap.add_argument('--target', choices=('linux', 'windows'), default='windows',
+                        help='Windows for Proton/Wine (default) or native Linux')
     ap.add_argument('--pgo-gen', help='developer: build instrumented for a profile, linking this profile runtime library (.a)')
     ap.add_argument('--pgo-use', help='developer: build with this profile (.profdata)')
     ap.add_argument('--mcpu', help='developer: -mcpu for the lifted code instead of the variant one (e.g. znver2: this PC only)')
@@ -1678,8 +1684,8 @@ def main():
         stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],
                  'tools': tool_stamp(variant, exefs_patch_stamp(patches, left_out), mod_sites_stamp(mod_sites))}
         state_p = os.path.join(build, 'state.json')
-        # another dump or another release (or no readable state): start over. Removing lift/ drops the modules' .lifted
-        # markers too, so a changed lifter or main.sites lifts everything again, not only recompiles
+        # lift/ and obj/ are shared, so the state must stay shared too: switching targets changes the stamp and drops the old work.
+        # A different dump or tool stamp also drops the .lifted markers so the lifter does not skip changed inputs.
         if read_json(state_p) != stamp:
             for d in ('lift', 'obj'):
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
@@ -1701,6 +1707,7 @@ def main():
         t = time.time()
         exe = link(runner, objects, obj, game, env, variant)
         prune_objects(cache, objects)
+        # ExeFS and Crest.sites stay shared. Each target records its patch stamp, so changes to the patch set make the other build stale too.
         live = os.path.join(game, 'exefs')
         os.makedirs(live, exist_ok=True)
         for n in EXEFS_FILES:
@@ -1714,7 +1721,7 @@ def main():
             for d in ('lift', 'obj', 'zig-cache'):
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
         done = dict(stamp, exe_sha256=sha256(exe), seconds=times, finished=time.strftime('%Y-%m-%d %H:%M:%S'))
-        write_json(os.path.join(build, 'done.json'), done)
+        write_json(os.path.join(build, done_name()), done)
         progress('finish', 1, 1, '%s is ready (%d s)' % (exe_name(), time.time() - t0))
         return 0
     except Cancelled:

@@ -6,8 +6,8 @@ The nxrt files below name SuperMarioWonderRecomp as a source in their header com
 
 `third_party/miniz/miniz.c` and `miniz.h` are the upstream amalgamation as vendored by Recompia (Dittobyte/Recompia,
 `runtime/third_party/miniz` at `cc422cb3`), unmodified. Native Linux builds use the PNG encoder for the game's album photos.
-Source: https://github.com/richgel999/miniz. Licence: `third_party/miniz/LICENSE` (Copyright 2013-2014 RAD Game Tools and Valve Software,
-Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC).
+Source: https://github.com/richgel999/miniz. Licence: `third_party/miniz/LICENSE` (`licenses/LICENSE.miniz.MIT.txt` in the Linux package).
+Copyright 2013-2014 RAD Game Tools and Valve Software, Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC.
 
 ## SuperMarioWonderRecomp (MIT)
 

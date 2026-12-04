@@ -232,7 +232,7 @@ const fwd = (s) => String(s).trim().replace(/\\/g, '/');
 const optName = (label) => (String(label).includes('.') ? t(label) : label);
 
 export async function render(el, ctx) {
-  const [cfg, status] = await Promise.all([api('get_config'), api('game_status')]);
+  const [cfg, status, setup] = await Promise.all([api('get_config'), api('game_status'), IS_LINUX ? api('setup_status') : null]);
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
   const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '', mods_browse: cfg.mods_browse ? '1' : '0', mods_registry: cfg.mods_registry || '' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
@@ -284,6 +284,7 @@ export async function render(el, ctx) {
     orig[f.id] = JSON.stringify(model[f.id]);
   }
   const native = () => nativeGame(model.runner);
+  const offerNative = setup?.package || nativeGame(cfg.runner);
   const runnerMode = () => native() ? NATIVE_RUNNER : model.runner ? 'custom' : 'auto';
   let mode = runnerMode();
   const savedCustomRunner = mode === 'custom' ? model.runner : String(cfg.runner_custom || '').trim();
@@ -343,6 +344,7 @@ export async function render(el, ctx) {
     text: (f, x) => `<input type="text" data-f="${f.id}" spellcheck="false" placeholder="${esc(f.placeholder ? optName(f.placeholder) : '')}" value="${esc(x)}" ${dis(f)}>`,
     runner: (f, x) => `<select id="runner-mode" aria-label="${esc(t(f.label))}">
       ${[['auto', 'settings.runner.auto'], [NATIVE_RUNNER, 'settings.runner.native'], ['custom', 'settings.runner.custom']]
+        .filter(([value]) => value !== NATIVE_RUNNER || offerNative)
         .map(([value, label]) => `<option value="${value}" ${value === mode ? 'selected' : ''}>${esc(t(label))}</option>`).join('')}
       </select>${mode === 'custom' ? CONTROL.text(f, x) : ''}`,
     number: (f, x) => `<input type="number" data-f="${f.id}" min="${f.min}" max="${f.max}" value="${esc(x)}" ${dis(f)}>`,

@@ -82,6 +82,7 @@ echo "--- native runtime and SDK"
 cp "$RUNTIME" "$PKG/libfefw_rt.so"
 cp "$RUNTIME" "$PKG/tools/build/sdk/libfefw_rt.so"
 cp "$ROOT/game-build/fefw/src/fefw_pgo_posix.cpp" "$PKG/tools/build/sdk/"
+cp "$ROOT/runtime/third_party/miniz/LICENSE" "$PKG/licenses/LICENSE.miniz.MIT.txt"
 
 echo "--- launcher (AppImage)"
 (

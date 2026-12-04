@@ -84,7 +84,7 @@ function runnerHtml(runner, busy) {
     </div>`;
 }
 
-function stepsHtml(s) {
+function stepsHtml(s, runnerSaving) {
   const p = s.progress;
   const running = p.state === 'running';
   const pct = p.total ? Math.floor((100 * p.done) / p.total) : 0;
@@ -103,7 +103,7 @@ function stepsHtml(s) {
         <div class="row">
           ${running
             ? `<button class="btn" id="setup-cancel">${icon('circle-x')}${esc(t('setup.pause'))}</button>`
-            : `<button class="btn ${s.complete ? '' : 'primary'}" id="setup-run" ${s.cpu_problem ? 'disabled' : ''}>${icon('hammer')}${esc(label)}</button>`}
+            : `<button class="btn ${s.complete ? '' : 'primary'}" id="setup-run" ${s.cpu_problem || runnerSaving ? 'disabled' : ''}>${icon('hammer')}${esc(label)}</button>`}
           ${s.complete && !running ? `<button class="btn primary" id="to-play">${icon('play')}${esc(t('setup.goToPlay'))}</button>` : ''}
           <button class="btn quiet" id="open-log">${icon('file-text')}${esc(t('setup.openFullLog'))}</button>
         </div>
@@ -120,6 +120,9 @@ export async function render(el, ctx) {
   let log = [];
   let nupBusy = false;
   let nupProgress = null;
+  let runnerSaving = false;
+  // still on this page (a redraw replaces the runner card, so its old element is no proof)
+  const onPage = () => el.isConnected && !!el.querySelector('#runner-card');
   const refresh = async () => {
     report = path && ov.repo_ok ? await api('validate_dump', { path }) : null;
     status = ov.repo_ok ? await api('setup_status') : null;
@@ -137,6 +140,7 @@ export async function render(el, ctx) {
 
   function bindSteps() {
     el.querySelector('#setup-run')?.addEventListener('click', async () => {
+      if (runnerSaving) return;
       el.querySelectorAll('.runner-option').forEach((x) => { x.disabled = true; });   // the build takes the runner chosen now
       try {
         await api('start_setup');
@@ -193,9 +197,9 @@ export async function render(el, ctx) {
         ${status.cpu_problem ? `<div class="banner danger" id="cpu-problem">${icon('circle-x')}<div><strong>${esc(t('setup.cpuProblem'))}</strong> ${esc(status.cpu_problem)}</div></div>` : ''}
         ${!status.cpu_problem && status.cpu_note ? `<div class="banner info" id="cpu-note">${icon('info')}<div><strong>${esc(t('setup.cpuCompat'))}</strong> ${esc(status.cpu_note)}</div></div>` : ''}
 
-        ${IS_LINUX && status.package ? runnerHtml((cfg.runner || '').trim(), status.progress.state === 'running') : ''}
+        ${IS_LINUX && status.package ? runnerHtml((cfg.runner || '').trim(), runnerSaving || status.progress.state === 'running') : ''}
         ${status.package ? '' : toolsHtml(status.tools)}
-        ${ok && saved === path ? stepsHtml(status) : ''}
+        ${ok && saved === path ? stepsHtml(status, runnerSaving) : ''}
 
         <div class="card">
           <h2>${icon('terminal')}${esc(t('setup.log'))}</h2>
@@ -245,18 +249,21 @@ export async function render(el, ctx) {
         toast(errText(e), 'error');
       }
     });
-    el.querySelectorAll('.runner-option').forEach((b) => b.addEventListener('click', async () => {
+    el.querySelector('#runner-card')?.querySelectorAll('.runner-option').forEach((b) => b.addEventListener('click', async () => {
+      if (runnerSaving) return;
       const runner = b.dataset.runner;
+      // Set up reads the saved runner, so neither action can start again until the save finishes.
+      runnerSaving = true;
+      el.querySelectorAll('#setup-run, .runner-option').forEach((x) => { x.disabled = true; });
       try {
         // the config as saved now (Use these game files wrote the dump path since this page loaded), and no switch under a running Set up
         const [fresh, now] = await Promise.all([api('get_config'), api('setup_status')]);
-        if (!b.isConnected) return;   // the player left the page meanwhile
+        if (!onPage()) return;   // the player left the page meanwhile
         Object.assign(cfg, fresh);
         status = now;
         const current = (fresh.runner || '').trim();
         if (status.progress.state === 'running' || runner === current) {
           if (status.progress.state === 'running') toast(t('setup.runner.busy'), 'error');
-          draw();
           return;
         }
         const next = { ...fresh, runner };
@@ -265,12 +272,15 @@ export async function render(el, ctx) {
         await api('save_config', { config: next });
         Object.assign(cfg, next);
         status = await api('setup_status');
-        if (!b.isConnected) return;
-        toast(t(runner === NATIVE_RUNNER ? 'setup.runner.savedNative' : 'setup.runner.savedProton'), 'ok');
-        draw();
-        el.querySelector(`.runner-option[data-runner="${runner}"]`)?.focus();
+        if (onPage()) toast(t(runner === NATIVE_RUNNER ? 'setup.runner.savedNative' : 'setup.runner.savedProton'), 'ok');
       } catch (e) {
         toast(errText(e), 'error');
+      } finally {
+        runnerSaving = false;
+        if (onPage()) {
+          draw();
+          el.querySelector(`.runner-option[data-runner="${runner}"]`)?.focus();
+        }
       }
     }));
     bindSteps();
@@ -300,7 +310,7 @@ export async function render(el, ctx) {
     const card = el.querySelector('#steps-card');
     // the runner tiles are disabled while Set up runs: a start or an end redraws the page with them
     if (card && wasRunning === (status.progress.state === 'running')) {
-      card.outerHTML = stepsHtml(status);
+      card.outerHTML = stepsHtml(status, runnerSaving);
       refreshIcons();
       bindSteps();
     } else {

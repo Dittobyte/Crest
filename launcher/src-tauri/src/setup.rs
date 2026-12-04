@@ -380,7 +380,7 @@ static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
 
 fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
-    let done = p.in_game(&["build", "done.json"]);
+    let done = p.in_game(&["build", if p.native { "done-linux.json" } else { "done.json" }]);
     let exe = p.exe();
     let (Ok(dm), true) = (fs::metadata(&done), exe.is_file()) else { return false };
     let key = CheckKey {
@@ -1244,18 +1244,17 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
 mod tests {
     use super::*;
 
-    #[test]
     #[cfg(target_os = "linux")]
-    fn setup_check_does_not_reuse_the_other_targets_cached_result() {
+    fn setup_check_fixture(name: &str, target: &str) -> Paths {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("crest-target-check-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("crest-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let tools = root.join("package/tools");
         let run = root.join("separate run");
-        let mut p = Paths {
-            repo: root.clone(),
+        let p = Paths {
             exefs: root.join("dump/exefs"),
             romfs: root.join("dump/romfs"),
+            repo: root,
             dlc: None,
             game_dir: run.clone(),
             package: Some(tools.clone()),
@@ -1265,16 +1264,39 @@ mod tests {
         fs::create_dir_all(tools.join("python/bin")).unwrap();
         fs::create_dir_all(run.join("build")).unwrap();
         let python = tools.join("python/bin/python3");
-        fs::write(&python, "#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do\n  if [ \"$1\" = --target ]; then [ \"$2\" = windows ]; exit; fi\n  shift\ndone\nexit 1\n").unwrap();
+        fs::write(&python, format!("#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do\n  if [ \"$1\" = --target ]; then [ \"$2\" = {target} ]; exit; fi\n  shift\ndone\nexit 1\n")).unwrap();
         fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(p.python(), python);
+        p
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn setup_check_does_not_reuse_the_other_targets_cached_result() {
+        let mut p = setup_check_fixture("target-check", "windows");
+        let run = &p.game_dir;
         fs::write(run.join("build/done.json"), "{}").unwrap();
+        fs::hard_link(run.join("build/done.json"), run.join("build/done-linux.json")).unwrap();
         fs::write(run.join("Crest.exe"), "fixture").unwrap();
         fs::hard_link(run.join("Crest.exe"), run.join("Crest")).unwrap(); // same timestamps
         assert!(package_build_ok(&p));
         p.native = crate::host::native_game("native");
         assert!(!package_build_ok(&p));
-        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&p.repo).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn setup_check_requires_the_native_build_record() {
+        let mut p = setup_check_fixture("native-record", "linux");
+        p.native = crate::host::native_game("native");
+        fs::write(p.game_dir.join("Crest"), "fixture").unwrap();
+        let windows = p.game_dir.join("build/done.json");
+        fs::write(&windows, "{}").unwrap();
+        assert!(!package_build_ok(&p));
+        fs::rename(windows, p.game_dir.join("build/done-linux.json")).unwrap();
+        assert!(package_build_ok(&p));
+        fs::remove_dir_all(&p.repo).unwrap();
     }
 
     #[test]

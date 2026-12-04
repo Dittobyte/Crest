@@ -123,10 +123,10 @@ Your saves are in the `save\` folder next to the launcher.
 
 ### Linux and Steam Deck
 
-Download `Crest-<version>-linux-x64.tar.gz` instead, extract it and run `Crest-launcher.AppImage`; the steps are the same. The
-game runs through Proton: Play needs Steam with a Proton installed, [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) (`umu-run`) or Wine, or
-press **Add to Steam** on the Play page and start it from Steam (also in the Steam Deck's Game Mode). After an update, run Set up in
-the launcher (Desktop Mode on a Deck) before playing from Steam.
+Download `Crest-<version>-linux-x64.tar.gz` instead, extract it and run `Crest-launcher.AppImage`. By default the game runs through
+Proton or Wine. Play needs Steam with Proton, [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) (`umu-run`) or Wine.
+You can also choose **Native (no Proton)** in Set up. To play from Steam (including the Steam Deck's Game Mode), press **Add to Steam**
+on the Play page. After an update, run Set up in the launcher (Desktop Mode on a Deck) before playing from Steam.
 
 ### Settings
 

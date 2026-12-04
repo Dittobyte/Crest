@@ -118,7 +118,7 @@ The Linux package includes `libfefw_rt.so` and the SDK for a native x86-64 playe
 commands from the extracted package.
 
 ```
-tools/python/bin/python3 -I tools/build/fefw_build.py --exefs /path/to/exefs --game . --jobs 4
+tools/python/bin/python3 -I tools/build/fefw_build.py --target linux --exefs /path/to/exefs --game . --jobs 4
 ./Crest --exefs exefs --romfs /path/to/romfs
 ```
 
@@ -132,7 +132,7 @@ writes shared paths using Wine's root drive, which native Crest also understands
 runners, use a relative path or a path like `Z:/home/deck/saves`.
 The native shortcut starts `Crest` directly. Windows code mods (`exefs/*.dll`), vendor upscalers and frame generation require the Windows build.
 
-To manually build `Crest.exe` for an external Proton or Wine runner, pass `--target windows` instead. The Windows runtime and SDK
+To manually build `Crest.exe` for an external Proton or Wine runner, omit `--target linux`. The Windows runtime and SDK
 remain in the Linux package. To update a manual install, extract the new tarball over it and rerun the same build command.
 The launcher follows this repository's releases (`Dittobyte/Crest`). A fork can build one that follows its own: `FEFW_UPDATE_REPO=<owner>/<repo>` at build time, and `FEFW_BUILD_ID=<tag>`
 when its release tags are not version numbers (any other latest tag then counts as an update).
