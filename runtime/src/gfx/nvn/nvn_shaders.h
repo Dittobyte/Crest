@@ -18,6 +18,7 @@
 #include <memory>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -345,6 +346,11 @@ private:
         uint64_t offset;
         uint32_t csize, usize;
     };
+    struct PackFileStamp {
+        uint64_t size, mtime;
+        bool operator==(const PackFileStamp&) const = default;
+    };
+    static std::optional<PackFileStamp> pack_file_stamp(const std::wstring& path);
     bool open_results(const std::string& dir);                         // open() or build_pack(), lock_ held
     void read_order();                                                // fills pre_list_ and order_known_
     void append_pack_tail(bool setup);                                // translated hashes not already in the order file
@@ -372,7 +378,8 @@ private:
     std::atomic<uint64_t> ld_logged_ms_{0}, ld_logged_count_{0};
     void* pack_file_ = nullptr;                                        // HANDLE of preload.pack; set in open(), then read-only
     uint64_t pack_data_end_ = 0;
-    bool pack_needs_order_ = false;                                    // Set up packed the cache before there was an order file
+    bool pack_needs_order_ = false;                                    // the pack was written without a recorded order
+    std::optional<PackFileStamp> results_stamp_;                       // results.tsv when this cache read it
     std::unordered_map<std::string, PackEntry> pack_;                  // the usable entries; set in open(), then read-only
     std::atomic<bool> pack_stop_{false};
     std::thread pack_prefetch_thread_, pack_build_thread_;

@@ -576,11 +576,11 @@ int fefw_run(int argc, char** argv) {
     nxrt::config_load_file(ini_file && *ini_file ? ini_file : "nxrt.ini");
     // Packing only needs the config and log. Do not start the watchdog, reserve guest memory or open the dump or graphics device.
     if (build_shader_pack || nxrt::config_get_bool("boot", "build_shader_pack", false)) {
-        if (!std::getenv("NXRT_LOG")) {
+        if (const char* log_env = std::getenv("NXRT_LOG"); !log_env || !*log_env) {
 #if defined(_WIN32)
             _putenv_s("NXRT_LOG", logp ? logp : "shader_pack_build.log");
 #else
-            setenv("NXRT_LOG", logp ? logp : "shader_pack_build.log", 0);
+            setenv("NXRT_LOG", logp ? logp : "shader_pack_build.log", 1);
 #endif
         }
         nxrt::log_init({});

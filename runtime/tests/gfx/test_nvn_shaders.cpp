@@ -415,8 +415,16 @@ NXTEST(setup_pack_without_recorded_order) {
     };
     // A compute entry point with no bindings, enough for the cache's reflection.
     const uint32_t spv[] = {0x07230203u, 0x00010300u, 0, 2, 0, 0x0005000fu, 5, 1, 0x6e69616du, 0};
-    for (const std::string& hash : {first, second})
-        std::ofstream(dir / (hash + ".spv"), std::ios::binary).write(reinterpret_cast<const char*>(spv), sizeof spv);
+    const auto write_spv = [&] {
+        for (const std::string& hash : {first, second})
+            std::ofstream(dir / (hash + ".spv"), std::ios::binary).write(reinterpret_cast<const char*>(spv), sizeof spv);
+    };
+    const auto write_pending = [&] {
+        ShaderCache c;
+        CHECK(c.open(dir.generic_string()));
+        for (int i = 0; i < 50 && !fs::exists(fresh); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
+    write_spv();
     tsv("1", "\r\n");
     {
         ShaderCache c;
@@ -443,13 +451,12 @@ NXTEST(setup_pack_without_recorded_order) {
         CHECK(c.load_stub(first));
     }
     std::ofstream(order, std::ios::binary) << second << '\n';
-    {
-        ShaderCache c;
-        CHECK(c.open(dir.generic_string()));
-        for (int i = 0; i < 50 && !fs::exists(fresh); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
+    write_pending();
     CHECK_EQ(first_in_pack(fresh), second);  // rewrite for the recorded order even though no entries were missing
     tsv("2", "\n");
+    fs::last_write_time(fresh, fs::last_write_time(dir / "results.tsv") - std::chrono::seconds(10), ec);
+    CHECK(!ec);  // make the pending pack strictly older even on a filesystem with coarse timestamps
+    nxrt::config_set("nvn", "shader_order", "");   // don't start another writer while testing promotion
     {
         ShaderCache c;
         CHECK(c.open(dir.generic_string()));
@@ -457,6 +464,19 @@ NXTEST(setup_pack_without_recorded_order) {
         CHECK(c.load_stub(first));
     }
     CHECK(!fs::exists(fresh));
+    CHECK_EQ(first_in_pack(pack), first);   // the older .new was discarded, not promoted over Set up's pack
+
+    // Play can also build a pack before there is an order file. Its first recorded order must trigger a rewrite too.
+    fs::remove(pack);
+    fs::remove(order);
+    write_spv();
+    nxrt::config_set("nvn", "shader_order", order.string().c_str());
+    write_pending();
+    CHECK_EQ(first_in_pack(fresh), second);  // play's unordered pack is in hash order
+    std::ofstream(order, std::ios::binary) << first << '\n';
+    write_pending();
+    CHECK_EQ(first_in_pack(pack), second);   // the current .new was promoted
+    CHECK_EQ(first_in_pack(fresh), first);   // play's unordered pack also asked to be reordered
     nxrt::config_set("nvn", "shader_order", "shader_order.txt");
     fs::remove_all(dir.parent_path(), ec);
 }

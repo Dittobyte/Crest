@@ -1056,7 +1056,7 @@ std::string column_text(std::string_view line, int col) {
 // [nvn] shader_pack = 0: no pack is read or written during play.
 constexpr char kPackMagic[8] = {'N', 'X', 'S', 'P', 'A', 'C', 'K', '1'};
 constexpr uint32_t kPackVersion = 1;
-constexpr uint64_t kPackNeedsOrder = 1;   // Set up had no order file: the first recorded order can improve the layout
+constexpr uint64_t kPackNeedsOrder = 1;   // the first recorded order can improve the layout
 constexpr int kPackLevel = 6;            // zstd level: ~3.8x on SPIR-V at ~200 MB/s (level 19 is ~5x at ~5 MB/s)
 struct PackHeader {
     char magic[8];
@@ -1116,12 +1116,26 @@ uint64_t now_ms() {
 
 }  // namespace
 
+std::optional<ShaderCache::PackFileStamp> ShaderCache::pack_file_stamp(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return std::nullopt;
+    return PackFileStamp{(uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow,
+                         (uint64_t{data.ftLastWriteTime.dwHighDateTime} << 32) | data.ftLastWriteTime.dwLowDateTime};
+}
+
 // open(), lock_ held: results_ and lines_ are in place.
 void ShaderCache::pack_open() {
     if (!pack_enabled()) return;
     const std::wstring path = widen(pack_path(dir_, "")), fresh = widen(pack_path(dir_, ".new"));
-    if (GetFileAttributesW(fresh.c_str()) != INVALID_FILE_ATTRIBUTES && !MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
-        NXLOG_W("nvn", "shader pack: preload.pack.new could not replace preload.pack (error %lu)", static_cast<unsigned long>(GetLastError()));
+    if (const auto pending = pack_file_stamp(fresh)) {
+        const auto results = pack_file_stamp(widen(dir_ + "/results.tsv"));
+        // A re-translation after the writer's last check (or a pack staged by an older runtime) must not replace the current pack.
+        if (results && results->mtime > pending->mtime) {
+            DeleteFileW(fresh.c_str());
+        } else if (!MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            NXLOG_W("nvn", "shader pack: preload.pack.new could not replace preload.pack (error %lu)", static_cast<unsigned long>(GetLastError()));
+        }
+    }
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     PackHeader h = {};
@@ -1330,7 +1344,8 @@ bool ShaderCache::pack_write(bool setup, size_t missing) {
     PackHeader h = {};
     std::memcpy(h.magic, kPackMagic, sizeof h.magic);
     h.version = kPackVersion;
-    if (pre_list_.empty() && (setup || pack_needs_order_)) h.flags = kPackNeedsOrder;
+    // Neither writer knows the first-use order yet, so the first run with a recorded order should lay out the pack again.
+    if (pre_list_.empty()) h.flags = kPackNeedsOrder;
     bool ok = put(&h, sizeof h);     // count and index_offset are filled in at the end
     uint64_t off = sizeof h, raw_total = 0;
     std::vector<PackDiskEntry> idx;
@@ -1402,6 +1417,12 @@ bool ShaderCache::pack_write(bool setup, size_t missing) {
     }
     ok = ok && FlushFileBuffers(f);   // on the card before the rename: a card pulled early leaves the old pack, never half a new one
     CloseHandle(f);
+    // A game that opened the cache before re-translation must not stage its old shaders over the pack Set up just published.
+    if (ok && !setup && (!results_stamp_ || results_stamp_ != pack_file_stamp(widen(dir_ + "/results.tsv")))) {
+        DeleteFileW(tmp.c_str());
+        NXLOG_I("nvn", "shader pack: not publishing preload.pack.new (results.tsv changed)");
+        return false;
+    }
     // Set up publishes straight to preload.pack. Drop the pending pack from play so the next open does not put it back.
     if (ok && setup && !DeleteFileW(widen(pack_path(dir_, ".new")).c_str())) {
         const DWORD error = GetLastError();
@@ -1430,6 +1451,8 @@ bool ShaderCache::pack_write(bool setup, size_t missing) {
 
 bool ShaderCache::open_results(const std::string& dir) {
     if (open_) return false;  // one directory per cache: loaded ShaderInfos keep their addresses
+    // Snapshot before reading: the background writer may wait until well after boot to pack these rows.
+    results_stamp_ = pack_file_stamp(widen(dir + "/results.tsv"));
     std::string text;
     if (!read_file(dir + "/results.tsv", text)) {
         NXLOG_W("nvn", "shader cache %s: no readable results.tsv", dir.c_str());

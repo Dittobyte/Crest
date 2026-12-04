@@ -603,9 +603,16 @@ fn shader_pack_stamp(p: &Paths) -> PathBuf {
     p.spirv().with_extension("preload.pack.setup")
 }
 
-/// A pack is current when Set up built it for this translation (its stamp), or when it was written after the translation:
+/// No pack is needed when disabled. Otherwise a pack is current if stamped for this translation or written after it:
 /// play writes the same pack by itself (on installs set up before this step existed, or after a background rewrite).
 pub fn shader_pack_ok(p: &Paths) -> bool {
+    let setting = std::env::var("NXRT_NVN_SHADER_PACK").ok().filter(|v| !v.is_empty()).or_else(|| {
+        let text = fs::read_to_string(crate::settings::game_ini(&p.game_dir)).ok()?;
+        crate::ini::Ini::parse(&text).get("nvn", "shader_pack")
+    });
+    if matches!(setting.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off")) {
+        return true;
+    }
     let pack = p.spirv().with_extension("preload.pack");
     let Ok(pm) = fs::metadata(&pack) else { return false };
     if !pm.is_file() {
@@ -634,7 +641,8 @@ fn shader_pack_step(r: &Runner, p: &Paths) -> bool {
         cmd.arg("--build-shader-pack")
             .env("NXRT_NVN_SHADER_CACHE", crate::dump::game_path(&p.spirv(), p.native))
             .env("NXRT_LOG", "shader_pack_build.log");
-        if !r.run_quiet("shader_pack", "Building the shader preload pack", cmd, &p.game_dir)? {
+        let temp = p.spirv().with_extension("preload.pack.setup.tmp");
+        if !r.run_quiet("shader_pack", "Building the shader preload pack", cmd, &p.game_dir, &temp)? {
             return Ok(false);
         }
         if !p.spirv().with_extension("preload.pack").is_file() {
@@ -833,7 +841,7 @@ impl Runner<'_> {
     }
 
     /// Runs a command that logs to its own file. No pipes for wineserver to hold open and no indefinite wait for the prefix.
-    fn run_quiet(&self, step: &str, message: &str, mut cmd: Command, cwd: &Path) -> Result<bool, String> {
+    fn run_quiet(&self, step: &str, message: &str, mut cmd: Command, cwd: &Path, temp: &Path) -> Result<bool, String> {
         if self.shared.cancel.load(Ordering::SeqCst) {
             return Ok(false);
         }
@@ -863,13 +871,19 @@ impl Runner<'_> {
             }
             std::thread::sleep(Duration::from_millis(150));
         };
-        if !matches!(status, Ok(Some(_))) {
+        let needs_kill = !matches!(status, Ok(Some(_)));
+        if needs_kill {
             kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
         self.shared.pid.store(0, Ordering::SeqCst);
-        if self.shared.cancel.load(Ordering::SeqCst) {
+        let cancelled = self.shared.cancel.load(Ordering::SeqCst);
+        // Pause may already have killed the child before try_wait saw it.
+        if needs_kill || cancelled {
+            let _ = fs::remove_file(temp);
+        }
+        if cancelled {
             return Ok(false);
         }
         match status? {
@@ -1393,7 +1407,12 @@ mod tests {
         assert!(shader_pack_ok(&p));                                          // play wrote it after the translation
         touch(&results, "a different translation", t0 + Duration::from_secs(180));
         assert!(!shader_pack_ok(&p));                                         // translated again since
+        let ini = crate::settings::game_ini(&p.game_dir);
+        fs::write(&ini, "[nvn]\nshader_pack = 0\n").unwrap();
+        assert!(shader_pack_ok(&p));                                          // disabled, stale pack
         fs::remove_file(&pack).unwrap();
+        assert!(shader_pack_ok(&p));                                          // disabled, no pack
+        fs::write(&ini, "[nvn]\nshader_pack = 1\n").unwrap();
         assert!(!shader_pack_ok(&p));
         fs::remove_dir_all(&root).unwrap();
     }
