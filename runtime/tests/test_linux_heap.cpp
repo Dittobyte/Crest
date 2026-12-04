@@ -90,7 +90,9 @@ NXTEST(section_is_sparse_and_shared) {
     REQUIRE(rss_touched >= 0);
     const long growth = rss_touched - rss_mapped;
     const long expected = static_cast<long>(kTouch >> 10);
-    CHECK_MSG(growth >= expected - kRssSlack && growth <= expected + kRssSlack,
+    // The point is that the 12 GiB section stays sparse. The upper bound allows twice the touched size: a GitHub ubuntu-24.04
+    // runner showed 84,720 KiB for these 64 MiB (other resident memory of the test process), a dense section would be gigabytes.
+    CHECK_MSG(growth >= expected - kRssSlack && growth <= 2 * expected,
               "touching 64 MiB grew RSS by " + std::to_string(growth) + " KiB");
     for (uint64_t off = 0; off < kTouch; off += static_cast<uint64_t>(page)) {
         const uint8_t value = view[off];
