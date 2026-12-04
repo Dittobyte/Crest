@@ -365,6 +365,9 @@ Crest builds on the projects below. Thank you.
   (GPL); libnx (ISC); LLVM libc++abi (Apache-2.0 with LLVM exceptions).
 - [Hookshot](https://github.com/NotRexed/Hookshot) (GPL-3.0) and SkyboundTotk: the RomFS mod folder layout and rules followed here, so
   mods work the same in both.
+- [Recompia](https://github.com/Dittobyte/Recompia) (GPL-3.0-or-later): the POSIX shim behind the native Linux build (`runtime/src/os`,
+  taken at `cc422cb3`; by mishap, featureJosh, Copexit, mikeydoom, BrendoAlmeida, drako, Exonot, Pedro and Piktrip), the SDL3 audio
+  sink and the crash reporter's Linux side it was modelled on, its copy of miniz (MIT), and the Linux port the plan follows.
 - [nup](https://github.com/a55uka/nup) by a55uka: the `.nup` package format the launcher can read.
 - [zbic](https://github.com/kinnay/zbic) by Yannik Marchand (GPLv2; installed by pip at setup, not included here): ZBIC decompression.
 - [dav1d](https://code.videolan.org/videolan/dav1d) (BSD-2-Clause), [libvpx](https://chromium.googlesource.com/webm/libvpx) (BSD-3-Clause),
