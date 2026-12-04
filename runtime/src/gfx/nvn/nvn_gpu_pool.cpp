@@ -1171,6 +1171,7 @@ void out_retire();
 void out_log();
 
 bool mirror_enabled() { return mirror_mode() != MirrorMode::Off; }
+bool mirror_copies_possible() { return mirror_enabled() && mirror_cap_bytes() > 0; }
 
 // [nvn] mirror_spare (default on): one full-size chunk of device-local memory is kept made ahead on a worker thread, so the render thread
 // takes it instead of allocating (a new 64 MiB chunk took it 20-50 ms, mostly waits in the driver's allocation path, at area arrivals,

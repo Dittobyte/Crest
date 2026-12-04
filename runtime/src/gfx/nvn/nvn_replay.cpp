@@ -1907,8 +1907,20 @@ uint64_t g_sh_uses = 0, g_sh_from_mirror = 0, g_sh_bytes_mirror = 0, g_sh_bytes_
 uint64_t g_sh_direct = 0, g_sh_direct_filled = 0, g_sh_bytes_fill = 0, g_sh_merged = 0, g_sh_flushes = 0;
 constexpr VkDeviceSize kShadowMax = 16ull << 20;
 
+// [nvn] compute_shadows: true (default), false, or auto. auto: off on an integrated GPU with no device-local pool copies (the default there,
+// nvn_mirror_cap.h). The compute bindings the shadows serve were then copied in from the pool and back out, with a full barrier before the copy-in,
+// one after it and one before the copy-out (about 290 dispatches and 885 full barriers a frame on the prologue map): on such a GPU the pool
+// is the same system memory the shadow would be, so the copies only add work. Measured on a Radeon 780M (Legion Go 2, native Linux).
 bool compute_shadows_on() {
-    static const bool on = nxrt::config_get_bool("nvn", "compute_shadows", true);
+    static const bool on = [] {
+        if (nxrt::config_get_str("nvn", "compute_shadows", "true") != "auto") return nxrt::config_get_bool("nvn", "compute_shadows", true);
+        const bool integrated = device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        const bool copies = mirror_copies_possible();
+        const bool shadows = !integrated || copies;
+        NXLOG_I("nvn.replay", "compute shadows %s ([nvn] compute_shadows = auto: %s GPU, %s)", shadows ? "on" : "off",
+                integrated ? "integrated" : "not an integrated", copies ? "pool copies possible" : "no pool copies");
+        return shadows;
+    }();
     return on;
 }
 bool compute_direct_on() {
