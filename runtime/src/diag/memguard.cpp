@@ -257,6 +257,15 @@ void guard_loop(Settings s) {
 
 }  // namespace
 
+// fefw-recomp #128 (metrist38): the host's physical RAM in use (all processes), for residency on an integrated GPU.
+int memguard_sysram_usage_percent() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms) || !ms.ullTotalPhys) return -1;
+    const uint64_t used = ms.ullTotalPhys > ms.ullAvailPhys ? ms.ullTotalPhys - ms.ullAvailPhys : 0;
+    return static_cast<int>(used * 100 / ms.ullTotalPhys);
+}
+
 uint64_t memguard_footprint() {
 #if defined(_WIN32)
     PROCESS_MEMORY_COUNTERS_EX pmc{};

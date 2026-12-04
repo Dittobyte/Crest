@@ -61,9 +61,19 @@ bool detect(std::string* why) {
 }  // namespace
 
 // Steam Deck LCD / OLED by product name. Lenovo's Legion Go models put SKU codes in the product name (83E1, 83N1, 83N6, ...) and
-// the model in the family: "Legion Go 8APU1" (Legion Go), "Legion Go S 8APU1" (Go S), "Legion Go 8AHP2" (Legion Go 2).
+// the model in the family: "Legion Go 8APU1" (Legion Go), "Legion Go S 8APU1" (Go S), "Legion Go 8AHP2" (Legion Go 2). ASUS ROG Ally /
+// Ally X: product "ROG Ally X RC72LA_RC72LA", family "ROG Ally" (from fefw-recomp #325, metrist38, via Obelisk #307).
 bool host_board_is_handheld(const std::string& product, const std::string& family) {
-    return product == "jupiter" || product == "galileo" || family.rfind("legion go", 0) == 0;
+    return product == "jupiter" || product == "galileo" || family.rfind("legion go", 0) == 0 || product.rfind("rog ally", 0) == 0 ||
+           family.rfind("rog ally", 0) == 0;
+}
+
+bool host_is_wine() {
+    static const bool wine = [] {
+        const HMODULE nt = GetModuleHandleA("ntdll.dll");
+        return nt && GetProcAddress(nt, "wine_get_version") != nullptr;
+    }();
+    return wine;
 }
 
 bool host_is_handheld() {
