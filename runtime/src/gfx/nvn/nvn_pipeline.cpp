@@ -151,9 +151,14 @@ void ensure_cache() {
     std::vector<char> data;
     if (!g_cache_path.empty()) {
         if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
+#if defined(_WIN32)
             _fseeki64(f, 0, SEEK_END);                                   // 64-bit: std::ftell is a long, 32 bits on Windows
             const int64_t len = _ftelli64(f);
             _fseeki64(f, 0, SEEK_SET);
+#else
+            const auto end = fseeko(f, 0, SEEK_END) == 0 ? ftello(f) : -1;
+            const int64_t len = end > 0 && fseeko(f, 0, SEEK_SET) == 0 ? end : 0;
+#endif
             if (len > 0) {
                 data.resize(static_cast<size_t>(len));
                 if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();

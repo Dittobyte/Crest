@@ -1,17 +1,21 @@
-Crest @VERSION@ (Linux x86_64, the game through Proton)
+Crest @VERSION@ (Linux x86_64)
 
 A static recompilation of Fire Emblem: Fortune's Weave for PC. This package contains no game code or data: you need your own
 decrypted dump of the game (update 131072), as a folder with exefs/ and romfs/ or as a .nup package.
 
-Crest.exe is a Windows program: the launcher builds it on this PC and starts it through Proton (Steam's own, else umu-run) or Wine.
+Open Crest-launcher.AppImage. In Settings > Launcher, choose Runner > Native (no Proton) and save. Use Set up, then Play.
+Automatic keeps using Proton or Wine. Run Set up for each target whose build is missing or out of date before using the matching
+Steam shortcut. Windows code mods (exefs/*.dll), vendor upscalers and frame generation do not work in native mode.
+If you set a custom save folder using a Wine drive path, set it to the equivalent Linux path before native play.
 
-1. Run Crest-launcher.AppImage (chmod +x it if your file manager did not keep the bit) and pick your dump (Setup page).
-2. Press Set up. It checks your dump, recompiles the game code into Crest.exe and translates the shaders, with the tools in
-   tools/. Nothing else needs to be installed for that. The first run takes a while; you can pause and continue later.
-3. Press Play. This needs Steam with a Proton installed, umu-launcher (umu-run) or Wine; Settings > Runner sets another command.
-   Or press Add to Steam on the Play page: Steam then runs Crest.exe with Proton, also in the Steam Deck's Game Mode.
+Manual native build: from this folder, run the following command with the path to your decrypted ExeFS.
 
-Updating: the launcher's About page installs a new release (or extract the new package over this folder). Then press Set up again
-in the launcher if it asks (Desktop Mode on a Steam Deck) before playing from Steam. Your saves are kept (save/).
+    tools/python/bin/python3 -I tools/build/fefw_build.py --target linux --exefs /path/to/exefs --game . --jobs 4
+
+Before running Crest, translate your dump's shaders and set [nvn] shader_cache to the SPIR-V folder as described in the repository's docs/BUILDING.md.
+Run ./Crest --exefs exefs --romfs /path/to/romfs from this folder, with the path to your decrypted RomFS.
+To build Crest.exe for an external Proton or Wine runner, omit --target linux from the build command above.
+
+Updating: extract the new package over this folder and rerun the same build command. Your saves are kept (save/).
 
 Licences: LICENSE.txt, LEGAL.txt and licenses/.

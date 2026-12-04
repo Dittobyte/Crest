@@ -2,6 +2,7 @@
 # astc2bc7 built from source without the ISPC compiler: src/a2b.cpp with bc7e translated to C++ (src/bc7e_cpp.cpp, from
 # scripts/port_bc7e.py; compiled for baseline x86-64 and for AVX2 + FMA, picked by CPUID in src/bc7e_cpp_dispatch.cpp) and ARM astcenc's
 # decoder compiled in (baseline SSE2, no DLLs). Needs third_party/astc-encoder (scripts/fetch_third_party.ps1).
+# On Linux fetch the same sources with scripts/fetch_third_party.sh.
 #   include(<tools/textures>/cmake/a2b_cpp.cmake)
 #   a2b_add_cpp_library(<target>)     static library; links like astc2bc7.lib (include/astc2bc7.h)
 set(A2B_TEXTURES_DIR "${CMAKE_CURRENT_LIST_DIR}/.." CACHE INTERNAL "")
@@ -30,6 +31,10 @@ function(a2b_add_cpp_library name)
     add_library(${name} STATIC "${tex}/src/a2b.cpp" "${tex}/src/bc7e_cpp.cpp" "${tex}/src/bc7e_cpp_dispatch.cpp" ${astc_sources}
                 $<TARGET_OBJECTS:${name}_bc7e_avx2>)
     target_include_directories(${name} PUBLIC "${tex}/include" PRIVATE "${tex}/src" "${astc}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(Threads REQUIRED)
+        target_link_libraries(${name} PRIVATE Threads::Threads)
+    endif()
     target_compile_definitions(${name} PRIVATE A2B_BC7E_CPP A2B_ASTC_STATIC A2B_ASTC_STATIC_ISA="sse2" BC7E_CPP_HAVE_AVX2 _CRT_SECURE_NO_WARNINGS
                                ASTCENC_DECOMPRESS_ONLY ASTCENC_NEON=0 ASTCENC_SVE=0 ASTCENC_SSE=20 ASTCENC_AVX=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0
                                ASTCENC_X86_GATHERS=0)

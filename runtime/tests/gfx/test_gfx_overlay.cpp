@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The ImGui overlay: toggle key through the input queue, which events it consumes, relative mouse released while it is shown and
 // restored when hidden, extra panels, the configured toggle key.
+#if !defined(_WIN32)
+#include "test_platform.h"
+#endif
+
 #include <SDL3/SDL.h>
 
 #include "gfx_test_util.h"
@@ -203,10 +207,18 @@ NXTEST(extra_panels_run_only_while_the_overlay_is_visible) {
 }
 
 NXTEST(configured_toggle_key) {
+#if defined(_WIN32)
     _putenv_s("NXRT_GFX_OVERLAY_KEY", "F9");
+#else
+    NXTEST_SETENV("NXRT_GFX_OVERLAY_KEY", "F9");
+#endif
     Rig rig;
     const bool ok = rig.make(false);
+#if defined(_WIN32)
     _putenv_s("NXRT_GFX_OVERLAY_KEY", "");
+#else
+    NXTEST_SETENV("NXRT_GFX_OVERLAY_KEY", "");
+#endif
     REQUIRE(ok);
     Overlay& o = *rig.overlay;
     CHECK_EQ(o.toggle_scancode(), static_cast<int>(SDL_SCANCODE_F9));

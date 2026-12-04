@@ -221,7 +221,17 @@ void ensure_hosts(State& s) {
     s.utc_rule.assign(tz::kRuleSize, 0);
     tz::make_utc_rule(s.utc_rule.data());
     std::string name;
+#if defined(_WIN32)
     tz::make_host_rule(s.host_rule.data(), &name);
+#else
+    // Linux: the host zone from the tz database (TZ, else /etc/localtime), as Windows and Proton give the host zone.
+    if (!tz::make_host_rule(s.host_rule.data(), &name)) {
+        static std::once_flag logged;
+        std::call_once(logged, [] {
+            NXLOG_W("time", "Linux host time zone could not be loaded as a guest TZif rule, using UTC");
+        });
+    }
+#endif
     s.host_name = name.empty() ? std::string("UTC") : name;
     s.hosts_ready = true;
 }

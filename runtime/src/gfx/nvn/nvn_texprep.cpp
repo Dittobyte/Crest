@@ -3,6 +3,9 @@
 #include "nvn_texprep.h"
 
 #include <windows.h>
+#if !defined(_WIN32)
+#include "nxrt/fault_guard.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -122,16 +125,23 @@ std::chrono::steady_clock::duration wait_cap() {
 }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out, bool& crashed) {
+#if defined(_WIN32)
     __try {
         return prepare_texture(t, caps, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         crashed = true;
         return false;
     }
+#else
+    bool ready = false;
+    if (!fault_guarded([&] { ready = prepare_texture(t, caps, out); })) crashed = true;
+    return ready;
+#endif
 }
 
 // Reads the storage under SEH: a page the game unmapped must not take the process down.
 bool hash_guarded(const Texture& t, uint64_t& h) {
+#if defined(_WIN32)
     __try {
         if (t.mem) {
             h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
@@ -141,6 +151,17 @@ bool hash_guarded(const Texture& t, uint64_t& h) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    bool ready = false;
+    return fault_guarded([&] {
+        if (t.mem) {
+            h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
+            ready = true;
+        } else {
+            ready = texture_hash_virtual(t, h);
+        }
+    }) && ready;
+#endif
 }
 
 uint64_t now_ns() { return ft::now_ns(); }

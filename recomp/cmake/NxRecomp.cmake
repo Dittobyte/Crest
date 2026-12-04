@@ -19,15 +19,23 @@
 # expects the runtime to provide the functions ctx.h declares as runtime-provided. Public include directories: recomp/include
 # (nxrecomp/ctx.h) and the generated folder (funcs.h).
 #
-# Flags: clang-cl, C++20, no exceptions/RTTI, -fno-strict-aliasing and -ffp-contract=off (smo-recomp's: lifted FP must not be
+# Flags: clang-cl or Linux clang, C++20, no exceptions/RTTI, -fno-strict-aliasing and -ffp-contract=off (smo-recomp's: lifted FP must not be
 # fused or reordered), -mcx16 (128-bit exclusives are cmpxchg16b). Functions longer than the game config's optnone_insns are
 # emitted with NX_OPTNONE by the lifter itself (bounded compile time); cmake/nx_cc_launcher.py adds the time-limit fallback.
 
 set(NXRECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." CACHE PATH "recomp/ folder")
-set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
-# /O2 by default (risk R17): upstream measured the culler threads at 29-49 % of a core with /O1 and 3-4 % with /O2; the release build
-# (fefw_build.py, zig) already compiles at -O2. An existing build folder keeps its cached value: pass -DNX_OPT=/O2 or delete CMakeCache.txt.
-set(NX_OPT "/O2" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax)")
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+  set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/bin/python" CACHE FILEPATH "Python with the nxrecomp requirements")
+else()
+  set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
+endif()
+# /O2 (clang-cl) or -O2 (Linux clang) by default. Upstream measured the culler threads at 29-49 % of a core with /O1 and
+# 3-4 % with /O2 (risk R17). The release build (fefw_build.py, zig) already compiles at -O2. Existing builds keep the cache value.
+if(NOT MSVC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(NX_OPT "-O2" CACHE STRING "optimisation flag of the lifted code (Clang syntax)")
+else()
+  set(NX_OPT "/O2" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax)")
+endif()
 set(NX_EXTRA_FLAGS "" CACHE STRING "more compile flags of the lifted code, space-separated (a profile-guided build: -fprofile-instr-generate, then -fprofile-instr-use=<file>)")
 option(NX_USE_LAUNCHER "wrap lifted-code compiles in cmake/nx_cc_launcher.py (time-limit fallback to optnone / -O0)" OFF)
 
@@ -108,6 +116,18 @@ function(nxrecomp_add_module target)
     target_compile_options(${target} PRIVATE ${NX_OPT} /w /EHs-c- /GR- /GS- -fno-strict-aliasing /clang:-ffp-contract=off -fno-math-errno -mcx16)
     # the context is noescape at every call (include/nxrecomp/ctx.h NX_NOESC); LLVM must follow its thousands of uses to use that
     target_compile_options(${target} PRIVATE -DNX_NOESCAPE_CTX "SHELL:-mllvm -capture-tracking-max-uses-to-explore=100000")
+    separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
+    target_compile_options(${target} PRIVATE ${extra_flags})
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # After Recompia (Dittobyte/Recompia, recomp/nxrecomp/compile_flags.py at cc422cb3)
+    # Keep the lifted code's aliasing, FP and x86-64 atomic semantics with the native clang driver.
+    # PIE: the lifted code is linked into the executable (the runtime may be a shared library, L9), so position-independent
+    # executable code suffices and keeps direct access to its own globals (-fPIC would route them through the GOT).
+    target_compile_options(${target} PRIVATE ${NX_OPT} -w -fno-exceptions -fno-rtti -fno-stack-protector
+                           -fno-strict-aliasing -ffp-contract=off -fno-math-errno -mcx16 -fPIE)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      target_compile_options(${target} PRIVATE -DNX_NOESCAPE_CTX "SHELL:-mllvm -capture-tracking-max-uses-to-explore=100000")
+    endif()
     separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
     target_compile_options(${target} PRIVATE ${extra_flags})
   else()

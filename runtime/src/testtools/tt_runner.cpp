@@ -136,7 +136,11 @@ bool Runner::write_live_status(uint64_t k, const GameState& s, bool valid, const
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         f << b;
     }
+#if defined(_WIN32)
     return MoveFileExA(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;       // fails while a reader has the old file open: the caller retries
+#else
+    return std::rename(tmp.c_str(), fin.c_str()) == 0;
+#endif
 }
 
 bool Runner::poll_live(uint64_t k, const GameState& s, bool valid) {

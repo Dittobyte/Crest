@@ -6,17 +6,26 @@
 
 #include "nxrt/log.h"
 
+#if defined(_WIN32)
 // The profile runtime's entry point. A build without the profile runtime resolves the name to the stub below (MSVC / lld-link /alternatename),
 // so normal builds need nothing and link as before. (One stub for the whole process: a second /alternatename for the name would conflict.)
 extern "C" int __llvm_profile_write_file(void);
 extern "C" int nxrt_no_profile_write(void) { return -1; }
 #pragma comment(linker, "/alternatename:__llvm_profile_write_file=nxrt_no_profile_write")
+#else
+// On ELF the address of an unresolved weak symbol is null.
+extern "C" __attribute__((weak)) int __llvm_profile_write_file(void);
+#endif
 
 namespace nxrt {
 
 bool profile_runtime_linked() {
+#if defined(_WIN32)
     int (*volatile write_profile)(void) = &__llvm_profile_write_file;   // volatile: the comparison is made at run time, not folded
     return write_profile != &nxrt_no_profile_write;
+#else
+    return &__llvm_profile_write_file != nullptr;
+#endif
 }
 
 void profile_flush() {

@@ -33,7 +33,13 @@ std::string smbios(const char* value, const char* dmi_file) {
     DWORD n = sizeof buf;
     if (RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", value, RRF_RT_REG_SZ, nullptr, buf, &n) == ERROR_SUCCESS)
         return lower_trimmed(buf);
+#if defined(_WIN32)
     std::ifstream f(std::string("Z:\\sys\\class\\dmi\\id\\") + dmi_file);
+#else
+    // Native Linux: the registry answers ERROR_FILE_NOT_FOUND, and the DMI files that Proton reaches through Z: are read directly,
+    // so a Steam Deck gets the same handheld defaults as under Proton.
+    std::ifstream f(std::string("/sys/class/dmi/id/") + dmi_file);
+#endif
     std::string s;
     if (f && std::getline(f, s)) return lower_trimmed(s);
     return {};

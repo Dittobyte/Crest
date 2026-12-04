@@ -146,6 +146,7 @@ are tuned; change them only if you know what you're testing.
 | `untile_import` | `false` | `true` would import a whole 64 MiB chunk on the render thread for a GPU untile (16 to 90 ms) | Leave it |
 | `pool_mirror` | `on` | GPU copies of memory pools that draws read (launcher / F1 "Faster GPU memory") | `off` only to troubleshoot |
 | `[memory] freeze_table` | `true` | Finds the pages to protect during a memory import from the heap's page table (the old way caused 140 to 500 ms hitches) | Leave it |
+| `[memory] linux_guard_rss_swap` | `false` | Linux only: counts resident memory plus swap against the memory guard limit, without subtracting video memory | Leave it off unless testing the Linux memory guard |
 
 ## Shaders (`[nvn]`)
 

@@ -3,7 +3,19 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
+if(WIN32)
 set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned third-party sources are downloaded to")
+else()
+    # After Recompia (Dittobyte/Recompia, runtime/cmake/gfx_deps.cmake at cc422cb3).
+    if(NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
+        set(_nxrt_default_deps "$ENV{XDG_CACHE_HOME}/nxrt/deps")
+    else()
+        set(_nxrt_default_deps "$ENV{HOME}/.cache/nxrt/deps")
+    endif()
+    set(NXRT_DEPS_DIR "${_nxrt_default_deps}" CACHE PATH "Where the pinned third-party sources are downloaded to")
+    # Vulkan-Headers and volk have identically named archives but different hashes.
+    set(_nxrt_vulkan_headers_dir "${NXRT_DEPS_DIR}/vulkan-headers")
+endif()
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
@@ -13,11 +25,19 @@ FetchContent_Declare(sdl3
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
     URL_HASH SHA256=9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3)
 # Vulkan-Headers vulkan-sdk-1.4.363.0 (Apache-2.0 OR MIT)
+if(WIN32)
 FetchContent_Declare(vulkan_headers
     URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
     URL_HASH SHA256=f4be95220ff0ee0b1c620301ff4fe9ae48592d71f4c30f2d5c571351a153ae81
     SOURCE_SUBDIR none)
+else()
+    FetchContent_Declare(vulkan_headers
+        URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
+        DOWNLOAD_DIR "${_nxrt_vulkan_headers_dir}"
+        URL_HASH SHA256=f4be95220ff0ee0b1c620301ff4fe9ae48592d71f4c30f2d5c571351a153ae81
+        SOURCE_SUBDIR none)
+endif()
 # volk vulkan-sdk-1.4.363.0 (MIT)
 FetchContent_Declare(volk
     URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
@@ -75,7 +95,12 @@ endif()
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
 add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")
 target_include_directories(nxrt_volk SYSTEM PUBLIC "${volk_SOURCE_DIR}" "${vulkan_headers_SOURCE_DIR}/include")
+if(WIN32)
 target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES VK_USE_PLATFORM_WIN32_KHR)
+else()
+    # SDL loads the window-system entry points itself. Keep Xlib macros out of the Vulkan headers used by NVN.
+    target_compile_definitions(nxrt_volk PUBLIC VK_NO_PROTOTYPES)
+endif()
 set_target_properties(nxrt_volk PROPERTIES C_STANDARD 11)
 
 # VMA is header only; one translation unit in src/gfx defines VMA_IMPLEMENTATION.

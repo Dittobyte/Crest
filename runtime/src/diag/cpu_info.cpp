@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The host processor: what it is and how busy the game keeps it (nxrt/cpu_info.h). For the F1 menu's Debug page and one log line at start.
+#if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
 #include <intrin.h>
+#else
+#include "nx_os_crest.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +24,7 @@
 namespace nxrt::cpu {
 namespace {
 
+#if defined(_WIN32)
 uint64_t ft64(const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; }
 uint64_t now_100ns() {
     FILETIME f;
@@ -130,9 +135,16 @@ Static read_static() {
     if (GlobalMemoryStatusEx(&ms)) s.ram_total = ms.ullTotalPhys;
     return s;
 }
+#else
+Static read_static() { return nx_os_cpu_info(); }
+#endif
 
 std::mutex g_mu;
+#if defined(_WIN32)
 uint64_t g_wall = 0, g_proc = 0, g_sys_idle = 0, g_sys_busy = 0;   // the previous sample (100 ns units)
+#else
+uint64_t g_wall = 0, g_proc = 0, g_sys_idle = 0, g_sys_busy = 0;   // wall/process ns, system ticks
+#endif
 uint64_t g_thread_wall = 0;
 std::unordered_map<uint32_t, uint64_t> g_thread_prev;              // host tid -> kernel + user time at the previous call
 std::atomic<const char*> g_game_build{nullptr};
@@ -175,6 +187,7 @@ std::string summary_line() {
     return buf;
 }
 
+#if defined(_WIN32)
 // The Windows power plan and power mode (FR7, as Fritchii logs them): "Power saver", a battery saver mode or a battery that is not charging
 // lowers the processor's clocks, a common cause of low frame rates in player logs. powrprof.dll is loaded here, not linked.
 std::string power_line() {
@@ -233,7 +246,11 @@ std::string power_line() {
     }
     return out.empty() ? std::string("power plan unknown") : out;
 }
+#else
+std::string power_line() { return nx_os_cpu_power(); }
+#endif
 
+#if defined(_WIN32)
 Load sample() {
     Load l;
     const uint64_t wall = now_100ns();
@@ -269,19 +286,58 @@ Load sample() {
     g_wall = wall, g_proc = proc, g_sys_idle = idle, g_sys_busy = busy;
     return l;
 }
+#else
+Load sample() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    Load l;
+    const uint64_t wall = nx_os_cpu_wall_ns();
+    uint64_t proc = 0, idle = 0, total = 0;
+    if (nx_os_cpu_times(proc, idle, total)) {
+        if (g_wall && wall > g_wall && proc >= g_proc && total > g_sys_busy && idle >= g_sys_idle) {
+            const int n = std::max(1, info().logical);
+            l.process_threads = static_cast<double>(proc - g_proc) / static_cast<double>(wall - g_wall);
+            l.process_pct = 100.0 * l.process_threads / n;
+            l.system_pct = std::clamp(100.0 * (1.0 - static_cast<double>(idle - g_sys_idle) / (total - g_sys_busy)), 0.0, 100.0);
+            l.valid = true;
+        }
+        g_wall = wall, g_proc = proc, g_sys_idle = idle, g_sys_busy = total;
+    } else {
+        g_wall = 0;
+    }
+    NxOsProcessMemory process;
+    if (nx_os_process_memory(process)) {
+        l.working_set = process.rss;
+        l.committed = process.footprint();  // the Linux footprint proxy
+    }
+    NxOsSystemMemory system;
+    if (nx_os_system_memory(system)) l.ram_avail = system.available;
+    l.handles = nx_os_process_fd_count();
+    return l;
+}
+#endif
 
 std::vector<ThreadLoad> thread_loads(size_t max) {
     std::vector<ThreadLoad> out;
     std::vector<ThreadRecord> recs = diag_threads_dup();
+#if defined(_WIN32)
     const uint64_t wall = now_100ns();
     std::lock_guard<std::mutex> lk(g_mu);
+#else
+    std::lock_guard<std::mutex> lk(g_mu);
+    const uint64_t wall = nx_os_cpu_wall_ns();
+#endif
     const double dw = g_thread_wall && wall > g_thread_wall ? static_cast<double>(wall - g_thread_wall) : 0.0;
     std::unordered_map<uint32_t, uint64_t> next;
     for (const ThreadRecord& r : recs) {
+#if defined(_WIN32)
         if (!r.host_handle) continue;
         FILETIME c, e, k, u;
         if (!GetThreadTimes(static_cast<HANDLE>(r.host_handle), &c, &e, &k, &u)) continue;
         const uint64_t t = ft64(k) + ft64(u);
+#else
+        uint64_t t = 0;
+        if (!nx_os_thread_cpu_ns(r.host_handle, t)) continue;
+#endif
         next[r.host_tid] = t;
         const auto it = g_thread_prev.find(r.host_tid);
         if (dw <= 0 || it == g_thread_prev.end() || t < it->second) continue;
@@ -289,8 +345,10 @@ std::vector<ThreadLoad> thread_loads(size_t max) {
         tl.name = r.name.empty() ? "(unnamed)" : r.name;
         tl.tid = r.host_tid;
         tl.pct = 100.0 * static_cast<double>(t - it->second) / dw;
+#if defined(_WIN32)
         PROCESSOR_NUMBER pn{};
         if (GetThreadIdealProcessorEx(static_cast<HANDLE>(r.host_handle), &pn)) tl.ideal = pn.Group * 64 + pn.Number;
+#endif
         out.push_back(std::move(tl));
     }
     g_thread_prev.swap(next);

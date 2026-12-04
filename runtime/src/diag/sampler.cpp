@@ -15,6 +15,7 @@
 // each slow frame of the log has its own stacks. Nothing is suspended while frames come in time. sample_hz defaults to 500 then, frames of
 // modules without a linker map are written with their exact offset (fefw_rt.dll: resolve against its map) and lifted game code as
 // f_<guest address> of the function. `hitch_report.py`'s companion `prof_hitch.py` (tools/perf) prints the top frames per slow frame.
+#if defined(_WIN32)
 #include <windows.h>
 
 #include <algorithm>
@@ -284,3 +285,28 @@ void prof_sampler_stop() {
 }
 
 }  // namespace nxrt
+#else
+#include <mutex>
+
+#include "nxrt/config.h"
+#include "nxrt/log.h"
+
+namespace nxrt {
+
+void prof_sampler_label(const char*) {}
+
+void prof_sampler_start() {
+    const double hitch_ms = config_get_double("prof", "hitch_ms", 0.0);
+    const double hz = config_get_double("prof", "sample_hz", hitch_ms > 0 ? 500.0 : 0.0);
+    if (!(hz > 0)) return;
+    // The shim can suspend threads, but pc/sp/fp cannot unwind optimized stacks that omit frame pointers.
+    static std::once_flag once;
+    std::call_once(once, [] {
+        NXLOG_W("prof", "sampling profiler is not available on Linux until cross-thread unwinding (L11); use perf");
+    });
+}
+
+void prof_sampler_stop() {}
+
+}  // namespace nxrt
+#endif

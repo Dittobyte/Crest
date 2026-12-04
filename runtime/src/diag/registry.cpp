@@ -7,6 +7,10 @@
 #include <vector>
 
 #include "nxrt/diag.h"
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#include "nxrt/config.h"
+#endif
 
 namespace nxrt {
 namespace {
@@ -24,6 +28,11 @@ size_t g_files_next = 0, g_files_count = 0;
 }  // namespace
 
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
+#if !defined(_WIN32)
+    // Render, record and decoder workers can start from an already pinned guest thread.
+    // Linux inherits that pin. Restore the process-wide set before any explicit host placement.
+    if (!guest_tid && config_get_bool("sched", "linux_affinity", false)) nx_os_sched_reset_inherited_affinity();
+#endif
     HANDLE real = nullptr;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real,
                     THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);

@@ -18,6 +18,11 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <algorithm>
+#include <sys/mman.h>
+#endif
+
 #include "nxrt/hipc.h"
 #include "nxrt/ipc.h"
 #include "nxrt/kernel.h"
@@ -32,6 +37,75 @@ namespace nxsvc {
 
 constexpr uint32_t kSfci = 0x49434653u;
 constexpr uint32_t kSfco = 0x4F434653u;
+
+#if !defined(_WIN32)
+// Native stack and heap addresses may not fit in HIPC's 39-bit fields. Stage only high fixture
+// buffers for the synchronous call. Keep guest addresses unchanged, including deliberately bad ones.
+class LowHipcBuffers {
+public:
+    LowHipcBuffers() = default;
+    LowHipcBuffers(const LowHipcBuffers&) = delete;
+    LowHipcBuffers& operator=(const LowHipcBuffers&) = delete;
+    ~LowHipcBuffers() {
+        for (const auto& m : mappings_) ::munmap(m.addr, m.size);
+    }
+
+    bool stage(nxrt::hipc::Message& m) {
+        const auto add = [this](auto& list, bool write) {
+            for (auto& d : list)
+                if (d.addr >= (1ull << 39)) buffers_.push_back({&d.addr, d.addr, d.size, write});
+        };
+        add(m.send, false);
+        add(m.ptrs, false);
+        add(m.recv, true);
+        add(m.exch, true);
+        add(m.recv_list, true);   // C fits in 48 bits but may alias one of the staged buffers.
+        std::sort(buffers_.begin(), buffers_.end(), [](const Buffer& a, const Buffer& b) { return a.host < b.host; });
+        mappings_.reserve(buffers_.size());
+
+        // Give overlapping descriptors the same backing bytes. Preserve page offsets for alignment.
+        for (size_t i = 0; i < buffers_.size();) {
+            const uint64_t base = buffers_[i].host & ~(nxrt::mem::kPage - 1);
+            uint64_t end = buffers_[i].end();
+            size_t j = i + 1;
+            while (j < buffers_.size() && buffers_[j].host < end) {
+                end = std::max(end, buffers_[j].end());
+                ++j;
+            }
+            const size_t size = end - base;
+            void* p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+            if (p == MAP_FAILED) return false;
+            mappings_.push_back({p, size});
+            for (; i < j; ++i) {
+                const auto& b = buffers_[i];
+                *b.addr = reinterpret_cast<uint64_t>(p) + (b.host - base);
+                // Seed outputs too so untouched bytes survive a short write or a rejected request.
+                if (b.size) std::memcpy(reinterpret_cast<void*>(*b.addr), reinterpret_cast<const void*>(b.host), b.size);
+            }
+        }
+        return true;
+    }
+
+    void copy_back() const {
+        for (const auto& b : buffers_)
+            if (b.write && b.size) std::memcpy(reinterpret_cast<void*>(b.host), reinterpret_cast<const void*>(*b.addr), b.size);
+    }
+
+private:
+    struct Buffer {
+        uint64_t* addr;
+        uint64_t host, size;
+        bool write;
+        uint64_t end() const { return host + std::max(size, uint64_t{1}); }
+    };
+    struct Mapping {
+        void* addr;
+        size_t size;
+    };
+    std::vector<Buffer> buffers_;
+    std::vector<Mapping> mappings_;
+};
+#endif
 
 // Request arguments: raw data in order, plus handles and buffers.
 struct Args {
@@ -158,12 +232,22 @@ public:
         m.ptrs = args.x;
         m.recv_list = args.c;
         m.recv_list_flags = args.recv_flags;
+#if !defined(_WIN32)
+        LowHipcBuffers low;
+        if (!low.stage(m)) {
+            nxtest::fail(__FILE__, __LINE__, "mmap", "cannot stage HIPC test buffers below 39 bits");
+            return rep;
+        }
+#endif
         std::string err;
         if (hipc::build(m, mb.p, 0x100 / 4, &err) == 0) {
             nxtest::fail(__FILE__, __LINE__, "hipc::build", err);
             return rep;
         }
         rep.svc_rc = ipc::send_sync_request(nullptr, h_, reinterpret_cast<uint64_t>(mb.p), 0x100);
+#if !defined(_WIN32)
+        low.copy_back();
+#endif
         if (rep.svc_rc != 0) return rep;
         hipc::Message r;
         if (!hipc::parse(mb.p, 0x100 / 4, r, &err)) {

@@ -19,6 +19,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "../os/nx_os_crest.h"
 
 // The flat table of the main module's functions, under C names: one entry per 4-byte guest slot of [kMainBase, kMainBase +
 // kFlatSpan), the function as an offset from nx_fn_flat_host (0: not a registered function). Generated code built with a cxx.h that
@@ -72,12 +73,17 @@ void flat_put(uint64_t guest_addr, GuestFn fn) {   // under g_write
     if (!nx_fn_flat) {
         void* p = VirtualAlloc(nullptr, kFlatSpan, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!p) return;
-        nx_fn_flat_host = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        nx_fn_flat_host = nx_os_image_base();
         nx_fn_flat = static_cast<uint32_t*>(p);
         __atomic_store_n(&nx_fn_flat_n, kFlatSpan / 4, __ATOMIC_RELEASE);
     }
     const uint64_t i = flat_index(guest_addr);
     if (i >= nx_fn_flat_n) return;
+#if !defined(_WIN32)
+    // Lifted code is linked into the executable. The fast path needs each function above the image base and within 4 GiB.
+    // If the loader did not report a base, leave the entry empty and use call_indirect.
+    if (!nx_fn_flat_host) return;
+#endif
     // a function outside the image (none today) stays out of the table: its callers take call_indirect
     const uintptr_t h = reinterpret_cast<uintptr_t>(fn);
     const uint32_t off = h > nx_fn_flat_host && h - nx_fn_flat_host <= UINT32_MAX ? uint32_t(h - nx_fn_flat_host) : 0;

@@ -33,6 +33,10 @@ struct BackendDesc {
 bool install_backend(const BackendDesc& desc);   // idempotent per process: a second call with another device fails
 void shutdown_backend();                         // waits for the GPU, destroys every Vulkan object of the back end
 bool backend_installed();
+#if !defined(_WIN32)
+// For [boot] gfx = none: keep guest-visible NVN state without a Vulkan device or a render thread.
+void install_cpu_frontend();
+#endif
 // Writes the on-disk caches (the pipeline cache) now. For the paths that end the process without shutting the back end down (window closed).
 void backend_flush_caches();
 // Shows the game's last frame again (with the overlay on top) when the game has not presented for 50 ms and no present is queued. For while

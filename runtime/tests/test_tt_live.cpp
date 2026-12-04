@@ -59,20 +59,35 @@ struct LiveRun {
     std::thread th;
     explicit LiveRun(const char* name, const std::string& script_text) {
         CreateDirectoryA("tt_test_out", nullptr);
+#if defined(_WIN32)
         out = std::string("tt_test_out\\") + name;
         CreateDirectoryA(out.c_str(), nullptr);
         live = out + "\\live.nxs";
+#else
+        out = std::string("tt_test_out/") + name;
+        CreateDirectoryA(out.c_str(), nullptr);
+        live = out + "/live.nxs";
+        const std::string script = out + "/script.nxs";
+#endif
         status = live + ".status";
         DeleteFileA(status.c_str());
         spit(live, "");
+#if defined(_WIN32)
         spit(out + "\\script.nxs", script_text);
+#else
+        spit(script, script_text);
+#endif
         nxrt::config_clear();
         reset_for_tests();
         set_exit_handler(on_exit_code);
         g_exit_seen = -999;
         nxrt::config_set("test", "out", out.c_str());
         nxrt::config_set("test", "frame_source", "manual");
+#if defined(_WIN32)
         nxrt::config_set("test", "script", (out + "\\script.nxs").c_str());
+#else
+        nxrt::config_set("test", "script", script.c_str());
+#endif
         nxrt::config_set("test", "live", live.c_str());
         init();
         th = std::thread([] {
@@ -105,7 +120,11 @@ NXTEST(lines_appended_while_idle_run_and_end_the_run) {
     spit(r.live, "@end\n", true);
     r.join();
     CHECK_EQ(g_exit_seen, 0);
+#if defined(_WIN32)
     CHECK(slurp(r.out + "\\result.json").find("\"verdict\":\"pass\"") != std::string::npos);
+#else
+    CHECK(slurp(r.out + "/result.json").find("\"verdict\":\"pass\"") != std::string::npos);
+#endif
 }
 
 NXTEST(a_line_that_does_not_parse_is_skipped_and_the_run_goes_on) {

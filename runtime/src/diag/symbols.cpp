@@ -4,6 +4,7 @@
 // to the nearest preceding symbol. Only the main exe has a table; other modules are reported by name and offset.
 #include "nxrt/symbols.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <dbghelp.h>
 
@@ -356,6 +357,49 @@ SymbolInfo symbols_lookup(uint64_t host_addr) {
     return info;
 }
 
+#else
+#include "nx_os_crest.h"
+#include "nxrt/log.h"
+
+#include <cstdio>
+#include <mutex>
+
+namespace nxrt {
+namespace {
+
+constexpr size_t kMaxDescribeName = 120;
+
+void map_unavailable() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        NXLOG_W("symbols", "MSVC linker maps are not available on Linux; the native symbolizer uses ELF");
+    });
+}
+
+std::string hex64(uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
+}  // namespace
+
+size_t symbols_load_map(const char* map_path) {
+    if (!map_path) return nx_os_symbols_load();
+    map_unavailable();
+    return 0;
+}
+
+size_t symbols_load_map_text(const std::string&) {
+    map_unavailable();
+    return 0;
+}
+
+std::string symbols_map_path() { return nx_os_symbols_path(); }
+size_t symbols_count() { return nx_os_symbols_count(); }
+SymbolInfo symbols_lookup(uint64_t host_addr) { return nx_os_symbols_lookup(host_addr); }
+
+#endif
 std::string symbols_describe(uint64_t host_addr) {
     SymbolInfo s = symbols_lookup(host_addr);
     if (s.module == "?") return "0x" + hex64(host_addr);

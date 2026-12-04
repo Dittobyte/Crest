@@ -28,6 +28,11 @@
 #include "nxrt/svc.h"
 #include "test_framework.h"
 
+#if !defined(_WIN32)
+#include <condition_variable>
+#include <mutex>
+#endif
+
 NXTEST_GROUP(kernel_sync)
 
 namespace ks = nxrt::kernel;
@@ -54,10 +59,31 @@ bool slept_at_least(double ms_elapsed, double want_ms) { return ms_elapsed >= wa
 
 // Joins host threads, but no longer than 20 s overall. A deadlock ends the whole run with exit code 3 instead of hanging CTest.
 void join_host(const char* test, std::vector<std::thread>& ts) {
+#if defined(_WIN32)
     std::vector<HANDLE> hs;
     for (auto& t : ts) hs.push_back(static_cast<HANDLE>(t.native_handle()));
     if (!hs.empty() && WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), TRUE, 20000) == WAIT_TIMEOUT) watchdog_abort(test);
+#else
+    // pthread_t cannot be waited on through the shim. Bound the group of ordinary joins with a watchdog.
+    if (ts.empty()) return;
+    std::mutex mutex;
+    std::condition_variable done_cv;
+    bool done = false;
+    const auto deadline = Clock::now() + std::chrono::seconds(20);
+    std::thread watchdog([&] {
+        std::unique_lock lock(mutex);
+        if (!done_cv.wait_until(lock, deadline, [&] { return done; })) watchdog_abort(test);
+    });
+#endif
     for (auto& t : ts) t.join();
+#if !defined(_WIN32)
+    {
+        std::lock_guard lock(mutex);
+        done = true;
+    }
+    done_cv.notify_one();
+    watchdog.join();
+#endif
 }
 
 void join_guest(const char* test, uint32_t handle) {
@@ -1040,6 +1066,8 @@ NXTEST(exclusion_twice_after_reset) {
     end();
 }
 
+#if defined(_WIN32)
+// L6 supplies the Linux affinity and priority model needed by this Windows job-object contention test.
 // ---- 25: hand-overs keep their pace while other processes burn CPU on the same processors ----------------------------------------
 // Regression test for docs/debug/180.md. Child processes of normal priority spin on exactly the host processors the console core
 // model gives the guest threads (two per processor), then the two hand-over heavy workloads run: the condvar ping-pong and the
@@ -1139,3 +1167,4 @@ NXTEST(handoffs_survive_cpu_contention) {
     hogs.stop();
     end();
 }
+#endif

@@ -17,6 +17,9 @@
 #include "nvn_spirv_patch.h"
 #include "test_framework.h"
 #include "project_root.h"
+#if !defined(_WIN32)
+#include "spirv_test_tool.h"
+#endif
 NXTEST_GROUP(gfx_nvn_spirv_patch)
 
 using namespace nxrt::nvn::be;
@@ -27,6 +30,7 @@ namespace {
 
 const std::string kSpvDirStr = nxtest::project_path("work/shader_cache/spirv");
 const char* kSpvDir = kSpvDirStr.c_str();
+#if defined(_WIN32)
 // spirv-val of the Vulkan SDK: %VULKAN_SDK%\Bin (set by the SDK installer), else the newest C:\VulkanSDK\<version>\Bin.
 std::string find_spirv_val() {
     std::error_code ec;
@@ -42,6 +46,9 @@ std::string find_spirv_val() {
     return best.empty() ? std::string("spirv-val.exe (not found)") : best.string();
 }
 const std::string kSpirvValStr = find_spirv_val();
+#else
+const std::string kSpirvValStr = nxtest::find_spirv_val();
+#endif
 const char* kSpirvVal = kSpirvValStr.c_str();
 const char* kVertexHash = "a656883b0cdb8ebc";      // position only, no varyings
 const char* kConstFragHash = "062cfa5657f5388d";   // constant colour fragment shader, no Location 1 output
@@ -55,7 +62,11 @@ const char* absent_input() {
     std::error_code ec;
     if (!fs::exists(fs::path(kSpvDir) / (std::string(kVertexHash) + ".spv"), ec))
         return "shader cache absent (a656883b0cdb8ebc.spv not under work/shader_cache/spirv)";
+#if defined(_WIN32)
     if (!fs::exists(kSpirvVal, ec)) return "spirv-val not found (VULKAN_SDK\\Bin or C:\\VulkanSDK\\<version>\\Bin)";
+#else
+    if (kSpirvValStr.empty()) return "spirv-val not found (PATH or NXRT_SPIRV_VAL)";
+#endif
     return nullptr;
 }
 
@@ -83,11 +94,15 @@ bool write_words(const std::string& path, const std::vector<uint32_t>& w) {
 int run_spirv_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
     const std::string spv = tag + ".spv", txt = tag + ".log";
     if (!write_words(spv, w)) return -1;
+#if defined(_WIN32)
     // a path with spaces is quoted, and the whole line again: cmd /c drops the outer pair of quotes
     const std::string exe = kSpirvValStr.find(' ') == std::string::npos ? kSpirvValStr : "\"" + kSpirvValStr + "\"";
     std::string cmd = exe + " --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1";
     if (exe[0] == '"') cmd = "\"" + cmd + "\"";
     const int rc = std::system(cmd.c_str());
+#else
+    const int rc = nxtest::run_spirv_val(kSpirvValStr, spv, txt.c_str());
+#endif
     std::ifstream f(txt);
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     log = text.substr(0, 600);

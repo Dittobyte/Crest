@@ -235,8 +235,10 @@ pub fn start(
     if play::busy(app) {
         return Err("The game is already running.".into());
     }
+    let native = crate::host::native_game(runner_setting);
+    let name = crate::host::game_exe_name(native);
     if !exe.is_file() {
-        return Err(format!("Crest.exe was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
+        return Err(format!("{name} was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
     }
     let runner = play::runner(runner_setting)?;
     let (app, exe, dir, launcher_dir, runner_setting) = (app.clone(), exe.to_path_buf(), game_dir.to_path_buf(), launcher_dir.to_path_buf(), runner_setting.to_string());
@@ -247,7 +249,7 @@ pub fn start(
         let stop_path = dir.join(format!("{STATUS_FILE}.stop"));
         let _ = std::fs::remove_file(&status_path);
         let _ = std::fs::remove_file(&stop_path);
-        let mut cmd = play::game_command(&exe, &dir, &launcher_dir, &runner);
+        let mut cmd = play::game_command(&exe, &dir, &launcher_dir, &runner, native);
         cmd.args(["--build-pipelines", "--status", STATUS_FILE, "--log", LOG_FILE]);
         cmd.env("NXRT_LOG", LOG_FILE); // Crest.ini's [log] path would win over --log: the environment wins over it
         if force {
@@ -260,7 +262,7 @@ pub fn start(
             cmd.process_group(0); // kill_tree ends Proton's or Wine's processes with it
         }
         let (st, skipped, code) = match cmd.spawn() {
-            Err(e) => (BuildStatus { state: "error".into(), message: format!("could not start Crest.exe: {e}"), ..Default::default() }, false, None),
+            Err(e) => (BuildStatus { state: "error".into(), message: format!("could not start {name}: {e}"), ..Default::default() }, false, None),
             Ok(mut child) => {
                 let mut skip_at: Option<Instant> = None;
                 let mut shown = (0u64, 0u64);

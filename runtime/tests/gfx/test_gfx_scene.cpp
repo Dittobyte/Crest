@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Scene tests: validation over 300 frames (offscreen and with a window), screenshots against the reference image, the same scene on the integrated GPU, the overlay.
 // Reference image: tests/data/gfx/test_scene_640x360_f60.png, made by the screenshot test with NXRT_GFX_UPDATE_REF=1 on the RTX 3080.
+#if !defined(_WIN32)
+#include "test_platform.h"
+#endif
+
 #include <SDL3/SDL.h>
 
 #include "gfx_test_util.h"
@@ -26,16 +30,28 @@ NXTEST(validation_clean_over_300_frames_offscreen) {
 
 NXTEST(environment_switches_force_headless_and_capture) {
     // The switches this test needs: no visible window for automated runs, a screenshot on request, both without touching code.
+#if defined(_WIN32)
     _putenv_s("NXRT_GFX_HEADLESS", "1");
     _putenv_s("NXRT_GFX_SCREENSHOT", "env_shot.png");
     _putenv_s("NXRT_GFX_SCREENSHOT_FRAME", "12");
+#else
+    NXTEST_SETENV("NXRT_GFX_HEADLESS", "1");
+    NXTEST_SETENV("NXRT_GFX_SCREENSHOT", "env_shot.png");
+    NXTEST_SETENV("NXRT_GFX_SCREENSHOT_FRAME", "12");
+#endif
     SceneRunDesc d = base_desc();
     d.headless = false;          // the caller asked for a window ...
     d.frames = 30;
     const SceneRunResult r = run_scene(d);
+#if defined(_WIN32)
     _putenv_s("NXRT_GFX_HEADLESS", "");
     _putenv_s("NXRT_GFX_SCREENSHOT", "");
     _putenv_s("NXRT_GFX_SCREENSHOT_FRAME", "");
+#else
+    NXTEST_SETENV("NXRT_GFX_HEADLESS", "");
+    NXTEST_SETENV("NXRT_GFX_SCREENSHOT", "");
+    NXTEST_SETENV("NXRT_GFX_SCREENSHOT_FRAME", "");
+#endif
     REQUIRE(r.ok);
     CHECK_EQ(r.renderer.presents, 0ull);        // ... but the environment made it offscreen: no swapchain, no present
     CHECK_EQ(r.renderer.screenshots, 1ull);

@@ -3,6 +3,9 @@
 // input recording / replay, crash and freeze plumbing. See include/nxrt/tt.h.
 #include <windows.h>
 #include <psapi.h>
+#if !defined(_WIN32)
+#include "../os/nx_os_crest.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +16,10 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+
+#if !defined(_WIN32)
+#include <filesystem>
+#endif
 
 #include "nxrt/kernel.h"
 #include "nxrt/memguard.h"
@@ -151,6 +158,7 @@ std::string json_escape(const std::string& s) {
 }
 
 void make_dirs(const std::string& path) {
+#if defined(_WIN32)
     std::string cur;
     for (size_t i = 0; i < path.size(); i++) {
         const char ch = path[i];
@@ -158,17 +166,29 @@ void make_dirs(const std::string& path) {
         if ((ch == '\\' || ch == '/') && i > 2) CreateDirectoryA(cur.c_str(), nullptr);
     }
     CreateDirectoryA(path.c_str(), nullptr);
+#else
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+#endif
 }
 
 std::string parent_dir(const std::string& p) {
+#if defined(_WIN32)
     const size_t i = p.find_last_of("\\/");
     return i == std::string::npos ? std::string() : p.substr(0, i);
+#else
+    return std::filesystem::path(p).parent_path().string();
+#endif
 }
 
 std::string join(const std::string& a, const std::string& b) {
+#if defined(_WIN32)
     if (a.empty()) return b;
     const char l = a.back();
     return (l == '\\' || l == '/') ? a + b : a + "\\" + b;
+#else
+    return (std::filesystem::path(a) / b).string();
+#endif
 }
 
 
@@ -419,7 +439,12 @@ bool init() {
         std::string rf = config_get_str("test", "regions", "");
         if (rf.empty()) {
             const std::string cand = join(parent_dir(s.script), "regions.tsv");
+#if defined(_WIN32)
             if (GetFileAttributesA(cand.c_str()) != INVALID_FILE_ATTRIBUTES) rf = cand;
+#else
+            std::error_code ec;
+            if (std::filesystem::exists(cand, ec)) rf = cand;
+#endif
         }
         if (!rf.empty()) {
             std::string err;
@@ -721,8 +746,13 @@ void frame_boundary(::Ctx* c) {
     s.last_ms = t;
     if (k - s.last_mem_frame >= 30 || k == 0) {
         s.last_mem_frame = k;
+#if defined(_WIN32)
         PROCESS_MEMORY_COUNTERS_EX pmc{};
         if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) s.mem_mb = static_cast<double>(memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage)) / 1048576.0;
+#else
+        NxOsProcessMemory pm;
+        if (nx_os_process_memory(pm)) s.mem_mb = static_cast<double>(pm.footprint()) / 1048576.0;
+#endif
         write_trace_line(s, k, h, g, valid, ms, s.mem_mb);
     } else {
         write_trace_line(s, k, h, g, valid, ms, 0);

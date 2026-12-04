@@ -52,8 +52,13 @@ public:
         if (offset < 0) return rc::kOutOfRange;
         if (!(mode_ & kModeRead)) return rc::kReadNotPermitted;
         uint8_t* d = static_cast<uint8_t*>(dst);
+#if defined(_WIN32)
         mem::heap_touch(reinterpret_cast<uint64_t>(d), size);   // [memory] heap_lazy_commit: ReadFile fails on uncommitted pages
         const mem::ww::OsWriteScope ws(d, size);   // ReadFile fails on a page the write tracker made read-only
+#else
+        const mem::ww::OsWriteScope ws(d, size);
+        if (!ws.ready()) return rc::kGenericFailure;
+#endif
         while (size) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
             OVERLAPPED ov{};
@@ -135,11 +140,30 @@ bool pid_alive(DWORD pid) {
 class RootLock {
 public:
     explicit RootLock(const std::string& root) {
+#if defined(_WIN32)
         size_t h = std::hash<std::string>{}(root);
+#else
+        std::error_code ec;
+        const auto absolute = stdfs::absolute(u8(root), ec);
+        if (ec) return;
+        const auto canonical = stdfs::weakly_canonical(absolute, ec);
+        if (ec) return;
+        size_t h = std::hash<std::string>{}(to_u8(canonical));
+#endif
         wchar_t name[64];
         std::swprintf(name, 64, L"nxrt_save_%016llx", static_cast<unsigned long long>(h));
         m_ = CreateMutexW(nullptr, FALSE, name);
+#if defined(_WIN32)
         if (m_) WaitForSingleObject(m_, INFINITE);
+#else
+        if (m_) {
+            const DWORD wait = WaitForSingleObject(m_, INFINITE);
+            if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+                CloseHandle(m_);
+                m_ = nullptr;
+            }
+        }
+#endif
     }
     ~RootLock() {
         if (m_) {
@@ -147,6 +171,10 @@ public:
             CloseHandle(m_);
         }
     }
+
+#if !defined(_WIN32)
+    explicit operator bool() const { return m_ != nullptr; }
+#endif
 
 private:
     HANDLE m_ = nullptr;
@@ -411,6 +439,10 @@ void Volume::set_crash_point_for_tests(int point) { g_crash_point = point; }
 void Volume::recover(const std::string& root_s) {
     const stdfs::path root = u8(root_s);
     RootLock lock(root_s);
+#if !defined(_WIN32)
+    // As on Windows (a failed CreateMutexW goes on unlocked): a save that cannot be locked is still recovered, with a warning.
+    if (!lock) NXLOG_W("fs", "cannot lock the save at %s for recovery: going on without the cross-process lock", root_s.c_str());
+#endif
     std::error_code ec;
     const stdfs::path marker(root.string() + ".commit");
     if (stdfs::exists(marker, ec)) {
@@ -609,6 +641,10 @@ uint32_t Volume::commit() {
     Impl& s = *p_;
     std::lock_guard<std::mutex> lk(s.mu);
     RootLock lock(to_u8(s.root));
+#if !defined(_WIN32)
+    // As on Windows: commit without the cross-process lock rather than lose the save (only a second Crest on the same save races).
+    if (!lock) NXLOG_W("fs", "cannot lock the save at %s: committing without the cross-process lock", to_u8(s.root).c_str());
+#endif
     std::error_code ec;
     if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return 0;
 

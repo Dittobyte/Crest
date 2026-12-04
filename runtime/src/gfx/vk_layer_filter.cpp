@@ -36,13 +36,33 @@ struct Json {
     enum Type { Other, Str, Arr, Obj } type = Other;
     std::string str;
     std::vector<Json> arr;
+#if defined(_WIN32)
     std::vector<std::pair<std::string, Json>> obj;
     const Json* find(const char* key) const {
         for (const auto& kv : obj)
             if (kv.first == key) return &kv.second;
         return nullptr;
     }
+#else
+    // vector supports an incomplete element type. std::pair instantiates traits on Json before it is complete.
+    struct Member;
+    std::vector<Member> obj;
+    const Json* find(const char* key) const;
+#endif
 };
+
+#if !defined(_WIN32)
+struct Json::Member {
+    std::string first;
+    Json second;
+};
+
+const Json* Json::find(const char* key) const {
+    for (const auto& kv : obj)
+        if (kv.first == key) return &kv.second;
+    return nullptr;
+}
+#endif
 
 struct Reader {
     const std::string& s;

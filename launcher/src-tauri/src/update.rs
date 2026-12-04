@@ -2,8 +2,8 @@
 //! Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this
 //! platform (the -win64.zip, or the -linux-x64.tar.gz) with curl (Windows' own curl.exe), checks it against the SHA-256 digest
 //! GitHub lists for the asset, unpacks it with tar (Windows' own tar.exe) and moves the new files over the install folder. Everything the old package had is moved to update/old first and moved back if any step fails.
-//! The player's files (Crest.exe, Crest.ini, controls.ini, save/, shader_cache/, build/, logs) are not in the zip and stay as they are.
-//! Afterwards the new package's `fefw_build.py --check` says whether Crest.exe has to be built again (Set up).
+//! The player's files (Crest or Crest.exe, Crest.ini, controls.ini, save/, shader_cache/, build/, logs) stay as they are.
+//! Afterwards the new package's `fefw_build.py --check` says whether Set up has to build the selected executable again.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -67,7 +67,7 @@ pub struct Status {
     pub total: u64,
     pub message: String,
     pub version: String,
-    /// after an install: whether Set up has to build Crest.exe again (None: could not tell)
+    /// after an install: whether Set up has to build the selected executable again (None: could not tell)
     pub rebuild: Option<bool>,
     pub rebuild_reason: String,
 }
@@ -161,6 +161,7 @@ pub struct Run<'a> {
     pub shared: &'a Shared,
     pub install: PathBuf,
     pub game_dir: PathBuf,
+    pub native: bool,
     pub emit: &'a dyn Fn(Status),
 }
 
@@ -200,7 +201,7 @@ impl Run<'_> {
         let _ = fs::remove_file(&zip);
         let _ = fs::remove_dir_all(work.join("stage"));
         self.set("check", 0, 0, "Checking whether the game has to be built again");
-        let (rebuild, reason) = rebuild_needed(&self.install, &self.game_dir);
+        let (rebuild, reason) = rebuild_needed(&self.install, &self.game_dir, self.native);
         let st = Status {
             state: "done".into(),
             phase: "done".into(),
@@ -291,6 +292,14 @@ impl Run<'_> {
                 return Err(format!("The package is missing {need}."));
             }
         }
+        if self.native {
+            let name = crate::host::NATIVE_RUNTIME;
+            for need in [PathBuf::from(name), Path::new("tools/build/sdk").join(name)] {
+                if !top.join(&need).is_file() {
+                    return Err(format!("The package is missing {}.", crate::dump::fwd(&need)));
+                }
+            }
+        }
         Ok(top)
     }
 }
@@ -347,7 +356,7 @@ fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Puts the new package `top` in place over `install`, file by file (a folder cannot be renamed while anything holds a handle
 /// under it, a file can). Each old file goes to `old` first: the files the new package replaces, and in the package's own folders
-/// (those the new package has, such as tools/) the files it no longer has. Anything else in the install folder (Crest.exe,
+/// (those the new package has, such as tools/) the files it no longer has. Anything else in the install folder (Crest or Crest.exe,
 /// Crest.ini, save/, shader_cache/, build/) is left alone. Any failure moves back what was already moved. The running launcher
 /// can be moved too (Windows allows renaming a running exe; on Linux the running AppImage keeps its old file until it exits).
 pub fn install(install: &Path, top: &Path, old: &Path) -> Result<(), String> {
@@ -420,14 +429,19 @@ pub fn install(install: &Path, top: &Path, old: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the installed package's tools would rebuild Crest.exe: the package's own `fefw_build.py --check`.
-pub fn rebuild_needed(install: &Path, game_dir: &Path) -> (Option<bool>, String) {
+/// Whether the installed package's tools would rebuild the selected executable: its own `fefw_build.py --check`.
+pub fn rebuild_needed(install: &Path, game_dir: &Path, native: bool) -> (Option<bool>, String) {
     let tools = install.join("tools");
-    if !game_dir.join("Crest.exe").is_file() {
-        return (Some(true), "Crest.exe is not built yet".into());
+    let exe = crate::host::game_exe_name(native);
+    if !game_dir.join(exe).is_file() {
+        return (Some(true), format!("{exe} is not built yet"));
+    }
+    if native && !game_dir.join(crate::host::NATIVE_RUNTIME).is_file() {
+        return (Some(true), format!("{} is missing from the run folder", crate::host::NATIVE_RUNTIME));
     }
     let mut c = Command::new(crate::setup::package_python(&tools));
     c.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(game_dir);
+    crate::host::player_target(&mut c, native);
     // the build for this processor, as Set up's check passes it (setup.rs): without it the check compares against the default
     // build and can call the right Crest.exe out of date, or miss one built for the other processor (fefw-recomp #172)
     if let Some(v) = crate::cpu::build_variant() {
@@ -466,6 +480,19 @@ pub fn cleanup(install: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn update_readiness_looks_for_the_selected_executable() {
+        let dir = tmp("target");
+        put(dir.join("Crest.exe"), "PE");
+        assert_eq!(rebuild_needed(&dir, &dir, true), (Some(true), "Crest is not built yet".into()));
+        fs::remove_file(dir.join("Crest.exe")).unwrap();
+        put(dir.join("Crest"), "ELF");
+        assert_eq!(rebuild_needed(&dir, &dir, false), (Some(true), "Crest.exe is not built yet".into()));
+        assert_eq!(rebuild_needed(&dir, &dir, true), (Some(true), "libfefw_rt.so is missing from the run folder".into()));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unpacking_tolerates_only_time_errors() {
@@ -577,7 +604,7 @@ mod tests {
                 println!("{} {} {}/{} {}", s.state, s.phase, s.done, s.total, s.message)
             }
         };
-        let run = Run { shared: &shared, install: install.clone(), game_dir: install.clone(), emit: &emit };
+        let run = Run { shared: &shared, install: install.clone(), game_dir: install.clone(), native: false, emit: &emit };
         let st = run.run(&rel).expect("update");
         println!("done: {} rebuild {:?} ({})", st.message, st.rebuild, st.rebuild_reason);
         assert!(install.join("fefw_rt.dll").is_file() && install.join("tools/build/fefw_build.py").is_file());

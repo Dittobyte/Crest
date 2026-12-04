@@ -6,6 +6,10 @@
 // in the game's buffers. Expected pixels come from the CPU (texel positions, a reference sampler, a BC1/BC7/RGBA8 decoder, the
 // astc2bc7 ASTC decode and a PSNR bound for the compressed cases). Texture coordinates use the NVN convention: v = 0 is the first
 // texel row, and the top row of the frame (window row 0) shows the quad's top edge.
+#if !defined(_WIN32)
+#include "test_platform.h"
+#endif
+
 #include <windows.h>
 
 #include <algorithm>
@@ -50,10 +54,18 @@ struct FreshBc7Cache {
               ("nxrt_scene_tex_cache_" + std::to_string(::GetCurrentProcessId()) + "_" + std::to_string(++n));
         std::filesystem::create_directories(dir);
         if (const char* e = std::getenv("NXRT_NVN_BC7_CACHE")) { old = e; had_old = true; }
+#if defined(_WIN32)
         _putenv_s("NXRT_NVN_BC7_CACHE", dir.string().c_str());
+#else
+        NXTEST_SETENV("NXRT_NVN_BC7_CACHE", dir.string().c_str());
+#endif
     }
     ~FreshBc7Cache() {
+#if defined(_WIN32)
         _putenv_s("NXRT_NVN_BC7_CACHE", had_old ? old.c_str() : "");
+#else
+        NXTEST_SETENV("NXRT_NVN_BC7_CACHE", had_old ? old.c_str() : "");
+#endif
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }

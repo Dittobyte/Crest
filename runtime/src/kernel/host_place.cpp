@@ -26,12 +26,16 @@
 #include "nxrt/diag.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
 
 namespace nxrt::kernel {
 namespace {
 
 // The physical-core mask (all SMT siblings) holding processor `p` of group 0; just that bit when the call fails.
 uint64_t phys_core_of(int p) {
+#if defined(_WIN32)
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     if (len) {
@@ -45,6 +49,10 @@ uint64_t phys_core_of(int p) {
                 off += e->Size;
             }
     }
+#else
+    for (const auto& core : nx_os_sched_cores())
+        if (core.mask >> p & 1) return core.mask;
+#endif
     return 1ull << p;
 }
 
@@ -54,18 +62,22 @@ int low_bit(uint64_t m) {
     return 0;
 }
 
+#if defined(_WIN32)
 int ideal_of(HANDLE h) {
     PROCESSOR_NUMBER pn{};
     return GetThreadIdealProcessorEx(h, &pn) ? pn.Number : -1;
 }
+#endif
 
 void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
+#if defined(_WIN32)
     HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
     if (!h) {
         NXLOG_W("sched", "render_place: cannot open %s (tid %u): error %lu", r.name.c_str(), r.host_tid, GetLastError());
         return;
     }
     const int before = ideal_of(h);
+#endif
     uint64_t aff = si.pool;
     int ideal = -1;
     if (how == "core5" || how == "apart") {
@@ -78,9 +90,12 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
     }
     if (!aff || ideal < 0) {
         NXLOG_W("sched", "render_place = %s: nothing to apply", how.c_str());
+#if defined(_WIN32)
         CloseHandle(h);
+#endif
         return;
     }
+#if defined(_WIN32)
     SetThreadAffinityMask(h, static_cast<DWORD_PTR>(aff));
     PROCESSOR_NUMBER pn{};
     pn.Number = static_cast<BYTE>(ideal);
@@ -88,6 +103,15 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
     NXLOG_I("sched", "render_place = %s: %s (tid %u) ideal processor %d -> %d, affinity %llx", how.c_str(), r.name.c_str(), r.host_tid, before, ideal_of(h),
             (unsigned long long)aff);
     CloseHandle(h);
+#else
+    aff &= nx_os_sched_process_mask();
+    if (!r.host_handle || !aff || !nx_os_sched_set_affinity(r.host_handle, aff)) {
+        NXLOG_W("sched", "Linux render_place = %s: could not place %s (tid %u)", how.c_str(), r.name.c_str(), r.host_tid);
+        return;
+    }
+    NXLOG_I("sched", "Linux render_place = %s: %s (tid %u) affinity 0x%llx (no ideal-CPU hint)",
+            how.c_str(), r.name.c_str(), r.host_tid, static_cast<unsigned long long>(nx_os_sched_thread_mask(r.host_handle)));
+#endif
 }
 
 void placer(std::string how, bool log) {
@@ -97,7 +121,11 @@ void placer(std::string how, bool log) {
         Sleep(2000);
         const SchedInfo si = sched_info();
         if (!si.active) return;
+#if defined(_WIN32)
         const std::vector<ThreadRecord> recs = diag_threads();
+#else
+        auto recs = diag_threads_dup();
+#endif
         if (how != "off")
             for (const ThreadRecord& r : recs)
                 if (r.name == "nvn-render" && done.insert(r.host_tid).second) place(r, how, si);
@@ -105,15 +133,32 @@ void placer(std::string how, bool log) {
             logged = true;
             std::string line;
             for (const ThreadRecord& r : recs) {
+#if defined(_WIN32)
                 HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
                 if (!h) continue;
                 char b[96];
                 snprintf(b, sizeof b, " %s=%d/%s", r.name.c_str(), ideal_of(h), GetThreadPriority(h) == THREAD_PRIORITY_NORMAL ? "n" : std::to_string(GetThreadPriority(h)).c_str());
                 line += b;
                 CloseHandle(h);
+#else
+                if (!r.host_handle) continue;
+                int nice = 0;
+                const std::string priority = nx_os_sched_get_nice(r.host_handle, nice) ? std::to_string(nice) : "?";
+                char b[96];
+                snprintf(b, sizeof b, " %s=%llx/%s", r.name.c_str(),
+                         static_cast<unsigned long long>(nx_os_sched_thread_mask(r.host_handle)), priority.c_str());
+                line += b;
+#endif
             }
+#if defined(_WIN32)
             NXLOG_I("sched", "host threads (name=ideal processor/priority):%s", line.c_str());
+#else
+            NXLOG_I("sched", "Linux host threads (name=affinity/nice):%s", line.c_str());
+#endif
         }
+#if !defined(_WIN32)
+        diag_threads_release(recs);
+#endif
         if ((how == "off" || !done.empty()) && (!log || logged)) return;
     }
 }
@@ -124,6 +169,12 @@ void install_host_placement() {
     std::string how = config_get_str("sched", "render_place", "off");
     for (char& ch : how) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     const bool log = config_get_bool("sched", "place_log", false);
+#if !defined(_WIN32)
+    if (how != "off" && !config_get_bool("sched", "linux_affinity", false)) {
+        NXLOG_I("sched", "Linux render_place requires [sched] linux_affinity (L6)");
+        how = "off";
+    }
+#endif
     if (how == "off" && !log) return;
     std::thread(placer, how, log).detach();
 }

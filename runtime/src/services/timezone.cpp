@@ -17,6 +17,17 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <bit>
+#include <cerrno>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <string_view>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace nxrt::services::tz {
@@ -226,6 +237,7 @@ int to_posix_impl(const RuleImage& r, const CalendarTime& cal, int64_t out[2]) {
     return count;
 }
 
+#if defined(_WIN32)
 // ---- host rule (Windows) ----
 
 struct AbbrMap {
@@ -313,6 +325,7 @@ int find_or_add(std::vector<HostType>& types, int32_t utoff, bool isdst, const s
     types.push_back({utoff, isdst, abbr});
     return static_cast<int>(types.size() - 1);
 }
+#endif
 
 #ifdef _WIN32
 std::string wide_to_utf8(const wchar_t* w) {
@@ -437,6 +450,349 @@ bool build_host_rule(RuleImage& img, std::string& name) {
 }
 #endif
 
+#if !defined(_WIN32)
+// ---- host rule (Linux TZif) ----
+
+bool read_tzif(const std::filesystem::path& path, std::vector<uint8_t>& data) {
+    // TZ can point outside tzdata. Only read regular files, and bound the read before using any counts from the file.
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    data.clear();
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 1024 * 1024) {
+        data.resize(static_cast<size_t>(st.st_size));
+    }
+    size_t pos = 0;
+    while (pos < data.size()) {
+        const ssize_t n = read(fd, data.data() + pos, data.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        pos += static_cast<size_t>(n);
+    }
+    close(fd);
+    return pos != 0 && pos == data.size();
+}
+
+uint64_t read_be(const uint8_t* p, size_t n) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < n; ++i) value = (value << 8) | p[i];
+    return value;
+}
+
+struct TzifBlock {
+    size_t ut, standard, leaps, times, types, chars;
+    size_t end;
+};
+
+bool tzif_block(const std::vector<uint8_t>& data, size_t start, size_t width, TzifBlock& b) {
+    constexpr size_t kHeader = 44;
+    if (start > data.size() || data.size() - start < kHeader) return false;
+    const uint8_t* p = data.data() + start;
+    if (std::memcmp(p, "TZif", 4) != 0 || p[4] < '2' || p[4] > '4' || p[4] != data[4]) return false;
+    b = {read_be(p + 20, 4), read_be(p + 24, 4), read_be(p + 28, 4),
+         read_be(p + 32, 4), read_be(p + 36, 4), read_be(p + 40, 4), 0};
+    if (b.types == 0 || b.types > 256 || b.chars == 0 ||
+        (b.ut != 0 && b.ut != b.types) || (b.standard != 0 && b.standard != b.types)) return false;
+    // The counts are 32-bit and size_t is 64-bit on the native Linux target.
+    b.end = start + kHeader + b.times * (width + 1) + b.types * 6 + b.chars + b.leaps * (width + 4) + b.standard + b.ut;
+    return b.end <= data.size();
+}
+
+// Slim TZif files end their explicit transitions early. Expand the POSIX footer rather than freezing the last offset.
+struct FooterDate {
+    char kind = 0;
+    int month = 0, week = 0, day = 0;
+    int seconds = 2 * 3600;
+
+    int64_t at(int year, int32_t before) const {
+        const int64_t jan1 = days_from_civil(year, 1, 1);
+        int64_t days;
+        if (kind == 'M') {
+            const int64_t first = days_from_civil(year, month, 1);
+            int64_t in_month = floor_mod(day - (first + 4), 7) + (week - 1) * 7;
+            if (in_month >= days_in_month(year, month)) in_month -= 7;
+            days = first + in_month;
+        } else if (kind == 'J') {
+            // J dates skip February 29, unlike zero-based day-of-year dates.
+            days = jan1 + day - 1 + (day >= 60 && days_in_month(year, 2) == 29);
+        } else {
+            days = jan1 + day;
+        }
+        return days * kSecondsPerDay + seconds - before;
+    }
+};
+
+struct TzifFooter {
+    std::string_view text;
+
+    bool take(char c) {
+        if (text.empty() || text.front() != c) return false;
+        text.remove_prefix(1);
+        return true;
+    }
+
+    bool number(int& value, int lo, int hi) {
+        value = 0;
+        size_t n = 0;
+        while (n < text.size() && text[n] >= '0' && text[n] <= '9') {
+            value = value * 10 + (text[n++] - '0');
+            if (value > hi) return false;
+        }
+        text.remove_prefix(n);
+        return n != 0 && value >= lo;
+    }
+
+    bool clock(int& seconds, int max_hour) {
+        const bool negative = take('-');
+        if (!negative) take('+');
+        int h, m = 0, s = 0;
+        if (!number(h, 0, max_hour) || (take(':') && (!number(m, 0, 59) || (take(':') && !number(s, 0, 59))))) {
+            return false;
+        }
+        seconds = (negative ? -1 : 1) * (h * 3600 + m * 60 + s);
+        return true;
+    }
+
+    bool abbreviation(std::string_view& out) {
+        const bool quoted = take('<');
+        size_t n = 0;
+        while (n < text.size()) {
+            const char c = text[n];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (quoted && ((c >= '0' && c <= '9') || c == '+' || c == '-')))) break;
+            ++n;
+        }
+        out = text.substr(0, n);
+        text.remove_prefix(n);
+        return n >= 3 && (!quoted || take('>'));
+    }
+
+    bool date(FooterDate& d) {
+        if (take('M')) {
+            d.kind = 'M';
+            if (!number(d.month, 1, 12) || !take('.') || !number(d.week, 1, 5) ||
+                !take('.') || !number(d.day, 0, 6)) return false;
+        } else if (take('J')) {
+            d.kind = 'J';
+            if (!number(d.day, 1, 365)) return false;
+        } else if (!number(d.day, 0, 365)) {
+            return false;
+        }
+        return !take('/') || clock(d.seconds, 167);
+    }
+};
+
+constexpr int64_t kFirstHostSecond = 0;           // 1970-01-01 UTC
+constexpr int64_t kEndHostSeconds = 2145916800;   // 2038-01-01 UTC
+
+bool add_host_transition(RuleImage& img, int64_t at, int type) {
+    if (at < kFirstHostSecond) {
+        img.defaulttype = type;
+    } else if (at < kEndHostSeconds) {
+        const int previous = img.timecnt == 0 ? img.defaulttype : img.types[img.timecnt - 1];
+        if (previous == type) return true;
+        if (img.timecnt == kMaxTimes) return false;
+        img.ats[img.timecnt] = at;
+        img.types[img.timecnt++] = static_cast<uint8_t>(type);
+    }
+    return true;
+}
+
+int host_type(RuleImage& img, int offset, bool dst, std::string_view abbr) {
+    for (int i = 0; i < img.typecnt; ++i) {
+        const TtInfo& tt = img.ttis[i];
+        if (tt.utoff == offset && tt.isdst == dst && abbr == img.chars + tt.desigidx) return i;
+    }
+    if (img.typecnt == kMaxTypes) return -1;
+    int desig = 0;
+    // Reuse a matching string, including a suffix shared by another TZif abbreviation.
+    for (; desig < img.charcnt; ++desig) {
+        if (abbr == img.chars + desig) break;
+    }
+    if (desig == img.charcnt) {
+        if (abbr.size() >= static_cast<size_t>(kMaxChars - img.charcnt)) return -1;
+        std::memcpy(img.chars + desig, abbr.data(), abbr.size());
+        img.charcnt += static_cast<int>(abbr.size()) + 1;
+    }
+    TtInfo& tt = img.ttis[img.typecnt];
+    tt.utoff = offset;
+    tt.isdst = dst;
+    tt.desigidx = desig;
+    return img.typecnt++;
+}
+
+bool expand_implicit_dst(RuleImage& img) {
+    // When TZ names DST without dates, glibc uses the installed posixrules (including historical changes).
+    // Sample one day at a time and find the exact second of each change.
+    tzset();
+    auto type_at = [&](int64_t at) {
+        const time_t stamp = at;
+        std::tm local{};
+        if (!localtime_r(&stamp, &local) || !local.tm_zone) return -1;
+        return host_type(img, static_cast<int>(local.tm_gmtoff), local.tm_isdst > 0, local.tm_zone);
+    };
+    int previous = type_at(kFirstHostSecond);
+    if (previous < 0) return false;
+    img.defaulttype = previous;
+    for (int64_t a = kFirstHostSecond; a < kEndHostSeconds - 1;) {
+        const int64_t next = std::min<int64_t>(a + 86400, kEndHostSeconds - 1);
+        const int type = type_at(next);
+        if (type < 0) return false;
+        if (type != previous) {
+            int64_t lo = a, hi = next;
+            while (hi - lo > 1) {
+                const int64_t mid = lo + (hi - lo) / 2;
+                const int probe = type_at(mid);
+                if (probe < 0) return false;
+                if (probe == previous) lo = mid;
+                else hi = mid;
+            }
+            if (!add_host_transition(img, hi, type)) return false;
+            previous = type;
+        }
+        a = next;
+    }
+    return true;
+}
+
+bool expand_footer(RuleImage& img, int64_t last, std::string_view footer, bool from_env = false) {
+    if (footer.empty()) return true;
+    TzifFooter tz{footer};
+    std::string_view std_name, dst_name;
+    int west = 0, dst_west;
+    if (!tz.abbreviation(std_name) || (!(from_env && tz.text.empty()) && !tz.clock(west, 24))) return false;
+    if (tz.text.empty()) {
+        if (last == INT64_MIN) {
+            const int standard = host_type(img, -west, false, std_name);
+            if (standard < 0) return false;
+            img.defaulttype = standard;
+        }
+        return true;
+    }
+    if (!tz.abbreviation(dst_name)) return false;
+    dst_west = west - 3600;
+    if (!tz.text.empty() && tz.text.front() != ',' && !tz.clock(dst_west, 24)) return false;
+    if (from_env && tz.text.empty()) return expand_implicit_dst(img);
+    FooterDate start, end;
+    if (!tz.take(',') || !tz.date(start) || !tz.take(',') || !tz.date(end) || !tz.text.empty()) return false;
+    if (last >= kEndHostSeconds - 1) return true;
+    const int standard = host_type(img, -west, false, std_name);
+    const int daylight = host_type(img, -dst_west, true, dst_name);
+    if (standard < 0 || daylight < 0) return false;
+    struct Transition { int64_t at; bool dst; };
+    std::vector<Transition> transitions;
+    // Start before 1970 to seed the default type, and include 2038 for rules whose wall times can spill into 2037.
+    for (int year = 1968; year <= 2038; ++year) {
+        transitions.push_back({start.at(year, -west), true});
+        transitions.push_back({end.at(year, -dst_west), false});
+    }
+    std::sort(transitions.begin(), transitions.end(), [](const Transition& a, const Transition& b) {
+        // For all-year DST, end and restart coincide. Apply the restart last.
+        return a.at == b.at ? a.dst < b.dst : a.at < b.at;
+    });
+    for (size_t i = 0; i < transitions.size(); ++i) {
+        const auto& t = transitions[i];
+        if (t.at <= last || (i + 1 < transitions.size() && transitions[i + 1].at == t.at)) continue;
+        if (!add_host_transition(img, t.at, t.dst ? daylight : standard)) return false;
+    }
+    return true;
+}
+
+bool parse_tzif(const std::vector<uint8_t>& data, RuleImage& img) {
+    TzifBlock first{}, b{};
+    if (!tzif_block(data, 0, 4, first) || !tzif_block(data, first.end, 8, b)) return false;
+    // The guest uses POSIX seconds and cannot represent TZif leap-second corrections.
+    if (b.leaps != 0 || b.types > kMaxTypes || b.chars > kMaxChars) return false;
+
+    const uint8_t* ats = data.data() + first.end + 44;
+    const uint8_t* indices = ats + b.times * 8;
+    const uint8_t* types = indices + b.times;
+    const uint8_t* chars = types + b.types * 6;
+    const uint8_t* standard = chars + b.chars;
+    const uint8_t* ut = standard + b.standard;
+    img.typecnt = static_cast<int32_t>(b.types);
+    img.charcnt = static_cast<int32_t>(b.chars);
+    std::memcpy(img.chars, chars, b.chars);
+    if (img.chars[b.chars - 1] != '\0') return false;
+    for (size_t i = 0; i < b.types; ++i) {
+        TtInfo& tt = img.ttis[i];
+        tt.utoff = std::bit_cast<int32_t>(static_cast<uint32_t>(read_be(types + i * 6, 4)));
+        tt.isdst = types[i * 6 + 4];
+        tt.desigidx = types[i * 6 + 5];
+        tt.ttisstd = b.standard ? standard[i] : 0;
+        tt.ttisut = b.ut ? ut[i] : 0;
+        if (tt.utoff == INT32_MIN || tt.desigidx >= img.charcnt || tt.isdst > 1 || tt.ttisstd > 1 || tt.ttisut > tt.ttisstd) {
+            return false;
+        }
+    }
+
+    int64_t last = INT64_MIN;
+    for (size_t i = 0; i < b.times; ++i) {
+        const int64_t at = std::bit_cast<int64_t>(read_be(ats + i * 8, 8));
+        if ((i != 0 && at <= last) || indices[i] >= b.types || !add_host_transition(img, at, indices[i])) return false;
+        last = at;
+    }
+    const std::string_view tail(reinterpret_cast<const char*>(data.data() + b.end), data.size() - b.end);
+    if (tail.size() < 2 || tail.front() != '\n' || tail.find('\n', 1) != tail.size() - 1) return false;
+    if (!expand_footer(img, last, tail.substr(1, tail.size() - 2))) return false;
+    // Keep the type in effect at the start of the table in slot 0, as in the Windows rule.
+    const int initial = img.defaulttype;
+    if (initial != 0) {
+        std::swap(img.ttis[0], img.ttis[initial]);
+        for (int i = 0; i < img.timecnt; ++i) {
+            if (img.types[i] == 0) img.types[i] = static_cast<uint8_t>(initial);
+            else if (img.types[i] == initial) img.types[i] = 0;
+        }
+        img.defaulttype = 0;
+    }
+    return valid_rule(img);
+}
+
+bool build_host_rule(RuleImage& img, std::string& name) {
+    std::filesystem::path path = "/etc/localtime";
+    std::vector<uint8_t> data;
+    if (const char* tz = std::getenv("TZ")) {
+        if (*tz == ':') ++tz;
+        const std::string_view spec = *tz ? tz : "UTC";
+        if (spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../")) {
+            path = spec;
+        } else {
+            const char* dir = std::getenv("TZDIR");
+            path = std::filesystem::path(dir && *dir ? dir : "/usr/share/zoneinfo") / spec;
+            if (read_tzif(path, data)) {
+                name = spec;
+            } else {
+                path = spec;   // A relative file outside the database, or a POSIX TZ rule.
+                if (!read_tzif(path, data)) {
+                    if (!expand_footer(img, INT64_MIN, spec, true) || !valid_rule(img)) return false;
+                    name = spec.size() < 0x24 ? std::string(spec) : "localtime";
+                    return true;
+                }
+            }
+        }
+    }
+    if (name.empty()) {
+        // Preserve the name of a zoneinfo symlink target. Copied TZif files have no embedded location name.
+        if (!read_tzif(path, data)) return false;
+        std::error_code ec;
+        auto zoneinfo_name = [](const std::filesystem::path& file) -> std::string {
+            const std::string normalized = file.lexically_normal().string();
+            constexpr std::string_view root = "/zoneinfo/";
+            const size_t pos = normalized.find(root);
+            return pos == std::string::npos ? std::string() : normalized.substr(pos + root.size());
+        };
+        name = zoneinfo_name(path);
+        if (name.empty()) {
+            const auto target = std::filesystem::read_symlink(path, ec);
+            if (!ec) name = zoneinfo_name(path.parent_path() / target);
+        }
+        if (name.empty()) name = "localtime";
+    }
+    if (name.size() >= 0x24) return false;   // GetDeviceLocationName needs a NUL in its 0x24-byte result.
+    return parse_tzif(data, img);
+}
+#endif
+
 }  // namespace
 
 void make_utc_rule(uint8_t* out) {
@@ -454,6 +810,14 @@ void make_utc_rule(uint8_t* out) {
 
 bool make_host_rule(uint8_t* out, std::string* name_out) {
 #ifdef _WIN32
+    auto img = std::make_unique<RuleImage>();
+    std::string name;
+    if (build_host_rule(*img, name)) {
+        std::memcpy(out, img.get(), kRuleSize);
+        if (name_out) *name_out = name;
+        return true;
+    }
+#else
     auto img = std::make_unique<RuleImage>();
     std::string name;
     if (build_host_rule(*img, name)) {

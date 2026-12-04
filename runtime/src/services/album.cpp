@@ -28,10 +28,14 @@
 #include "services_internal.h"
 
 #include <windows.h>
+#if defined(_WIN32)
 #include <wincodec.h>
 
 #pragma comment(lib, "windowscodecs")
 #pragma comment(lib, "ole32")
+#else
+#include "nx_os_crest.h"
+#endif
 
 namespace nxrt::services {
 
@@ -48,17 +52,25 @@ constexpr uint8_t kStorageSd = 1;       // CapsAlbumStorage_Sd
 constexpr uint8_t kContentScreenshot = 0;
 
 std::filesystem::path exe_dir() {
+#if defined(_WIN32)
     wchar_t buf[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return std::filesystem::current_path();
     return std::filesystem::path(buf).parent_path();
+#else
+    std::error_code ec;
+    const auto exe = nx_os_executable_path(ec);
+    return ec ? std::filesystem::current_path() : exe.parent_path();
+#endif
 }
 
+#if defined(_WIN32)
 template <typename T>
 void release(T*& p) {
     if (p) p->Release();
     p = nullptr;
 }
+#endif
 
 }  // namespace
 
@@ -70,6 +82,7 @@ std::filesystem::path album_dir() {
 }
 
 bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err) {
+#if defined(_WIN32)
     // 24-bit BGR rows (the album keeps no alpha; the game's alpha channel is whatever its render target held).
     const size_t stride = static_cast<size_t>(width) * 3;
     std::vector<uint8_t> bgr(stride * height);
@@ -119,6 +132,9 @@ bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uin
         return false;
     }
     return true;
+#else
+    return nx_os_write_png(file, rgba, width, height, err);
+#endif
 }
 
 namespace {

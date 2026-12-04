@@ -2,6 +2,9 @@
 // Texture pixel edit hook (nxrt/tex_edit.h): storage of the hooks, the edited data kept in memory, the background rebuild after a change.
 // prepare_texture (nvn_texdata.cpp) does the decode, the host edit and the encode; this file decides when.
 #include <windows.h>
+#if !defined(_WIN32)
+#include "nxrt/fault_guard.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -72,19 +75,29 @@ bool hooks_copy(gfx::TexEditHooks& h) {
 
 // The host's match on the game's storage, under SEH (a page the game unmapped must not take the process down).
 uint64_t match_guarded(const gfx::TexEditHooks& h, const gfx::TexEditReq& r) {
+#if defined(_WIN32)
     __try {
         return h.match(r, h.user);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
+#else
+    uint64_t result = 0;
+    return fault_guarded([&] { result = h.match(r, h.user); }) ? result : 0;
+#endif
 }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out) {
+#if defined(_WIN32)
     __try {
         return prepare_texture(t, caps, out);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    bool ready = false;
+    return fault_guarded([&] { ready = prepare_texture(t, caps, out); }) && ready;
+#endif
 }
 
 bool candidate(const Texture& t, void*) {

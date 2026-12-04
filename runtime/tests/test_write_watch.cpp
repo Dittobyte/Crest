@@ -16,6 +16,11 @@
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 #include "test_framework.h"
+#include "test_platform.h"
+
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
 
 NXTEST_GROUP(write_watch)
 
@@ -28,9 +33,14 @@ constexpr uint64_t kHeap = 64ull << 20;
 constexpr uint64_t kPages = 64;
 
 DWORD prot_of(uint64_t addr) {
+#if defined(_WIN32)
     MEMORY_BASIC_INFORMATION mbi{};
     VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi);
     return mbi.Protect & 0xff;
+#else
+    // VirtualQuery reports the guest's base mapping on Linux; the tracker changes the kernel's protection.
+    return nx_os_ww_protection(addr);
+#endif
 }
 
 // A fresh heap with kPages committed pages at offset 0 and a region over them.
@@ -77,9 +87,9 @@ NXTEST(arm_then_write_releases_the_page) {
 // [memory] write_watch_coalesce: the third write in a row on neighbouring pages releases the next 8 pages with its own; they count as
 // written, a page outside the region and a guarded page stop a run, and with the setting off every page faults.
 NXTEST(sequential_writes_release_pages_ahead) {
-    _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "1");
+    NXTEST_SETENV("NXRT_MEMORY_WRITE_WATCH_COALESCE", "1");
     ww::Region* r = setup();
-    _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
+    NXTEST_SETENV("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
     REQUIRE(r != nullptr);
     CHECK(ww::arm(r, 0, kPages));
     const uint64_t f0 = ww::faults(), c0 = ww::coalesced_pages();
@@ -133,9 +143,14 @@ NXTEST(destroy_makes_pages_writable) {
 NXTEST(file_read_into_armed_pages) {
     ww::Region* r = setup();
     REQUIRE(r != nullptr);
+#if defined(_WIN32)
     char tmp[MAX_PATH], path[MAX_PATH];
     GetTempPathA(MAX_PATH, tmp);
     GetTempFileNameA(tmp, "nww", 0, path);
+#else
+    const std::string temp = nxtest::temp_file("nww");
+    const char* path = temp.c_str();
+#endif
     std::vector<uint8_t> data(3 * kPg);
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * 7);
     FILE* f = std::fopen(path, "wb");
@@ -147,12 +162,21 @@ NXTEST(file_read_into_armed_pages) {
     uint8_t* dst = reinterpret_cast<uint8_t*>(mem::kHeapBase + 8 * kPg);
     CHECK(ww::arm(r, 8, 3));
     DWORD got = 0;
+#if defined(_WIN32)
     SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+#else
+    const LARGE_INTEGER start{};
+    CHECK(SetFilePointerEx(h, start, nullptr, FILE_BEGIN));
+#endif
     CHECK(!ReadFile(h, dst, static_cast<DWORD>(data.size()), &got, nullptr));   // what the scope is for: the kernel cannot write read-only pages
     {
         const ww::OsWriteScope ws(dst, data.size());
         CHECK(!ww::arm(r, 8, 3));                              // no arming while the read is in progress
+#if defined(_WIN32)
         SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+#else
+        CHECK(SetFilePointerEx(h, start, nullptr, FILE_BEGIN));
+#endif
         CHECK(ReadFile(h, dst, static_cast<DWORD>(data.size()), &got, nullptr) && got == data.size());
     }
     CHECK(std::memcmp(dst, data.data(), data.size()) == 0);
@@ -218,16 +242,22 @@ NXTEST(writer_thread_while_arming) {
 namespace {
 
 // The store sits in a non-inlined callee: clang-cl's SEH only models faults at call sites (see test_memory.cpp).
-__declspec(noinline) void store_word(uint64_t addr) { *reinterpret_cast<volatile uint32_t*>(addr) = 0x55aa; }
+NXTEST_NOINLINE void store_word(uint64_t addr) { *reinterpret_cast<volatile uint32_t*>(addr) = 0x55aa; }
 
 // A write that may fault; true when the fault went past the tracker to the caller's own handler. (SEH needs a function without destructors.)
-__declspec(noinline) bool write_passes_or_faults(uint64_t addr) {
+NXTEST_NOINLINE bool write_passes_or_faults(uint64_t addr) {
+#if defined(_WIN32)
     __try {
         store_word(addr);
         return false;
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return true;
     }
+#else
+    nxtest::TestFault fault;
+    return nxtest::capture_fault([&] { store_word(addr); }, fault) &&
+           fault.record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION;
+#endif
 }
 
 }  // namespace

@@ -2,6 +2,7 @@
 // Tests for nxrt::symbols (linker-map symbolisation). Most cases build a fabricated map whose addresses are the runtime
 // addresses of functions in this exe; the real-map case reads <exe>.map as written by /MAP.
 #include "test_framework.h"
+#include "test_platform.h"
 
 #include "nxrt/symbols.h"
 
@@ -16,22 +17,28 @@
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
 NXTEST_GROUP(symbols)
 
 // Marker resolved by the real-map case. extern "C" keeps its name undecorated in the map.
-extern "C" __declspec(noinline) int nxrt_symtest_marker(volatile int* p) {
+extern "C" NXTEST_NOINLINE int nxrt_symtest_marker(volatile int* p) {
     *p += 1;
     return *p;
 }
 
+#if defined(_WIN32)
+// L1 uses ELF symbols on Linux, not MSVC linker-map fixtures or Windows modules.
 namespace {
 
 // Distinct bodies, so ICF cannot fold them into one address.
-__declspec(noinline) int symtest_f0(volatile int* p) { *p += 2; return *p; }
-__declspec(noinline) int symtest_f1(volatile int* p) { *p += 3; return *p; }
-__declspec(noinline) int symtest_f2(volatile int* p) { *p += 5; return *p; }
-__declspec(noinline) int symtest_f3(volatile int* p) { *p += 7; return *p; }
-__declspec(noinline) int symtest_f4(volatile int* p) { *p += 9; return *p; }
+NXTEST_NOINLINE int symtest_f0(volatile int* p) { *p += 2; return *p; }
+NXTEST_NOINLINE int symtest_f1(volatile int* p) { *p += 3; return *p; }
+NXTEST_NOINLINE int symtest_f2(volatile int* p) { *p += 5; return *p; }
+NXTEST_NOINLINE int symtest_f3(volatile int* p) { *p += 7; return *p; }
+NXTEST_NOINLINE int symtest_f4(volatile int* p) { *p += 9; return *p; }
 
 constexpr uint64_t kPreferred = 0x140000000ull;
 constexpr const char* kFailMangled =
@@ -174,6 +181,7 @@ NXTEST(kernel32_address_reports_module_without_symbol) {
     CHECK(s.symbol.empty());
     CHECK(!s.from_map);
 }
+#endif
 
 NXTEST(null_and_top_addresses_report_unknown_module) {
     auto lo = nxrt::symbols_lookup(0);
@@ -184,6 +192,7 @@ NXTEST(null_and_top_addresses_report_unknown_module) {
     CHECK(hi.symbol.empty());
 }
 
+#if defined(_WIN32)
 NXTEST(missing_map_file_gives_zero_and_module_offset_only) {
     CHECK_EQ(nxrt::symbols_load_map("Z:\\nxrt-no-such-dir\\nope.map"), 0u);
     CHECK_EQ(nxrt::symbols_count(), 0u);
@@ -238,3 +247,76 @@ NXTEST(describe_truncates_long_names) {
     CHECK(d.find("(" + long_name.substr(0, 120) + "+0x0)") != std::string::npos);
     CHECK(d.find(long_name.substr(0, 121)) == std::string::npos);
 }
+#else
+NXTEST(elf_resolves_marker) {
+    REQUIRE(nxrt::symbols_load_map() > 0);
+
+    volatile int counter = 0;
+    int (*volatile call)(volatile int*) = &nxrt_symtest_marker;
+    CHECK_EQ(call(&counter), 1);
+    const uint64_t a = reinterpret_cast<uintptr_t>(&nxrt_symtest_marker);
+    Dl_info image{};
+    REQUIRE(::dladdr(reinterpret_cast<void*>(a), &image) != 0);
+    const auto name = std::filesystem::read_symlink("/proc/self/exe").filename().string();
+    const auto s = nxrt::symbols_lookup(a);
+    CHECK_EQ(s.module, name);
+    CHECK_EQ(s.offset, a - reinterpret_cast<uintptr_t>(image.dli_fbase));
+    CHECK_EQ(s.symbol, std::string("nxrt_symtest_marker"));
+    CHECK_EQ(s.sym_offset, 0u);
+    CHECK(!s.from_map);
+    const auto in = nxrt::symbols_lookup(a + 4);
+    CHECK_EQ(in.symbol, s.symbol);
+    CHECK_EQ(in.sym_offset, 4u);
+
+    char want[256];
+    std::snprintf(want, sizeof want, "%s+0x%llx (nxrt_symtest_marker+0x4)", name.c_str(),
+                  static_cast<unsigned long long>(s.offset + 4));
+    CHECK_EQ(nxrt::symbols_describe(a + 4), std::string(want));
+    CHECK_EQ(nxrt::symbols_describe(0), std::string("0x0"));
+}
+
+NXTEST(libc_address_reports_module) {
+    REQUIRE(nxrt::symbols_load_map() > 0);
+    void* fn = ::dlsym(RTLD_DEFAULT, "getpid");
+    REQUIRE(fn != nullptr);
+    Dl_info image{};
+    REQUIRE(::dladdr(fn, &image) != 0);
+    const auto s = nxrt::symbols_lookup(reinterpret_cast<uintptr_t>(fn));
+    CHECK_EQ(s.module, std::filesystem::path(image.dli_fname).filename().string());
+    CHECK_EQ(s.offset, reinterpret_cast<uintptr_t>(fn) - reinterpret_cast<uintptr_t>(image.dli_fbase));
+    CHECK(!s.from_map);
+}
+
+NXTEST(explicit_linker_map_is_unavailable) {
+    const size_t count = nxrt::symbols_load_map();
+    REQUIRE(count > 0);
+    CHECK_EQ(nxrt::symbols_load_map("/nxrt-no-such-dir/nope.map"), 0u);
+    CHECK_EQ(nxrt::symbols_load_map_text(""), 0u);
+    CHECK_EQ(nxrt::symbols_count(), count);
+}
+
+NXTEST(concurrent_lookup_during_elf_load) {
+    const size_t count = nxrt::symbols_load_map();
+    REQUIRE(count > 0);
+    const uint64_t a = reinterpret_cast<uintptr_t>(&nxrt_symtest_marker);
+    const auto name = std::filesystem::read_symlink("/proc/self/exe").filename().string();
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 20000; ++i) {
+                const uint64_t offset = static_cast<uint64_t>(i & 3);
+                const auto s = nxrt::symbols_lookup(a + offset);
+                if (s.symbol != "nxrt_symtest_marker" || s.module != name || s.sym_offset != offset) bad++;
+            }
+        });
+    }
+    threads.emplace_back([&] {
+        for (int i = 0; i < 50; ++i)
+            if (nxrt::symbols_load_map() != count) bad++;
+    });
+    for (auto& th : threads) th.join();
+    CHECK_EQ(bad.load(), 0);
+    CHECK_EQ(nxrt::symbols_count(), count);
+}
+#endif

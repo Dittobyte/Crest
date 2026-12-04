@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
+#include "test_platform.h"
 
 #include "nxrt/config.h"
 #include "nxrt/memory.h"
@@ -35,7 +36,7 @@ uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 // The access itself lives in a non-inlined callee: clang-cl's SEH only models faults at call sites (without
 // -fasync-exceptions), so a plain store inside the __try block would not reliably reach the handler.
-__declspec(noinline) void access_byte(uint64_t addr, bool write) {
+NXTEST_NOINLINE void access_byte(uint64_t addr, bool write) {
     if (write) {
         *reinterpret_cast<volatile uint8_t*>(addr) = 0x5A;
     } else {
@@ -46,7 +47,8 @@ __declspec(noinline) void access_byte(uint64_t addr, bool write) {
 
 // 1 when one byte at addr can be read (write = false) or written (write = true), 0 when it raises an access violation.
 // Kept free of C++ objects so that the __try block is legal.
-__declspec(noinline) int touch(uint64_t addr, bool write) {
+NXTEST_NOINLINE int touch(uint64_t addr, bool write) {
+#if defined(_WIN32)
     int ok = 1;
     __try {
         access_byte(addr, write);
@@ -54,6 +56,9 @@ __declspec(noinline) int touch(uint64_t addr, bool write) {
         ok = 0;
     }
     return ok;
+#else
+    return nxtest::guarded_call([=] { access_byte(addr, write); });
+#endif
 }
 
 uint32_t* word_at(uint64_t addr) { return reinterpret_cast<uint32_t*>(addr); }
@@ -240,7 +245,7 @@ NXTEST(heap_commit_counts_each_page_once) {
 // heap_rw_pages commit what they cover; a decommitted page still faults.
 NXTEST(heap_lazy_commit_on_first_use) {
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");   // the test process turns it off in the environment (test_main.cpp)
+    NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");   // the test process turns it off in the environment (test_main.cpp)
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     constexpr uint64_t kGran = 2ull << 20;
@@ -248,7 +253,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
     if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off (no section heap there)
         nxtest::skip("heap_lazy_commit is off on this host");
         mem::shutdown();
-        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
         return;
     }
     CHECK(mem::is_mapped(mem::kHeapBase, kPg));                  // but answers as mapped
@@ -273,7 +278,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
     CHECK(!touch(mem::kHeapBase + 8 * kGran, false));
     CHECK(!touch(mem::kHeapBase + 16 * kGran, false));            // past what heap_commit asked for
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+    NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
 }
 
 // [memory] heap_lazy_commit with several threads touching the same 2 MiB granules at once and no write-tracker handler installed (as at
@@ -281,7 +286,7 @@ NXTEST(heap_lazy_commit_on_first_use) {
 // (a boot crash on the laptop, 2026-11-23). touch() catches what the vectored handlers pass on, so a lost access shows as a failure here.
 NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");
+    NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "1");
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
     constexpr uint64_t kGran = 2ull << 20, kGrans = 48;
@@ -289,7 +294,7 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     if (mem::heap_committed() != 0) {   // Wine: lazy commit stays off
         nxtest::skip("heap_lazy_commit is off on this host");
         mem::shutdown();
-        _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+        NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
         return;
     }
     constexpr int kThreads = 8;
@@ -306,7 +311,7 @@ NXTEST(heap_lazy_commit_threads_racing_for_a_granule) {
     CHECK_EQ(lost.load(), 0);
     CHECK_EQ(mem::heap_committed(), kGrans * kGran);
     mem::shutdown();
-    _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+    NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
 }
 
 NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
@@ -422,6 +427,7 @@ NXTEST(heap_offset_of_primary_alias_and_unrelated) {
 // [memory] heap_section = 0 (what auto picks under Wine): private memory at kHeapBase, commit/decommit as with the section, no views.
 NXTEST(heap_private_memory_without_section) {
     mem::shutdown();
+    const std::string prev_section = nxrt::config_get_str("memory", "heap_section", "auto");
     nxrt::config_set("memory", "heap_section", "0");
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));
@@ -437,7 +443,7 @@ NXTEST(heap_private_memory_without_section) {
     CHECK(mem::heap_private_view(0, kGr) == nullptr);
     mem::shutdown();
     CHECK(!mem::heap_exists());
-    nxrt::config_set("memory", "heap_section", "auto");
+    nxrt::config_set("memory", "heap_section", prev_section.c_str());
     CHECK(mem::init());
     CHECK(mem::heap_create(kHeapSmall));                         // the region was released: a section fits again
     CHECK(mem::heap_has_section());
@@ -676,6 +682,8 @@ NXTEST(heap_protect_cycle_is_fast_with_full_heap) {
 }
 
 
+#if defined(_WIN32)
+// L3 leaves the unmapped-access decoder out of the Linux build.
 // [memory] unmapped_access points a lifted read of the null page area (or of a host reservation) at a zero block for one instruction:
 // the decoder must find the operand's base register, and refuse what it can't redirect.
 NXTEST(unmapped_accesses_find_the_base_register_of_the_faulting_instruction) {
@@ -786,3 +794,4 @@ NXTEST(unmapped_accesses_find_the_base_register_of_the_faulting_instruction) {
         if (ok) CHECK(ea == t.ea);
     }
 }
+#endif

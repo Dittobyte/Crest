@@ -6,6 +6,10 @@
 // after the join. Every wait has a 20 s deadline: a hung guest thread ends the run with exit code 3 instead of hanging CTest.
 #include <windows.h>
 
+#if !defined(_WIN32)
+#include <sched.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -173,8 +177,11 @@ bool has_line(const std::vector<LogLine>& v, const std::string& needle, int leve
     return false;
 }
 
+#if defined(_WIN32)
+// L6 supplies the Linux host affinity needed by the console-model probes.
 // Console-model helpers.
 int bit_of(uint64_t m) { return m ? __builtin_ctzll(m) : -1; }
+#endif
 
 // Expected band table, written from the scheduling model (six bands).
 int band_active(int nn) {
@@ -236,6 +243,8 @@ void fn_svc_child(::Ctx* c) {
 std::atomic<int> g_many{0};
 void fn_many(::Ctx*) { g_many.fetch_add(1); }
 
+#if defined(_WIN32)
+// L6 supplies the Linux host affinity needed by this probe.
 // Console-model probe: samples the host processor every 1 ms while it spins.
 struct Probe {
     int64_t spin_ns = 200 * kMs;
@@ -261,6 +270,7 @@ void fn_probe(::Ctx* c) {
         }
     }
 }
+#endif
 
 std::atomic<int64_t> g_dt5{-1}, g_dt0{-1}, g_dtm1{-1}, g_dtm2{-1};
 void fn_sleep_svc(::Ctx* c) {
@@ -353,6 +363,8 @@ NXTEST(thread_create_object_and_tls) {
     end_case();
 }
 
+#if defined(_WIN32)
+// L3 leaves unmapped-access recovery out of the Linux build.
 // [memory] unmapped_eden: a lifted function's reads of an unmapped address above 4 GiB (the tester's strstr pointer 0xf311f3bf0e) and
 // of a non-canonical one read 0, and its write there is dropped, as on Eden. The guest function here stands in for lifted code: it is
 // registered, so the fault handler treats it as the game's. Each access goes through a register loaded from memory, so the compiler
@@ -396,6 +408,7 @@ NXTEST(unmapped_eden_reads_zero_at_any_height) {
     mem::unmapped_set_eden_for_test(false);
     end_case();
 }
+#endif
 
 NXTEST(thread_start_runs_entry_on_host_thread) {
     begin();
@@ -686,6 +699,8 @@ NXTEST(main_thread_adopt_on_host_thread) {
 
 // ---- console core model ----------------------------------------------------------------------------------------------------------------------
 
+#if defined(_WIN32)
+// L6 supplies the Linux affinity changes these placement tests observe.
 NXTEST(console_core_placement) {
     begin();
     nxrt::config_set("sched", "affinity", "strict");   // the pinned placement of [sched] affinity = strict
@@ -808,6 +823,7 @@ NXTEST(set_core_mask_moves_running_thread) {
     CHECK(after_ok);
     CHECK(late >= 10);
 }
+#endif
 
 // ---- priority bands ----------------------------------------------------------------------------------------------------------------------------
 
@@ -862,10 +878,29 @@ NXTEST(started_thread_win32_priority_follows_bands) {
 
 // ---- config switch -------------------------------------------------------------------------------------------------------------------------------
 
+#if !defined(_WIN32)
+struct AffinityProbe {
+    cpu_set_t mask{};
+    bool read = false;
+};
+
+void fn_read_affinity(::Ctx* c) {
+    auto& probe = *reinterpret_cast<AffinityProbe*>(c->x[0]);
+    // The shim's thread ID is not a Linux TID. Read the affinity in the guest thread itself.
+    probe.read = ::sched_getaffinity(0, sizeof probe.mask, &probe.mask) == 0;
+    fn_wait_release(c);
+}
+#endif
+
 NXTEST(config_switch_console_cores) {
     begin();
+#if defined(_WIN32)
     DWORD_PTR proc = 0, sys = 0;
     GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys);
+#else
+    cpu_set_t proc{};
+    REQUIRE(::sched_getaffinity(0, sizeof proc, &proc) == 0);
+#endif
     k::sched_reset_for_tests();
     const bool capable = k::sched_info().active;
 
@@ -873,16 +908,27 @@ NXTEST(config_switch_console_cores) {
     k::sched_reset_for_tests();
     CHECK(!k::sched_info().active);
     g_release = false;
+#if defined(_WIN32)
     const uint32_t h = make_thread(fn_wait_release, 0, 44, 0, "unpinned");
+#else
+    AffinityProbe probe;
+    const uint32_t h = make_thread(fn_read_affinity, reinterpret_cast<uint64_t>(&probe), 44, 0, "unpinned");
+#endif
     REQUIRE(h);
     CHECK_EQ(k::thread_start(h), k::kOk);
     auto t = thread_of(h);
     REQUIRE(t);
+#if defined(_WIN32)
     GROUP_AFFINITY ga{};
     GetThreadGroupAffinity(static_cast<HANDLE>(t->host_handle), &ga);
     CHECK_EQ(static_cast<uint64_t>(ga.Mask), static_cast<uint64_t>(proc));
+#endif
     g_release = true;
     CHECK(join_guest(h, "unpinned"));
+#if !defined(_WIN32)
+    CHECK(probe.read);
+    CHECK(CPU_EQUAL(&proc, &probe.mask));
+#endif
 
     nxrt::config_set("sched", "console_cores", "1");
     k::sched_reset_for_tests();

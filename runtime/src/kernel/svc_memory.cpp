@@ -684,13 +684,30 @@ void map_physical_memory(::Ctx* c) {
             const uint64_t a = g + i * mem::kPage;
             if (!VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n * mem::kPage), MEM_COMMIT, PAGE_READWRITE)) {
                 NXLOG_E(kTag, "MapPhysicalMemory: committing %llx failed, error %lu", U(a), static_cast<unsigned long>(GetLastError()));
+#if !defined(_WIN32)
+                // Linux can commit earlier VMAs before refusing the rest of the run.
+                for (uint64_t j = 0; j < n; ++j) {
+                    const uint64_t page = a + j * mem::kPage;
+                    MEMORY_BASIC_INFORMATION mi{};
+                    if (VirtualQuery(reinterpret_cast<void*>(page), &mi, sizeof mi) && mi.State == MEM_COMMIT) {
+                        mem::vm_set(page, mem::kPage, mem::kMemAlias, kPermRW);
+                        it->second |= 1u << (i + j);
+                    }
+                }
+                if (!it->second && VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE)) g_phys.erase(it);
+#endif
                 svc_ret(c, kernel::kOutOfMemory);
                 return;
             }
             mem::vm_set(a, n * mem::kPage, mem::kMemAlias, kPermRW);
+#if !defined(_WIN32)
+            it->second |= static_cast<uint16_t>(((1u << n) - 1u) << i);
+#endif
             i += n - 1;
         }
+#if defined(_WIN32)
         it->second = static_cast<uint16_t>(it->second | add);
+#endif
     }
     NXLOG_D(kTag, "MapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));
     svc_ret(c, kernel::kOk);
@@ -726,17 +743,37 @@ void unmap_physical_memory(::Ctx* c) {
         auto it = g_phys.find(g);
         if (it == g_phys.end()) continue;
         const uint16_t drop = static_cast<uint16_t>(page_bits(g, addr, end) & it->second);
+#if defined(_WIN32)
         if (!drop) continue;
         it->second = static_cast<uint16_t>(it->second & ~drop);
         if (it->second == 0) {
             VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
+#else
+        if (!drop && it->second) continue;
+        if (drop == it->second) {
+            if (!VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE)) {
+                NXLOG_E(kTag, "UnmapPhysicalMemory: releasing %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
+                svc_ret(c, kernel::kOutOfMemory);
+                return;
+            }
+#endif
             mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             g_phys.erase(it);
             continue;
         }
         for (uint64_t i = 0; i < kGranulePages; ++i)
             if (drop & (1u << i)) {
+#if defined(_WIN32)
                 VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
+#else
+                if (!VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT)) {
+                    NXLOG_E(kTag, "UnmapPhysicalMemory: decommitting %llx failed, error %lu", U(g + i * mem::kPage),
+                            static_cast<unsigned long>(GetLastError()));
+                    svc_ret(c, kernel::kOutOfMemory);
+                    return;
+                }
+                it->second &= static_cast<uint16_t>(~(1u << i));
+#endif
                 mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
             }
     }

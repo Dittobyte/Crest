@@ -2,6 +2,7 @@ import { listen } from '@tauri-apps/api/event';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
 import { checkText, dumpText, stepDetail, stepTitle, toolText, toolHint } from '../rusttext.js';
+import { IS_LINUX, NATIVE_RUNNER } from '../host.js';
 
 // one listener for the session; the page being shown sets the handler
 let nupHandler = null;
@@ -60,7 +61,30 @@ function toolsHtml(tools) {
 }
 
 
-function stepsHtml(s) {
+/** Linux release package only (a checkout builds the Windows game): native Linux or the Windows build under Proton. The choice decides
+ *  which game Set up builds, so it comes before the steps. */
+function runnerHtml(runner, busy) {
+  const custom = runner !== '' && runner !== NATIVE_RUNNER;
+  const option = (id, ic, title, text) => {
+    const chosen = !custom && runner === id;
+    return `<button type="button" class="candidate runner-option ${chosen ? 'chosen' : ''}" id="runner-${id || 'proton'}" data-runner="${id}" aria-pressed="${chosen}" ${busy ? 'disabled' : ''}>
+        <span class="row between"><span class="runner-title">${icon(ic)}${esc(t(title))}</span>${chosen ? `<span class="chip ok">${icon('circle-check')}${esc(t('setup.runner.selected'))}</span>` : ''}</span>
+        <span class="dim">${esc(t(text))}</span>
+      </button>`;
+  };
+  return `
+    <div class="card" id="runner-card">
+      <h2>${icon('monitor')}${esc(t('setup.runner.title'))}</h2>
+      <p class="dim">${esc(t('setup.runner.intro'))}</p>
+      <div class="row runner-options">
+        ${option(NATIVE_RUNNER, 'gauge', 'setup.runner.native', 'setup.runner.nativeText')}
+        ${option('', 'package', 'setup.runner.proton', 'setup.runner.protonText')}
+      </div>
+      ${custom ? `<p class="faint">${esc(t('setup.runner.custom', { cmd: runner }))}</p>` : ''}
+    </div>`;
+}
+
+function stepsHtml(s, runnerSaving) {
   const p = s.progress;
   const running = p.state === 'running';
   const pct = p.total ? Math.floor((100 * p.done) / p.total) : 0;
@@ -79,7 +103,7 @@ function stepsHtml(s) {
         <div class="row">
           ${running
             ? `<button class="btn" id="setup-cancel">${icon('circle-x')}${esc(t('setup.pause'))}</button>`
-            : `<button class="btn ${s.complete ? '' : 'primary'}" id="setup-run" ${s.cpu_problem ? 'disabled' : ''}>${icon('hammer')}${esc(label)}</button>`}
+            : `<button class="btn ${s.complete ? '' : 'primary'}" id="setup-run" ${s.cpu_problem || runnerSaving ? 'disabled' : ''}>${icon('hammer')}${esc(label)}</button>`}
           ${s.complete && !running ? `<button class="btn primary" id="to-play">${icon('play')}${esc(t('setup.goToPlay'))}</button>` : ''}
           <button class="btn quiet" id="open-log">${icon('file-text')}${esc(t('setup.openFullLog'))}</button>
         </div>
@@ -96,6 +120,9 @@ export async function render(el, ctx) {
   let log = [];
   let nupBusy = false;
   let nupProgress = null;
+  let runnerSaving = false;
+  // still on this page (a redraw replaces the runner card, so its old element is no proof)
+  const onPage = () => el.isConnected && !!el.querySelector('#runner-card');
   const refresh = async () => {
     report = path && ov.repo_ok ? await api('validate_dump', { path }) : null;
     status = ov.repo_ok ? await api('setup_status') : null;
@@ -113,11 +140,14 @@ export async function render(el, ctx) {
 
   function bindSteps() {
     el.querySelector('#setup-run')?.addEventListener('click', async () => {
+      if (runnerSaving) return;
+      el.querySelectorAll('.runner-option').forEach((x) => { x.disabled = true; });   // the build takes the runner chosen now
       try {
         await api('start_setup');
         status = await api('setup_status');
         draw();
       } catch (e) {
+        el.querySelectorAll('.runner-option').forEach((x) => { x.disabled = false; });
         toast(errText(e), 'error');
       }
     });
@@ -167,8 +197,9 @@ export async function render(el, ctx) {
         ${status.cpu_problem ? `<div class="banner danger" id="cpu-problem">${icon('circle-x')}<div><strong>${esc(t('setup.cpuProblem'))}</strong> ${esc(status.cpu_problem)}</div></div>` : ''}
         ${!status.cpu_problem && status.cpu_note ? `<div class="banner info" id="cpu-note">${icon('info')}<div><strong>${esc(t('setup.cpuCompat'))}</strong> ${esc(status.cpu_note)}</div></div>` : ''}
 
+        ${IS_LINUX && status.package ? runnerHtml((cfg.runner || '').trim(), runnerSaving || status.progress.state === 'running') : ''}
         ${status.package ? '' : toolsHtml(status.tools)}
-        ${ok && saved === path ? stepsHtml(status) : ''}
+        ${ok && saved === path ? stepsHtml(status, runnerSaving) : ''}
 
         <div class="card">
           <h2>${icon('terminal')}${esc(t('setup.log'))}</h2>
@@ -218,6 +249,40 @@ export async function render(el, ctx) {
         toast(errText(e), 'error');
       }
     });
+    el.querySelector('#runner-card')?.querySelectorAll('.runner-option').forEach((b) => b.addEventListener('click', async () => {
+      if (runnerSaving) return;
+      const runner = b.dataset.runner;
+      // Set up reads the saved runner, so neither action can start again until the save finishes.
+      runnerSaving = true;
+      el.querySelectorAll('#setup-run, .runner-option').forEach((x) => { x.disabled = true; });
+      try {
+        // the config as saved now (Use these game files wrote the dump path since this page loaded), and no switch under a running Set up
+        const [fresh, now] = await Promise.all([api('get_config'), api('setup_status')]);
+        if (!onPage()) return;   // the player left the page meanwhile
+        Object.assign(cfg, fresh);
+        status = now;
+        const current = (fresh.runner || '').trim();
+        if (status.progress.state === 'running' || runner === current) {
+          if (status.progress.state === 'running') toast(t('setup.runner.busy'), 'error');
+          return;
+        }
+        const next = { ...fresh, runner };
+        // a custom command stays in Settings' "Custom command" field
+        if (current && current !== NATIVE_RUNNER) next.runner_custom = current;
+        await api('save_config', { config: next });
+        Object.assign(cfg, next);
+        status = await api('setup_status');
+        if (onPage()) toast(t(runner === NATIVE_RUNNER ? 'setup.runner.savedNative' : 'setup.runner.savedProton'), 'ok');
+      } catch (e) {
+        toast(errText(e), 'error');
+      } finally {
+        runnerSaving = false;
+        if (onPage()) {
+          draw();
+          el.querySelector(`.runner-option[data-runner="${runner}"]`)?.focus();
+        }
+      }
+    }));
     bindSteps();
   }
 
@@ -236,14 +301,16 @@ export async function render(el, ctx) {
     drawLog();
   });
   ctx.onSetup(async (p) => {
-    if (p.state === 'running' && status && status.progress.state === 'running' && status.progress.step === p.step) {
+    const wasRunning = status && status.progress.state === 'running';
+    if (p.state === 'running' && wasRunning && status.progress.step === p.step) {
       status = { ...status, progress: p };
     } else {
       status = await api('setup_status');
     }
     const card = el.querySelector('#steps-card');
-    if (card) {
-      card.outerHTML = stepsHtml(status);
+    // the runner tiles are disabled while Set up runs: a start or an end redraws the page with them
+    if (card && wasRunning === (status.progress.state === 'running')) {
+      card.outerHTML = stepsHtml(status, runnerSaving);
       refreshIcons();
       bindSteps();
     } else {

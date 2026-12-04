@@ -557,7 +557,12 @@ NXTEST(encoded_blocks_reach_the_cache) {
             }
             CHECK_EQ(files, static_cast<size_t>(1));
             // the same storage under another texture: the entry serves it (no transcode), with the blocks the GPU made
+#if defined(_WIN32)
             gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(b.t.get(), f); });
+#else
+            // This case checks the disk entry, not the stand-in used while a background cache read is pending.
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_exact(b.t.get(), f); });
+#endif
             CHECK(read_image(*r.dev, b.t.get(), b.L, true, got_b));
             CHECK_EQ(gpu_transcodes() - n0, 2ull);   // (the counter counts every upload of transcoded data, from the cache too)
             CHECK(got_a == got_b);

@@ -25,7 +25,11 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 
+#if defined(_WIN32)
 #pragma comment(lib, "synchronization.lib")   // WaitOnAddress / WakeByAddressSingle
+#else
+#include "../../os/nx_os_crest.h"
+#endif
 
 namespace nxrt::nvn::be::cmdq {
 namespace {
@@ -53,6 +57,9 @@ struct Queue {
     uint64_t tail_seen = 0;                   // producer: the consumer's progress as last read (re-read only when the ring looks full)
     uint32_t unpublished = 0;                 // producer: records written since the last publish
     alignas(64) std::atomic<uint64_t> pub{0}; // bytes the consumer may run
+#if !defined(_WIN32)
+    NxWait64 pub_wait;
+#endif
     alignas(64) std::atomic<uint64_t> tail{0};// bytes the consumer has run
     alignas(64) std::atomic<uint32_t> sleeping{0};
     std::atomic<uint32_t> active{0};          // a Scope is open: the worker spins between records instead of sleeping
@@ -71,7 +78,11 @@ thread_local bool t_q = false;               // this thread's calls are queued (
 inline size_t align16(size_t n) { return (n + 15) & ~size_t{15}; }
 
 void wake_worker() {
+#if defined(_WIN32)
     if (g_q->sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&g_q->pub);
+#else
+    if (g_q->sleeping.load(std::memory_order_seq_cst)) nx_os_wake64_one(&g_q->pub, &g_q->pub_wait);
+#endif
 }
 
 // Room for a record of `payload` bytes; returns where the payload goes. q_commit() publishes it.
@@ -145,7 +156,11 @@ void worker_main() {
             while ((p = q.pub.load(std::memory_order_acquire)) == t && __rdtsc() - t0 < spin) _mm_pause();
             if (p == t) {
                 q.sleeping.store(1, std::memory_order_seq_cst);
+#if defined(_WIN32)
                 if (q.pub.load(std::memory_order_seq_cst) == t && !q.stop.load()) WaitOnAddress(&q.pub, &t, sizeof t, 5);
+#else
+                nx_os_wait64(&q.pub, t, &q.pub_wait, 5, &q.stop);
+#endif
                 q.sleeping.store(0, std::memory_order_relaxed);
                 continue;
             }
@@ -747,7 +762,11 @@ void shutdown() {
     if (!g_q || !g_running) return;
     Queue& q = *g_q;
     q.stop.store(true);
+#if defined(_WIN32)
     WakeByAddressSingle(&q.pub);
+#else
+    nx_os_wake64_one(&q.pub, &q.pub_wait);
+#endif
     if (q.th.joinable()) q.th.join();
     g_running = false;
     // the wrappers stay: with no Scope open every call passes through
@@ -758,7 +777,11 @@ Scope::Scope() {
     on_ = true;
     t_q = true;
     g_q->active.store(1, std::memory_order_relaxed);
+#if defined(_WIN32)
     if (g_q->sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&g_q->pub);
+#else
+    wake_worker();
+#endif
 }
 
 Scope::~Scope() {

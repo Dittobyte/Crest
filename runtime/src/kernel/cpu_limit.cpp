@@ -2,6 +2,7 @@
 // [sched] cpu_limit: the process held to N physical cores for performance tests (nxrt/cpu_limit.h).
 #include "nxrt/cpu_limit.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 
 #include <algorithm>
@@ -119,3 +120,71 @@ int host_cores() {
 }
 
 }  // namespace nxrt
+#else
+#include <algorithm>
+#include <bit>
+#include <cctype>
+#include <mutex>
+#include <thread>
+
+#include "nx_os_crest.h"
+#include "nxrt/config.h"
+#include "nxrt/cpu_info.h"
+#include "nxrt/log.h"
+
+namespace nxrt {
+namespace {
+std::atomic<uint64_t> g_mask{0};
+std::atomic<int> g_cores{0};
+}  // namespace
+
+void cpu_limit_apply() {
+    const int64_t want = config_get_int("sched", "cpu_limit", 0);
+    if (want <= 0) return;
+    if (!config_get_bool("sched", "linux_affinity", false)) {
+        static std::once_flag once;
+        std::call_once(once, [] { NXLOG_W("sched", "Linux cpu_limit requires [sched] linux_affinity (L6)"); });
+        return;
+    }
+
+    const bool smt = config_get_bool("sched", "cpu_limit_smt", true);
+    std::string kind = config_get_str("sched", "cpu_limit_cores", "fast");
+    for (char& c : kind) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool slow = kind == "slow";
+    if (kind != "fast" && kind != "slow") NXLOG_W("sched", "[sched] cpu_limit_cores = %s is not fast or slow: fast", kind.c_str());
+    const uint64_t allowed = nx_os_sched_process_mask();
+    std::vector<NxOsSchedCore> cores;
+    for (auto core : nx_os_sched_cores()) {
+        core.mask &= allowed;
+        if (core.mask) cores.push_back(core);
+    }
+    std::stable_sort(cores.begin(), cores.end(), [slow](const auto& a, const auto& b) {
+        return slow ? a.capacity < b.capacity : a.capacity > b.capacity;
+    });
+    const size_t n = std::min(cores.size(), static_cast<size_t>(want));
+    uint64_t mask = 0;
+    for (size_t i = 0; i < n; ++i) mask |= smt ? cores[i].mask : cores[i].mask & (~cores[i].mask + 1);
+    if (!nx_os_sched_limit_process(mask)) {
+        NXLOG_W("sched", "Linux cpu_limit = %lld: could not restrict to mask 0x%llx, no limit",
+                static_cast<long long>(want), static_cast<unsigned long long>(mask));
+        return;
+    }
+    g_cores.store(static_cast<int>(n), std::memory_order_relaxed);
+    g_mask.store(mask, std::memory_order_release);
+    NXLOG_I("sched", "Linux cpu_limit = %lld (potato mode): %zu of %zu physical cores (%s), %d hardware threads, CPUs 0x%llx of 0x%llx",
+            static_cast<long long>(want), n, cores.size(), slow ? "slowest first" : "fastest first",
+            std::popcount(mask), static_cast<unsigned long long>(mask), static_cast<unsigned long long>(allowed));
+}
+
+bool cpu_limit_active() { return g_mask.load(std::memory_order_acquire) != 0; }
+unsigned host_threads() {
+    if (const uint64_t mask = g_mask.load(std::memory_order_acquire)) return static_cast<unsigned>(std::popcount(mask));
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+int host_cores() {
+    if (cpu_limit_active()) return g_cores.load(std::memory_order_relaxed);
+    return std::max(1, cpu::info().cores);
+}
+
+}  // namespace nxrt
+#endif

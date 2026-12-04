@@ -20,6 +20,10 @@
 #include "nxrt/kernel.h"
 #include "nxrt/svc.h"
 
+#if !defined(_WIN32)
+#include "svc_test_util.h"
+#endif
+
 NXTEST_GROUP(ipc)
 
 namespace {
@@ -295,15 +299,25 @@ NXTEST(buffers_round_trip_through_a_and_b) {
     REQUIRE(h != 0);
     std::vector<char> src = {'h', 'e', 'l', 'l', 'o', ',', ' ', 'n', 'x', 'r', 't'};
     std::vector<char> dst(src.size(), 0);
+#if defined(_WIN32)
     CHECK_MSG(reinterpret_cast<uint64_t>(src.data()) < kAddr39 && reinterpret_cast<uint64_t>(dst.data()) < kAddr39,
               "host buffers above 39 bits cannot be described in a message");
+#endif
     Message m = cmif(6);
     m.send.push_back(BufDesc{reinterpret_cast<uint64_t>(src.data()), src.size(), 0});
     m.recv.push_back(BufDesc{reinterpret_cast<uint64_t>(dst.data()), dst.size(), 0});
+#if !defined(_WIN32)
+    nxsvc::LowHipcBuffers low;
+    REQUIRE(low.stage(m));
+    CHECK(m.send[0].addr < kAddr39 && m.recv[0].addr < kAddr39);
+#endif
     Buf b;
     CHECK_EQ(send_msg(b, h, m), 0u);
     Reply r = reply_of(b);
     CHECK_EQ(result_of(r), 0u);
+#if !defined(_WIN32)
+    low.copy_back();
+#endif
     CHECK(std::string(dst.begin(), dst.end()) == "HELLO, NXRT");
 }
 

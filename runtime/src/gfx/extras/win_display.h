@@ -4,6 +4,10 @@
 // advanced-colour state and SDR white level, and a fresh DXGI factory for the luminance values. It never throws.
 #pragma once
 
+#if !defined(_WIN32)
+#include <cstdint>
+#endif
+
 namespace nxrt::extras {
 
 struct DisplayHdrInfo {
@@ -19,6 +23,14 @@ struct DisplayHdrInfo {
 
 // hwnd == nullptr: the primary monitor. Otherwise the monitor with the largest overlap with the window
 // (MonitorFromWindow with MONITOR_DEFAULTTONEAREST). Returns out->valid. out must not be null (returns false if it is).
+#if !defined(_WIN32)
+// Linux ignores hwnd and queries the SDL window. With no HDR properties, automatic output stays in SDR.
+#endif
 bool query_display_hdr(void* hwnd, DisplayHdrInfo* out);
+
+#if !defined(_WIN32)
+// The main thread gets the SDL property set; the render thread reads it without calling SDL_GetWindowProperties.
+void set_display_hdr_window_properties(uint32_t properties);
+#endif
 
 }  // namespace nxrt::extras

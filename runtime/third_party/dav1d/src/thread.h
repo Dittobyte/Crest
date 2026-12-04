@@ -132,6 +132,12 @@ static inline int pthread_cond_broadcast(pthread_cond_t *const cond) {
 #else
 
 #include <pthread.h>
+#if defined(__linux__)
+/* nxrt: keep upstream pthreads, but bracket task workers with the runtime's thread hook. */
+int dav1d_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                         void *(*func)(void*), void *arg);
+#define pthread_create dav1d_pthread_create
+#endif
 #if defined(__FreeBSD__)
  /* ALIGN from <sys/param.h> conflicts with ALIGN from "common/attributes.h" */
 #define _SYS_PARAM_H_

@@ -1,6 +1,7 @@
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t, getLang, listLangs, setLang } from '../i18n.js';
 import { fileDetail } from '../rusttext.js';
+import { IS_LINUX, NATIVE_RUNNER, nativeGame } from '../host.js';
 
 /*
  * Settings schema. Every key is described in runtime/docs/CONFIG.md.
@@ -10,8 +11,8 @@ import { fileDetail } from '../rusttext.js';
  * Text is a key into src/locales: `label` and `hint` are always translated, and an option name that contains a dot is a key
  * too (a plain name such as "720p" or "DLAA" is shown as it is).
  */
-// The WebKitGTK launcher on Linux (the Windows one is WebView2)
-const IS_LINUX = /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+const WINDOWS_PICTURE = new Set(['sr_tier', 'fsr_dll', 'dlss_dll', 'xess_dll', 'frame_gen']);
+const NATIVE_UPSCALERS = ['taau', 'bilinear'];
 
 const SECTIONS = [
   {
@@ -168,8 +169,7 @@ const SECTIONS = [
       // The Mods page's Browse tab (pages/mods.js, src-tauri/src/mod_browse.rs): off unless ticked; the featured list is the player's own choice.
       { id: 'mods_browse', type: 'toggle', label: 'settings.modsBrowse.label', sec: '', key: 'mods_browse', def: '0', hint: 'settings.modsBrowse.hint' },
       { id: 'mods_registry', type: 'text', label: 'settings.modsRegistry.label', sec: '', key: 'mods_registry', def: '', placeholder: 'settings.modsRegistry.placeholder', hint: 'settings.modsRegistry.hint' },
-      // Linux only: Crest.exe runs through Wine/Proton (launcher/src-tauri/src/play.rs runner())
-      ...(IS_LINUX ? [{ id: 'runner', type: 'text', label: 'settings.runner.label', sec: '', key: 'runner', def: '', placeholder: 'settings.runner.placeholder', hint: 'settings.runner.hint' }] : []),
+      ...(IS_LINUX ? [{ id: 'runner', type: 'runner', label: 'settings.runner.label', sec: '', key: 'runner', def: '', placeholder: 'settings.runner.placeholder', hint: 'settings.runner.hint' }] : []),
     ],
   },
 ];
@@ -232,7 +232,7 @@ const fwd = (s) => String(s).trim().replace(/\\/g, '/');
 const optName = (label) => (String(label).includes('.') ? t(label) : label);
 
 export async function render(el, ctx) {
-  const [cfg, status] = await Promise.all([api('get_config'), api('game_status')]);
+  const [cfg, status, setup] = await Promise.all([api('get_config'), api('game_status'), IS_LINUX ? api('setup_status') : null]);
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
   const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '', mods_browse: cfg.mods_browse ? '1' : '0', mods_registry: cfg.mods_registry || '' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
@@ -252,6 +252,7 @@ export async function render(el, ctx) {
     range: (f) => Math.round(clamp(parseFloat(get(f, f.key, f.def)) || 0, 0, f.max ?? 1) * 100),
     path: (f) => get(f, f.key, f.def),
     text: (f) => get(f, f.key, f.def),
+    runner: (f) => String(get(f, f.key, f.def)).trim(),
     number: (f) => String(get(f, f.key, f.def)),
     language: () => getLang(),
     preset: () => '',   // shown from the fields it sets (presetOf), never stored
@@ -269,6 +270,7 @@ export async function render(el, ctx) {
     range: (f, x) => [[f.sec, f.key, (x / 100).toFixed(2)]],
     path: (f, x) => [[f.sec, f.key, fwd(x)]],
     text: (f, x) => [[f.sec, f.key, String(x).trim()]],
+    runner: (f, x) => [[f.sec, f.key, x.trim()]],
     number: (f, x) => [[f.sec, f.key, String(clamp(parseInt(x, 10) || 0, f.min, f.max))]],
     language: () => [],
     preset: () => [],
@@ -281,7 +283,19 @@ export async function render(el, ctx) {
     model[f.id] = READ[f.type](f);
     orig[f.id] = JSON.stringify(model[f.id]);
   }
-  const dirtyFields = () => all.filter((f) => f.type !== 'preset' && JSON.stringify(model[f.id]) !== orig[f.id]);
+  const native = () => nativeGame(model.runner);
+  const offerNative = setup?.package || nativeGame(cfg.runner);
+  const runnerMode = () => native() ? NATIVE_RUNNER : model.runner ? 'custom' : 'auto';
+  let mode = runnerMode();
+  const savedCustomRunner = mode === 'custom' ? model.runner : String(cfg.runner_custom || '').trim();
+  let customRunner = savedCustomRunner;
+  const customRunnerValue = () => (mode === 'custom' ? model.runner : customRunner).trim();
+  const upscalerValue = (x) => {
+    const value = x.trim().toLowerCase();
+    return value === 'spatial' ? 'bilinear' : NATIVE_UPSCALERS.includes(value) ? value : 'taau';
+  };
+  const dirtyFields = () => all.filter((f) => f.type !== 'preset' &&
+    (JSON.stringify(model[f.id]) !== orig[f.id] || (f.id === 'runner' && customRunnerValue() !== savedCustomRunner)));
   const monitor = monitorSize();
 
   // ----- markup -----
@@ -291,6 +305,10 @@ export async function render(el, ctx) {
     // or added to the last group when the list has no such size.
     select: (f, x) => {
       let opts = f.options;
+      if (f.id === 'upscaler' && native()) {
+        opts = opts.filter(([v]) => NATIVE_UPSCALERS.includes(v));
+        x = upscalerValue(x);
+      }
       const mark = {};
       if (f.id === 'output' && monitor) {
         const v = `${monitor[0]}x${monitor[1]}`;
@@ -324,6 +342,11 @@ export async function render(el, ctx) {
     autonum: (f, x) => `<label class="switch"><input type="checkbox" data-f="${f.id}" data-part="auto" ${x.auto ? 'checked' : ''} ${dis(f)}>${esc(optName(f.autoLabel))}</label><input type="number" data-f="${f.id}" data-part="num" min="${f.min}" max="${f.max}" value="${esc(x.num)}" ${x.auto || !exists[f.file] ? 'disabled' : ''}><span class="unit">${esc(optName(f.unit))}</span>`,
     range: (f, x) => `<input type="range" data-f="${f.id}" min="0" max="${Math.round((f.max ?? 1) * 100)}" step="1" value="${x}" ${dis(f)}><span class="unit" data-readout="${f.id}" style="min-width: 4.5ch; text-align: right">${x}${esc(optName(f.unit || '%'))}</span>`,
     text: (f, x) => `<input type="text" data-f="${f.id}" spellcheck="false" placeholder="${esc(f.placeholder ? optName(f.placeholder) : '')}" value="${esc(x)}" ${dis(f)}>`,
+    runner: (f, x) => `<select id="runner-mode" aria-label="${esc(t(f.label))}">
+      ${[['auto', 'settings.runner.auto'], [NATIVE_RUNNER, 'settings.runner.native'], ['custom', 'settings.runner.custom']]
+        .filter(([value]) => value !== NATIVE_RUNNER || offerNative)
+        .map(([value, label]) => `<option value="${value}" ${value === mode ? 'selected' : ''}>${esc(t(label))}</option>`).join('')}
+      </select>${mode === 'custom' ? CONTROL.text(f, x) : ''}`,
     number: (f, x) => `<input type="number" data-f="${f.id}" min="${f.min}" max="${f.max}" value="${esc(x)}" ${dis(f)}>`,
     path: (f, x) => `<input type="text" data-f="${f.id}" spellcheck="false" placeholder="${esc(f.placeholder ? optName(f.placeholder) : '')}" value="${esc(x)}" ${dis(f)}><button class="btn" data-browse="${f.id}" ${dis(f)}>${icon('folder-open')}${esc(t('common.browse'))}</button>`,
     language: (f, x) => `<select data-f="${f.id}">${listLangs().map((l) => `<option value="${esc(l.code)}" ${l.code === x ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select>`,
@@ -374,6 +397,8 @@ export async function render(el, ctx) {
 
   function draw() {
     const sec = SECTIONS[tab];
+    const fields = native() ? sec.fields.filter((f) => !WINDOWS_PICTURE.has(f.id)).map((f) =>
+      f.id === 'upscaler' ? { ...f, hint: 'settings.upscaler.nativeHint' } : f) : sec.fields;
     el.innerHTML = `
       <div class="page">
         <div class="tabs">
@@ -383,7 +408,7 @@ export async function render(el, ctx) {
         </div>
         ${status.state === 'running' ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('settings.gameRunning'))}</div></div>` : ''}
         ${!data.controls_exists ? `<div class="banner info">${icon('info')}<div>${esc(t('settings.noControlsBefore'))}<code>${esc(data.game_dir)}</code>${esc(t('settings.noControlsAfter'))}</div></div>` : ''}
-        <div class="fields">${sec.fields.map((f) => fieldHtml({ ...f, file: sec.file })).join('')}</div>
+        <div class="fields">${fields.map((f) => fieldHtml({ ...f, file: sec.file, hint: f.id === 'runner' && mode !== 'custom' ? 'settings.runner.modeHint' : f.hint })).join('')}</div>
       </div>`;
     refreshIcons();
     bind();
@@ -420,7 +445,7 @@ export async function render(el, ctx) {
         // drawn from the fields it sets
       } else {
         const c = el.querySelector(`[data-f="${f.id}"]`);
-        if (c) c.value = x;
+        if (c) c.value = f.id === 'upscaler' && native() ? upscalerValue(x) : x;
       }
     }
     updateBar();
@@ -463,6 +488,7 @@ export async function render(el, ctx) {
   let checkSeq = 0;
   async function checkFiles() {
     const seq = ++checkSeq;
+    if (native()) return;
     const r = await api('upscaler_files', { fsrDir: fwd(model.fsr_dll || ''), dlssDir: fwd(model.dlss_dll || ''), xessDir: fwd(model.xess_dll || ''), frameGenDlss: model.frame_gen === 'dlss' })
       .catch(() => null);
     if (seq !== checkSeq || !r) return;
@@ -490,6 +516,13 @@ export async function render(el, ctx) {
 
   function bind() {
     const byId = Object.fromEntries(all.map((f) => [f.id, f]));
+    el.querySelector('#runner-mode')?.addEventListener('change', (event) => {
+      if (mode === 'custom') customRunner = model.runner;
+      mode = event.target.value;
+      model.runner = mode === 'custom' ? customRunner : mode === NATIVE_RUNNER ? NATIVE_RUNNER : '';
+      draw();
+      el.querySelector(mode === 'custom' ? '[data-f="runner"]' : '#runner-mode')?.focus();
+    });
     el.querySelectorAll('[data-f]').forEach((input) => {
       const f = byId[input.dataset.f];
       const part = input.dataset.part;
@@ -572,6 +605,8 @@ export async function render(el, ctx) {
 
   const revert = () => {
     for (const f of all) model[f.id] = JSON.parse(orig[f.id]);
+    mode = runnerMode();
+    customRunner = savedCustomRunner;
     draw();
   };
 
@@ -587,6 +622,9 @@ export async function render(el, ctx) {
   async function save() {
     const edits = [];
     const cfgNew = { ...cfg };
+    if (IS_LINUX && (model.runner !== JSON.parse(orig.runner) || customRunnerValue() !== savedCustomRunner)) {
+      cfgNew.runner_custom = customRunnerValue();
+    }
     for (const f of dirtyFields()) {
       for (const [sec, key, value] of WRITE[f.type](f, model[f.id])) {
         if (f.file === 'config') {

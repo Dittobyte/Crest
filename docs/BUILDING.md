@@ -94,6 +94,17 @@ or one `NX_TOOLCHAIN` folder for the runtime (see `runtime\scripts\env.cmd`), an
 
 Runtime tests: `pwsh -File runtime\scripts\build.ps1 -Test`.
 
+For the native Linux developer build, use CMake 3.29 or newer, Clang, LLD and Ninja. Point `FEFW_LIB_DIR` at the
+folder containing the six ELF archives and `main.sites` from your own lift.
+
+```sh
+env FEFW_LIB_DIR=/path/to/lifted/archives bash game-build/scripts/build_fefw.sh
+```
+
+Run `game-build/fefw/build/linux/Crest` from a separate run folder with the same `Crest.ini` layout and native paths.
+For a service boot test with no Vulkan device, set `[boot] gfx = none` and `max_seconds = 60`. The deadline writes a
+service summary and exits with code 124. There are no GPU replay counters in this mode.
+
 FSR 3 in a source build: put AMD's DLLs in `upscalers\fsr` next to `Crest.exe` or in the run folder (or name the folder in
 `[upscale] fsr_dll`): `amd_fidelityfx_upscaler_vk.dll` and `amd_fidelityfx_loader_vk.dll` from `Kits/FidelityFX/signedbin` of the
 [FSR SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) tag v2.4.0 for upscaling, and `amd_fidelityfx_vk.dll` from
@@ -102,21 +113,39 @@ signature checked) into the release package; they are never committed.
 
 ## Linux package
 
-On Linux the game still runs as `Crest.exe` through Proton or Wine; the launcher, the first-run build and the shader translator run
-natively. `fefw_build.py` builds the same `x86_64-windows-gnu` executable with the Linux build of Zig, and Play starts it through
-the launcher's **Runner** setting (empty: Steam's own Proton, else `umu-run`, else `wine`). The launcher writes the `Crest.ini` paths as `Z:/...` so they work
-under Wine and Proton, also when the game is started from Steam (**Add to Steam** on the Play page adds it as a non-Steam game).
-Updating from the launcher works the same way, with the release's `-linux-x64.tar.gz` asset in place of the `-win64.zip`.
+The Linux package includes `libfefw_rt.so` and the SDK for a native x86-64 player build. Bundled Zig builds a PIE for
+`x86_64-linux-gnu.2.35`. The resulting `Crest` looks for the runtime next to itself. For a manual build, run these
+commands from the extracted package.
+
+```
+tools/python/bin/python3 -I tools/build/fefw_build.py --target linux --exefs /path/to/exefs --game . --jobs 4
+./Crest --exefs exefs --romfs /path/to/romfs
+```
+
+The build command links the executable only. For rendering, translate your dump's shaders and set `[nvn] shader_cache`
+to the SPIR-V folder as in the developer build above.
+
+In the Linux release AppImage, choose **Settings → Launcher → Runner → Native (no Proton)**, save, then run **Set up**.
+The default is still Proton or Wine. Run Set up for each target whose game build is missing or out of date.
+Once both builds are ready, their Steam shortcuts can use the same run folder and `Crest.ini` without rewriting it. The launcher
+writes shared paths using Wine's root drive, which native Crest also understands. For a custom save folder shared between
+runners, use a relative path or a path like `Z:/home/deck/saves`.
+The native shortcut starts `Crest` directly. Windows code mods (`exefs/*.dll`), vendor upscalers and frame generation require the Windows build.
+
+To manually build `Crest.exe` for an external Proton or Wine runner, omit `--target linux`. The Windows runtime and SDK
+remain in the Linux package. To update a manual install, extract the new tarball over it and rerun the same build command.
 The launcher follows this repository's releases (`Dittobyte/Crest`). A fork can build one that follows its own: `FEFW_UPDATE_REPO=<owner>/<repo>` at build time, and `FEFW_BUILD_ID=<tag>`
 when its release tags are not version numbers (any other latest tag then counts as an update).
 
-The Linux package is made from the Windows one, after `make-release.ps1`, on x86_64 Linux or WSL2:
+The Linux package is made from the Windows one, after `make-release.ps1`, on x86_64 Linux or WSL2. It also needs a
+`libfefw_rt.so` built with Clang and `-DNXRT_LINUX_NATIVE=ON -DFEFW_RT_DLL=ON` from `game-build/fefw` (target
+`fefw_rt`). Build the library against glibc 2.35 or earlier. Release CI uses an Ubuntu 22.04 build container.
 
 ```
-game-build/scripts/make-release-linux.sh work/release/Crest-<version>-win64.zip
+bash game-build/scripts/make-release-linux.sh work/release/Crest-<version>-win64.zip --runtime build/linux-player-rt/libfefw_rt.so
 ```
 
-It keeps the runtime (`fefw_rt.dll`, `tools/build/sdk`), the lifter and the rest of the zip, and replaces the launcher (an AppImage
+It keeps `fefw_rt.dll` and the Windows SDK, adds `libfefw_rt.so` at the package root and in `tools/build/sdk`, and replaces the launcher (an AppImage
 built there), Python (a relocatable CPython from python-build-standalone with the same packages), Zig (same version) and the shader
 translator (`dotnet publish -r linux-x64`). It writes `work/release/Crest-<version>-linux-x64.tar.gz`.
 

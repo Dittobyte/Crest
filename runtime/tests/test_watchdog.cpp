@@ -3,6 +3,7 @@
 // compared as deltas because the counter is process-wide. The frame counter is process-wide too; the first case runs
 // before any tick in this group, so it also covers a freeze before the first frame.
 #include "test_framework.h"
+#include "test_platform.h"
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
@@ -27,7 +28,7 @@ NXTEST_GROUP(watchdog)
 using namespace std::chrono;
 
 // A busy host function the dump must name (symbolised through the linker map).
-extern "C" __declspec(noinline) void watchdog_test_spin(volatile bool* stop) {
+extern "C" NXTEST_NOINLINE void watchdog_test_spin(volatile bool* stop) {
     while (!*stop) _mm_pause();
 }
 
@@ -42,9 +43,14 @@ std::string exe_dir() {
 }
 
 std::string temp_file(const char* tag) {
+#if defined(_WIN32)
     char dir[MAX_PATH];
     DWORD n = GetTempPathA(MAX_PATH, dir);
     return std::string(dir, n) + "nxrt_wd_" + tag + ".txt";
+#else
+    return (std::filesystem::temp_directory_path() /
+            ("nxrt_wd_" + std::to_string(GetCurrentProcessId()) + "_" + tag + ".txt")).string();
+#endif
 }
 
 std::string read_file(const std::string& path) {
@@ -323,7 +329,11 @@ NXTEST(dump_names_symbolised_host_function) {
     spin.start();
     CHECK(wait_for([&] { return spin.ready.load(); }, 2000));
     std::this_thread::sleep_for(milliseconds(50));
+#if defined(_WIN32)
     CHECK_MSG(nxrt::symbols_load_map() > 0, "no linker map next to the exe");
+#else
+    CHECK_MSG(nxrt::symbols_load_map() > 0, "no ELF symbols in the exe");
+#endif
     const std::string d = nxrt::diag_thread_dump();
     spin.join();
     CHECK_MSG(has(d, "worker-spin"), "worker-spin missing from the dump");
@@ -331,7 +341,11 @@ NXTEST(dump_names_symbolised_host_function) {
 }
 
 NXTEST(dump_request_file_writes_dump) {
+#if defined(_WIN32)
     const std::string req = exe_dir() + "\\dump_threads";
+#else
+    const std::string req = exe_dir() + "/dump_threads";
+#endif
     const std::string rep = temp_file("request");
     std::remove(rep.c_str());
     FILE* f = std::fopen(req.c_str(), "wb");

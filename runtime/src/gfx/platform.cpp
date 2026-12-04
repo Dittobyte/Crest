@@ -16,6 +16,10 @@
 #include "nxrt/input.h"
 #include "nxrt/log.h"
 
+#if !defined(_WIN32)
+#include "extras/win_display.h"
+#endif
+
 namespace nxrt::platform {
 namespace {
 
@@ -24,6 +28,9 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 
 // All SDL state lives in this file. Everything runs on the thread that created the window.
 bool g_inited = false;
+#if !defined(_WIN32)
+SDL_InitFlags g_platform_flags = 0;
+#endif
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
 
@@ -349,6 +356,9 @@ bool init(const InitOptions& opt) {
         NXLOG_E(kTag, "SDL_Init failed: %s", SDL_GetError());
         return false;
     }
+#if !defined(_WIN32)
+    g_platform_flags = flags;
+#endif
     g_inited = true;
     g_quit = false;
     const int v = SDL_GetVersion();
@@ -366,7 +376,13 @@ void shutdown() {
         input::gamepad_remove_info(p.id);
     }
     g_pads.clear();
+#if defined(_WIN32)
     SDL_Quit();
+#else
+    // Audio owns its own SDL subsystem and may still be playing when the window closes.
+    SDL_QuitSubSystem(g_platform_flags);
+    g_platform_flags = 0;
+#endif
     g_inited = false;
     NXLOG_I(kTag, "shutdown");
 }
@@ -388,6 +404,9 @@ bool create_window(const WindowDesc& desc) {
         NXLOG_E(kTag, "SDL_CreateWindow failed: %s", SDL_GetError());
         return false;
     }
+#if !defined(_WIN32)
+    extras::set_display_hdr_window_properties(SDL_GetWindowProperties(g_window));
+#endif
     int pw = 0, ph = 0;
     current_pixel_size(&pw, &ph);
     NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f%s", desc.width, desc.height, pw, ph,
@@ -397,6 +416,9 @@ bool create_window(const WindowDesc& desc) {
 
 void destroy_window() {
     if (!g_window) return;
+#if !defined(_WIN32)
+    extras::set_display_hdr_window_properties(0);
+#endif
     SDL_DestroyWindow(g_window);
     g_window = nullptr;
 }
@@ -406,13 +428,21 @@ bool has_window() { return g_window != nullptr; }
 void* native_window() { return g_window; }
 
 void* native_hinstance() {
+#if defined(_WIN32)
     if (!g_window) return nullptr;
     return SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, nullptr);
+#else
+    return nullptr;
+#endif
 }
 
 void* native_hwnd() {
+#if defined(_WIN32)
     if (!g_window) return nullptr;
     return SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+#else
+    return nullptr;
+#endif
 }
 
 void set_window_title(const char* title) {

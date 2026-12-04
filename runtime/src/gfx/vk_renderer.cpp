@@ -535,7 +535,11 @@ struct Renderer::Impl {
             }
             if (!headless && es.hdr.mode == extras::HdrMode::Auto && !(di.valid && di.hdr_enabled)) {
                 // the NVIDIA driver lists HDR10 and scRGB surface formats whether or not Windows HDR is on for the monitor, so "auto" needs Windows' own answer
+#if defined(_WIN32)
                 if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but Windows does not report HDR on for this monitor (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
+#else
+                if (o10 || osc) NXLOG_I(kTag, "HDR: the surface lists HDR formats but SDL does not report HDR for this window (%s): SDR output (set [hdr] mode = on to force HDR)", di.how);
+#endif
                 o10 = osc = false;
             }
             const bool pick10 = game ? o10 : es.hdr.format == extras::HdrFormat::Hdr10 ? o10 : es.hdr.format == extras::HdrFormat::ScRgb ? false : o10;

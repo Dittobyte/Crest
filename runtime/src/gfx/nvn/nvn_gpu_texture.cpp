@@ -48,6 +48,9 @@
 #include "nvn_texprep.h"
 #include <windows.h>
 #include <psapi.h>
+#if !defined(_WIN32)
+#include "nx_os_crest.h"
+#endif
 #include "nvn_texup.h"
 #include "nvn_texture_layout.h"
 #include "tegra_tiling.h"
@@ -4434,6 +4437,7 @@ void buffer_views_forget(VkBuffer buffer) {
 
 }  // namespace gpu
 
+#if defined(_WIN32)
 // QueryWorkingSetEx in batches. One call over the whole list holds the process' working-set lock for all of it, and every thread of the process
 // that takes a page fault meanwhile waits: a call over a long session's 250,000 addresses stopped the game thread for 200-470 ms at every
 // loading screen and cutscene change (2026-11-22, 2.3 h on the desktop). Batches of 2048 let the faults through between them; `pause`
@@ -4540,6 +4544,29 @@ void log_ram_outside_heap(const char* why, uint64_t hb, uint64_t hs) {
                      : "not counted ([diag] census_heaps)",
             q.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
+#else
+void log_ram_outside_heap(const char* why, uint64_t hb, uint64_t hs) {
+    uint64_t rss = 0;
+    if (nx_os_rss_outside_range(hb, hs, rss)) {
+        NXLOG_I("nvn.census", "%s: RSS of host mappings outside the game heap %.0f MiB (includes aliased mappings)", why, rss / 1048576.0);
+    } else {
+        static const bool noted = [] {
+            NXLOG_W("nvn.census", "RSS outside the game heap is not available: could not read /proc/self/smaps");
+            return true;
+        }();
+        (void)noted;
+    }
+    // L11: map Linux allocator accounting to the detailed Windows heap census.
+    static const bool heaps_on = nxrt::config_get_bool("diag", "census_heaps", false);
+    if (heaps_on) {
+        static const bool noted = [] {
+            NXLOG_W("nvn.census", "process heap details are not available on Linux (L11)");
+            return true;
+        }();
+        (void)noted;
+    }
+}
+#endif
 
 // The RAM census. The memory line's footprint is private commit, and the game's heap is a pagefile-backed section, so it is not in it: the
 // heap pages the game has touched are RAM the log never showed (#126: 0.1 GB free of 7.9 GB with a 3.1 GB footprint). One QueryWorkingSetEx
@@ -4568,12 +4595,17 @@ void log_ram_census(const char* why) {
     m.owner.assign(m.n, 0);
     bool sampled = false;
     if (m.n) {
+#if defined(_WIN32)
         std::vector<PSAPI_WORKING_SET_EX_INFORMATION> v(m.n);
         for (size_t i = 0; i < m.n; ++i) v[i].VirtualAddress = reinterpret_cast<void*>(m.hb + i * kStep);
         if (query_working_set_batched(v.data(), m.n, false)) {
             sampled = true;
             for (size_t i = 0; i < m.n; ++i) m.in[i] = v[i].VirtualAttributes.Valid ? 1 : 0;
         }
+#else
+        sampled = nx_os_sample_resident_pages(m.hb, kStep, m.n, m.in.data());
+        if (!sampled) std::fill(m.in.begin(), m.in.end(), 0);
+#endif
     }
     for_each_pool_range([](uint64_t lo, uint64_t size, int kind, void* u) {
         Map& mm = *static_cast<Map*>(u);
@@ -4615,6 +4647,7 @@ void log_ram_census(const char* why) {
         kinds += buf;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#if defined(_WIN32)
     NXLOG_I("nvn.census",
             "%s: RAM: process working set %.0f MiB, private %.0f MiB; game heap %.0f MiB committed, %s%.0f MiB in RAM; of it under the game's GPU "
             "pools %.0f MiB (in RAM / pool size, MiB: %s; pools outside the heap %.0f), texture storage %.0f MiB (of %.0f; of textures whose image "
@@ -4623,6 +4656,17 @@ void log_ram_census(const char* why) {
             why, pmc.WorkingSetSize / mib, memguard_commit_bytes(pmc.PrivateUsage, pmc.PagefileUsage) / mib, mem::heap_committed() / mib, sampled ? "" : "(not sampled) ", heap_ram / mib,
             pooled / mib, kinds.c_str(), m.outside / mib, tex_ram / mib, tex_size / mib, tex_up / mib, (heap_ram - pooled) / mib,
             texprep::held_bytes() / mib, gpu::staging_ring_size() / mib, gpu::staging_fallback_bytes() / mib, ms);
+#else
+    // The shim reports RSS, not Windows private commit. mincore samples resident backing, including aliased pages.
+    NXLOG_I("nvn.census",
+            "%s: RAM: process RSS %.0f MiB; game heap %.0f MiB committed, %s%.0f MiB resident; of it under the game's GPU "
+            "pools %.0f MiB (resident / pool size, MiB: %s; pools outside the heap %.0f), texture storage %.0f MiB (of %.0f; of textures whose image "
+            "is uploaded %.0f), the rest of the heap %.0f MiB; ours: texture preparation %.0f MiB, staging ring %.0f MiB, staging past the ring so "
+            "far %.0f MiB; %.1f ms",
+            why, pmc.WorkingSetSize / mib, mem::heap_committed() / mib, sampled ? "" : "(not sampled) ", heap_ram / mib,
+            pooled / mib, kinds.c_str(), m.outside / mib, tex_ram / mib, tex_size / mib, tex_up / mib, (heap_ram - pooled) / mib,
+            texprep::held_bytes() / mib, gpu::staging_ring_size() / mib, gpu::staging_fallback_bytes() / mib, ms);
+#endif
     // the rest of the working set: a walk of the whole address space (about 0.2 s), on a thread of its own so the render thread does not wait
     std::string w = why;
     std::thread([w, hb = m.hb, hs = m.hs] { log_ram_outside_heap(w.c_str(), hb, hs); }).detach();

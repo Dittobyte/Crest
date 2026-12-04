@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Starts Crest.exe in the run folder, watches it, and reports how it ended. On Linux Crest.exe (a Windows program) runs through a
-//! runner: the launcher's `runner` setting, else Steam's own Proton, else umu-run, else wine.
+//! Starts the game in the run folder, watches it, and reports how it ended. On Linux an explicit native choice starts Crest
+//! directly. Otherwise Crest.exe runs through the configured runner, Steam's own Proton, umu-run, or Wine.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -67,7 +67,7 @@ fn report_files(dir: &Path, started: SystemTime) -> Vec<ReportFile> {
 /// `custom` (the runner setting, split into words like a shell does, so `"/path/Proton - Experimental/proton" run` works), else
 /// Steam's Proton (in the Steam Linux Runtime, as Steam starts a game), else umu-run, else wine.
 pub fn runner(custom: &str) -> Result<Vec<String>, String> {
-    if cfg!(windows) {
+    if cfg!(windows) || crate::host::native_game(custom) {
         return Ok(vec![]);
     }
     let words = words(custom);
@@ -230,10 +230,22 @@ fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
-/// The command that starts Crest.exe in the run folder `dir` through `runner` (runner()), with what the game needs around it:
+/// The command that starts the game in the run folder `dir`, directly or through `runner`:
 /// the host environment (not an AppImage's), the runner's NAME=value words, STEAM_COMPAT_MOUNTS for Steam's container, umu-run's GAMEID,
 /// NXRT_LAUNCHER_DIR, and no console window. Play and the pipeline build (pipelines.rs) start it the same way.
-pub fn game_command(exe: &Path, dir: &Path, launcher_dir: &Path, runner: &[String]) -> Command {
+pub fn game_command(exe: &Path, dir: &Path, launcher_dir: &Path, runner: &[String], native: bool) -> Command {
+    if native {
+        let exe = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let mut cmd = Command::new(exe);
+        crate::setup::host_env(&mut cmd);
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|k| k == "GAMEID" || ["WINE", "PROTON_", "STEAM_COMPAT_", "UMU_"].iter().any(|prefix| k.starts_with(prefix))) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.current_dir(dir).env("NXRT_LAUNCHER_DIR", crate::dump::game_path(launcher_dir, native));
+        return cmd;
+    }
     // leading NAME=value words are environment variables, as in a shell (there is none in between here)
     let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
     let (assign, words) = runner.split_at(n);
@@ -267,7 +279,7 @@ pub fn game_command(exe: &Path, dir: &Path, launcher_dir: &Path, runner: &[Strin
     if cfg!(windows) {
         cmd.env("NXRT_LAUNCHER_DIR", launcher_dir);
     } else {
-        cmd.env("NXRT_LAUNCHER_DIR", crate::dump::game_path(launcher_dir));
+        cmd.env("NXRT_LAUNCHER_DIR", crate::dump::game_path(launcher_dir, native));
     }
     #[cfg(windows)]
     {
@@ -282,27 +294,29 @@ pub fn start(app: &AppHandle, exe: &Path, game_dir: &Path, launcher_dir: &Path, 
     if busy(app) {
         return Err("The game is already running.".into());
     }
+    let native = crate::host::native_game(runner_setting);
+    let name = crate::host::game_exe_name(native);
     if !exe.is_file() {
-        return Err(format!("Crest.exe was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
+        return Err(format!("{name} was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
     }
     let runner = runner(runner_setting)?;
     let app2 = app.clone();
     let dir = game_dir.to_path_buf();
     let exe = exe.to_path_buf();
     let launcher_dir = launcher_dir.to_path_buf();
-    set_status(app, Status { state: "running".into(), message: "Starting Crest.exe...".into(), ..Default::default() });
+    set_status(app, Status { state: "running".into(), message: format!("Starting {name}..."), ..Default::default() });
     std::thread::spawn(move || {
-        let mut cmd = game_command(&exe, &dir, &launcher_dir, &runner);
+        let mut cmd = game_command(&exe, &dir, &launcher_dir, &runner, native);
         let started = SystemTime::now();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let what = if runner.is_empty() { String::new() } else { format!(" ({})", runner.join(" ")) };
-                set_status(&app2, Status { state: "exited".into(), crashed: true, message: format!("Could not start Crest.exe: {e}{what}"), ..Default::default() });
+                set_status(&app2, Status { state: "exited".into(), crashed: true, message: format!("Could not start {name}: {e}{what}"), ..Default::default() });
                 return;
             }
         };
-        set_status(&app2, Status { state: "running".into(), message: format!("Crest.exe started (process {})", child.id()), ..Default::default() });
+        set_status(&app2, Status { state: "running".into(), message: format!("{name} started (process {})", child.id()), ..Default::default() });
         if minimize {
             if let Some(w) = app2.get_webview_window("main") {
                 let _ = w.minimize();
@@ -329,16 +343,16 @@ pub fn start(app: &AppHandle, exe: &Path, game_dir: &Path, launcher_dir: &Path, 
             other_fatal = likely_cause(&std::fs::read_to_string(dir.join("Crest_crash.txt")).unwrap_or_default());
         }
         let message = match (&wait_err, code) {
-            (Some(e), _) => format!("Lost track of Crest.exe: {e}"),
-            (None, Some(0)) => "Crest.exe exited normally.".to_string(),
+            (Some(e), _) => format!("Lost track of {name}: {e}"),
+            (None, Some(0)) => format!("{name} exited normally."),
             (None, Some(_)) if other_fatal.is_some() => other_fatal.unwrap_or_default(),
             (None, Some(4)) if cpu_fatal => match crate::cpu::build_variant() {
                 // Crest.exe was built for another processor (the folder moved, the processor changed): Set up builds the one for this
-                Some(_) => "Crest.exe stopped before the game started: it was built for a processor with features this one lacks (Crest_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
-                None => "Crest.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). Crest_fatal.txt says which.".to_string(),
+                Some(_) => format!("{name} stopped before the game started: it was built for a processor with features this one lacks (Crest_fatal.txt says which). Run Set up again: it builds the version of the game for this processor."),
+                None => format!("{name} stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). Crest_fatal.txt says which."),
             },
-            (None, Some(c)) => format!("Crest.exe exited with code {} (0x{:08X}).", c, c as u32),
-            (None, None) => "Crest.exe was ended by the system.".to_string(),
+            (None, Some(c)) => format!("{name} exited with code {} (0x{:08X}).", c, c as u32),
+            (None, None) => format!("{name} was ended by the system."),
         };
         set_status(&app2, Status { state: "exited".into(), code, crashed, files, message, ..Default::default() });
         if minimize {
@@ -407,6 +421,38 @@ pub fn open_with_shell(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn command_runs_elf_directly_or_passes_the_pe_to_the_runner() {
+        let dir = Path::new("/srv/Crest run");
+        let launcher = Path::new("/opt/Crest package");
+        let custom = "WINEPREFIX=/prefix GAMEID=123 STEAM_COMPAT_MOUNTS=/srv /opt/umu-run --flag";
+        assert!(runner("native").unwrap().is_empty());
+        let compat = runner(custom).unwrap();
+        for (setting, name) in [("native", "Crest"), (custom, "Crest.exe")] {
+            let native = crate::host::native_game(setting);
+            let exe = dir.join(name);
+            let cmd = game_command(&exe, dir, launcher, &compat, native);
+            let env = |key: &str| cmd.get_envs().find_map(|(k, v)| (k == key).then_some(v).flatten());
+            assert_eq!(cmd.get_current_dir(), Some(dir));
+            if native {
+                assert_eq!(cmd.get_program(), exe.as_os_str());
+                assert_eq!(cmd.get_args().len(), 0);
+                assert_eq!(env("NXRT_LAUNCHER_DIR").unwrap(), "/opt/Crest package");
+                for key in ["WINEPREFIX", "GAMEID", "STEAM_COMPAT_MOUNTS"] {
+                    assert!(env(key).is_none());
+                }
+            } else {
+                assert_eq!(cmd.get_program(), "/opt/umu-run");
+                assert_eq!(cmd.get_args().collect::<Vec<_>>(), [std::ffi::OsStr::new("--flag"), exe.as_os_str()]);
+                assert_eq!(env("NXRT_LAUNCHER_DIR").unwrap(), "Z:/opt/Crest package");
+                assert_eq!(env("WINEPREFIX").unwrap(), "/prefix");
+                assert_eq!(env("GAMEID").unwrap(), "123");
+                assert_eq!(env("STEAM_COMPAT_MOUNTS").unwrap(), "/srv");
+            }
+        }
+    }
 
     #[test]
     fn a_fatal_file_gives_its_explanation() {

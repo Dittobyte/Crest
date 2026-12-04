@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
+#include "test_platform.h"
 #include "project_root.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <set>
+
+#if !defined(_WIN32)
+#include "nxrt/config.h"
+#endif
 
 #ifdef NXRT_TEST_GAME_REGISTER
 void NXRT_TEST_GAME_REGISTER();     // the test game (CMakeLists.txt NXRT_TEST_GAME): the tests run with its tables registered (docs/GAME_BOUNDARY.md)
@@ -36,17 +41,23 @@ int main(int argc, char** argv) {
     using namespace nxtest;
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // The write-watch tests count faults page by page: no [memory] write_watch_coalesce unless a test turns it on.
-    if (!std::getenv("NXRT_MEMORY_WRITE_WATCH_COALESCE")) _putenv_s("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
+    if (!std::getenv("NXRT_MEMORY_WRITE_WATCH_COALESCE")) NXTEST_SETENV("NXRT_MEMORY_WRITE_WATCH_COALESCE", "0");
 #ifdef NXRT_TEST_GAME_REGISTER
     NXRT_TEST_GAME_REGISTER();
 #endif
     // The runtime opens its shader cache only from [nvn] shader_cache / NXRT_NVN_SHADER_CACHE (no work-folder fallback),
     // so the test process points it at the game's cache unless the environment already sets it.
-    if (!std::getenv("NXRT_NVN_SHADER_CACHE") && !project_root().empty()) _putenv_s("NXRT_NVN_SHADER_CACHE", project_path("work/shader_cache/spirv").c_str());
+    if (!std::getenv("NXRT_NVN_SHADER_CACHE") && !project_root().empty()) NXTEST_SETENV("NXRT_NVN_SHADER_CACHE", project_path("work/shader_cache/spirv").c_str());
     // Tests count log lines: no [log] repeat_limit in the test process unless the environment asks for one.
-    if (!std::getenv("NXRT_LOG_REPEAT_LIMIT")) _putenv_s("NXRT_LOG_REPEAT_LIMIT", "0");
+    if (!std::getenv("NXRT_LOG_REPEAT_LIMIT")) NXTEST_SETENV("NXRT_LOG_REPEAT_LIMIT", "0");
     // The memory tests check what heap_commit commits: the heap is committed eagerly unless a test turns [memory] heap_lazy_commit on.
-    if (!std::getenv("NXRT_MEMORY_HEAP_LAZY_COMMIT")) _putenv_s("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+    if (!std::getenv("NXRT_MEMORY_HEAP_LAZY_COMMIT")) NXTEST_SETENV("NXRT_MEMORY_HEAP_LAZY_COMMIT", "0");
+#if !defined(_WIN32)
+    // The memory tests check the section heap (alias and private views), which [memory] heap_section = auto picks on Windows; native
+    // Linux picks private memory in auto mode (src/mem/memory.cpp heap_create), so the tests ask for the section. A config value, not
+    // the environment: the tests that check the private heap set their own value and restore this one.
+    nxrt::config_set("memory", "heap_section", "1");
+#endif
     if (argc >= 2 && !std::strcmp(argv[1], "--list")) {
         std::set<std::string> groups;
         for (auto& c : cases()) groups.insert(c.group);

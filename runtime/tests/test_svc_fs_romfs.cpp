@@ -6,7 +6,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#if defined(_WIN32)
 #include <winioctl.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -73,10 +78,14 @@ std::string utf8(const std::filesystem::path& p) {
 
 // Host paths of 240 characters or more get the extended-length prefix.
 std::filesystem::path long_path(const std::filesystem::path& p) {
+#if defined(_WIN32)
     const std::wstring w = p.wstring();
     if (w.size() < 240 || w.compare(0, 4, L"\\\\?\\") == 0) return p;
     if (w.compare(0, 2, L"\\\\") == 0) return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
     return std::filesystem::path(L"\\\\?\\" + w);
+#else
+    return p;
+#endif
 }
 
 // The temp folder for one test, always in extended-length form so that 255-character names fit.
@@ -85,10 +94,15 @@ struct TempTree {
     TempTree() {
         static std::atomic<unsigned> seq{0};
         std::error_code ec;
+#if defined(_WIN32)
         std::wstring base = std::filesystem::temp_directory_path(ec).wstring();
         while (!base.empty() && base.back() == L'\\') base.pop_back();   // the temp path ends with a separator
         root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
                                      std::to_wstring(seq++));
+#else
+        root = std::filesystem::temp_directory_path() /
+               ("nxrt_romfs_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(seq++));
+#endif
         std::filesystem::create_directories(root, ec);
     }
     ~TempTree() {
@@ -612,6 +626,7 @@ NXTEST(romfs_file_over_4gib) {
     TempTree t;
     const uint64_t kBig = 5ull << 30;
     const auto big = t.root / "a_big.bin";
+#if defined(_WIN32)
     HANDLE h = CreateFileW(big.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         nxtest::skip("cannot create the 5 GiB test file");
@@ -635,6 +650,22 @@ NXTEST(romfs_file_over_4gib) {
     DWORD wrote = 0;
     bool ok = SetFilePointerEx(h, at, nullptr, FILE_BEGIN) && WriteFile(h, marker.data(), 64, &wrote, nullptr) && wrote == 64;
     CloseHandle(h);
+#else
+    const int fd = ::open(big.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
+        nxtest::skip("cannot create the 5 GiB test file");
+        return;
+    }
+    // Extending with ftruncate leaves a hole instead of writing 5 GiB.
+    if (::ftruncate(fd, static_cast<off_t>(kBig)) != 0) {
+        ::close(fd);
+        nxtest::skip("the volume does not take a sparse 5 GiB file");
+        return;
+    }
+    const std::vector<uint8_t> marker = pattern(64, 99);
+    const bool ok = ::pwrite(fd, marker.data(), marker.size(), 0xFFFFFF00ll) == static_cast<ssize_t>(marker.size());
+    ::close(fd);
+#endif
     CHECK(ok);
     const std::vector<uint8_t> after = pattern(4100, 5);
     {

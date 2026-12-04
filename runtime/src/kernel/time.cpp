@@ -12,6 +12,9 @@
 #include "nxrt/game.h"
 #include "nxrt/tt.h"
 #include "kernel_internal.h"
+#if !defined(_WIN32)
+#include "../os/nx_os_crest.h"
+#endif
 
 namespace nxrt::kernel {
 
@@ -38,6 +41,7 @@ uint64_t system_tick() {
 // 1 ms or 15.6 ms grid, so the wait runs on a high-resolution waitable timer (100 ns units); Sleep() is only the fallback.
 // A zero or negative span yields, as on the console.
 namespace {
+#if defined(_WIN32)
 // [kernel] short_sleep = spin | wait | auto: how a sleep of 200 us or less is spent. spin (default) yields until the deadline, as before.
 // wait: a timed RtlWaitOnAddress on a word nobody wakes (under Wine a futex wait inside the process, on the host kernel's hrtimer), asked
 // for the span less the wait's learned lateness, the last kWaitSpinMaxNs spun through. Only under Wine; Windows always spins.
@@ -71,11 +75,29 @@ RtlWaitOnAddressFn short_wait_fn() {
     }();
     return fn;
 }
+#else
+// After Recompia (Dittobyte/Recompia, runtime/src/kernel/time.cpp at cc422cb3).
+// Use the same lateness correction as Wine, but sleep directly on the monotonic clock.
+bool short_wait_enabled() {
+    static const bool enabled = [] {
+        const std::string m = config_get_str("kernel", "short_sleep", "spin");
+        const bool wait = m == "wait" || m == "auto";
+        NXLOG_I("kernel", "short sleeps (up to 200 us): %s ([kernel] short_sleep = %s)",
+                wait ? "monotonic sleep, lateness corrected" : "yielded through", m.c_str());
+        return wait;
+    }();
+    return enabled;
+}
+#endif
 constexpr int64_t kWaitLateStartNs = 60000, kWaitMinNs = 20000, kWaitSpinMaxNs = 30000;   // Linux timer slack 50 us plus the wake-up
 std::atomic<int64_t> g_wait_late{kWaitLateStartNs};
 
+#if defined(_WIN32)
 void short_wait(RtlWaitOnAddressFn wait, int64_t ns) {
     static thread_local uint32_t word = 0;                  // nobody wakes it: the wait ends on its timeout
+#else
+void short_wait(int64_t ns) {
+#endif
     LARGE_INTEGER f, s, n;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&s);
@@ -97,6 +119,7 @@ void short_wait(RtlWaitOnAddressFn wait, int64_t ns) {
             return;
         }
         const int64_t ask = rem - late;
+#if defined(_WIN32)
         uint32_t expected = 0;
         LARGE_INTEGER span;
         span.QuadPart = -((ask + 99) / 100);
@@ -105,6 +128,19 @@ void short_wait(RtlWaitOnAddressFn wait, int64_t ns) {
         wait(&word, &expected, sizeof word, &span);
         QueryPerformanceCounter(&n);
         const int64_t took = (n.QuadPart - b.QuadPart) * 1000000000 / f.QuadPart;
+#else
+        // The POSIX performance counter is CLOCK_MONOTONIC in nanoseconds.
+        const int64_t before = n.QuadPart;
+        if (!nx_os_sleep_until_ns(static_cast<uint64_t>(before + ask))) {
+            do {
+                YieldProcessor();
+                QueryPerformanceCounter(&n);
+            } while (since(n) < ns);
+            return;
+        }
+        QueryPerformanceCounter(&n);
+        const int64_t took = n.QuadPart - before;
+#endif
         g_wait_late.store(std::clamp<int64_t>(late + (took - ask - late) / 8, 0, 500000), std::memory_order_relaxed);   // moving average of the overshoot
     }
 }
@@ -119,10 +155,17 @@ void sleep_once(int64_t ns) {
     // Short sleeps (polls such as Pokopia's GPU-fence wait, 100 us a round) overshoot to about half a millisecond on the timer: yield until the
     // deadline instead. Longer ones keep the timer (no busy waiting while a thread idles).
     if (ns <= 200000) {
+#if defined(_WIN32)
         if (RtlWaitOnAddressFn w = short_wait_fn()) {
             short_wait(w, ns);
             return;
         }
+#else
+        if (short_wait_enabled()) {
+            short_wait(ns);
+            return;
+        }
+#endif
         LARGE_INTEGER f, s, n;
         QueryPerformanceFrequency(&f);
         QueryPerformanceCounter(&s);

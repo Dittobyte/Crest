@@ -49,9 +49,16 @@ bool init(const InitOptions& opt) {
     if (*app_build()) NXLOG_I("runtime", "%s starting (ABI %s)", app_build(), abi_source());
     else NXLOG_I("runtime", "nxrt starting (ABI %s)", abi_source());
     cpu_limit_apply();          // [sched] cpu_limit (potato mode): before any thread pool sizes itself
+#if !defined(_WIN32)
+    kernel::sched_log_native();
+#endif
     if (opt.load_symbols) {
         size_t n = symbols_load_map();
+#if defined(_WIN32)
         NXLOG_I("runtime", "host symbols: %zu from the linker map%s%s", n, n ? " " : " (no map next to the exe or in its PDB's folder: host frames show module+offset only)", n ? symbols_map_path().c_str() : "");
+#else
+        NXLOG_I("runtime", "host symbols: %zu from ELF (executable and loaded libraries)", n);
+#endif
     }
     if (opt.crash_handler) crash_install();
     bool ok = true;
@@ -90,6 +97,9 @@ std::string summary() {
     std::string s;
     s += svc_summary() + "\n";
     s += ipc::ipc_summary();
+#if !defined(_WIN32)
+    if (s.back() != '\n') s += '\n';
+#endif
     s += "audio: " + audio::stats_report() + "\n";
     size_t stubs = 0, called_stubs = 0;
     for (auto& h : hle_list()) {
