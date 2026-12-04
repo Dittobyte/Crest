@@ -481,3 +481,12 @@ body[data-screen="title"] .page > p.faint { font-size: var(--font-size-xs); marg
 .mod-long { margin: 0; white-space: pre-line; max-height: 18em; overflow-y: auto; }
 .mod-shots { display: flex; gap: var(--space-2); overflow-x: auto; padding-bottom: var(--space-1); }
 .mod-shots img { flex: 0 0 auto; height: 150px; border: 1px solid var(--color-border); }
+/* Set up on Linux: native or Proton, two option tiles */
+.runner-options.row { display: grid; align-items: stretch; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--space-3); }
+.runner-option { font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.runner-option:hover:not(:disabled) { border-color: var(--color-border-strong); }
+.runner-option.chosen, .runner-option.chosen:hover { border-color: var(--color-select-border); }
+.runner-option:disabled { cursor: default; opacity: 0.6; }
+.runner-option:focus-visible { outline: 2px solid var(--color-select-border); outline-offset: 2px; }
+.runner-title { display: inline-flex; align-items: center; gap: var(--space-2); font-size: var(--font-size-lg); }
+.runner-title svg { color: var(--color-accent); width: 18px; height: 18px; }
