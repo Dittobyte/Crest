@@ -603,9 +603,20 @@ fn shader_pack_stamp(p: &Paths) -> PathBuf {
     p.spirv().with_extension("preload.pack.setup")
 }
 
+/// A pack is current when Set up built it for this translation (its stamp), or when it was written after the translation:
+/// play writes the same pack by itself (on installs set up before this step existed, or after a background rewrite).
 pub fn shader_pack_ok(p: &Paths) -> bool {
-    p.spirv().with_extension("preload.pack").is_file()
-        && shader_pack_marker(p).is_some_and(|m| fs::read_to_string(shader_pack_stamp(p)).is_ok_and(|s| s == m))
+    let pack = p.spirv().with_extension("preload.pack");
+    let Ok(pm) = fs::metadata(&pack) else { return false };
+    if !pm.is_file() {
+        return false;
+    }
+    let stamped = shader_pack_marker(p).is_some_and(|m| fs::read_to_string(shader_pack_stamp(p)).is_ok_and(|s| s == m));
+    let newer = match (pm.modified(), fs::metadata(p.spirv().join("results.tsv")).and_then(|m| m.modified())) {
+        (Ok(pack_time), Ok(results_time)) => pack_time >= results_time,
+        _ => false,
+    };
+    stamped || newer
 }
 
 fn shader_pack_step(r: &Runner, p: &Paths) -> bool {
@@ -1349,7 +1360,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shader_pack_stamp_tracks_translation_not_pack_rewrites() {
+    fn shader_pack_current_by_stamp_or_by_time() {
+        use std::time::{Duration, SystemTime};
         let root = std::env::temp_dir().join(format!("crest-pack-stamp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let p = Paths {
@@ -1365,17 +1377,23 @@ mod tests {
         fs::create_dir_all(p.spirv()).unwrap();
         let results = p.spirv().join("results.tsv");
         let pack = p.spirv().with_extension("preload.pack");
-        fs::write(&results, "translation one").unwrap();
-        fs::write(&pack, "pack from play").unwrap();
-        assert!(!shader_pack_ok(&p));
+        let t0 = SystemTime::now() - Duration::from_secs(3600);
+        let touch = |path: &Path, text: &str, at: SystemTime| {
+            fs::write(path, text).unwrap();
+            fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(at).unwrap();
+        };
+        touch(&results, "translation one", t0 + Duration::from_secs(60));
+        assert!(!shader_pack_ok(&p));                                         // no pack
+        touch(&pack, "pack from an earlier translation", t0);
+        assert!(!shader_pack_ok(&p));                                         // older than the translation, no stamp
         fs::write(shader_pack_stamp(&p), shader_pack_marker(&p).unwrap()).unwrap();
-        assert!(shader_pack_ok(&p));
-        fs::write(&pack, "pack rewritten in play order").unwrap();
-        assert!(shader_pack_ok(&p));
+        assert!(shader_pack_ok(&p));                                          // Set up built it for this translation
+        fs::remove_file(shader_pack_stamp(&p)).unwrap();
+        touch(&pack, "pack written by play", t0 + Duration::from_secs(120));
+        assert!(shader_pack_ok(&p));                                          // play wrote it after the translation
+        touch(&results, "a different translation", t0 + Duration::from_secs(180));
+        assert!(!shader_pack_ok(&p));                                         // translated again since
         fs::remove_file(&pack).unwrap();
-        assert!(!shader_pack_ok(&p));
-        fs::write(&pack, "pack restored").unwrap();
-        fs::write(&results, "a different translation").unwrap();
         assert!(!shader_pack_ok(&p));
         fs::remove_dir_all(&root).unwrap();
     }
