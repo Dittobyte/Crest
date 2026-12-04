@@ -65,7 +65,7 @@ export async function render(el, ctx) {
     else if (!chosen) problems.push(t('play.problemBadDump', { path: cfg.dump_dir, errors: report.errors.join(' ') }));
     else if (!setup.complete) problems.push(t(setup.progress.state === 'running' ? 'play.problemSetupRunning' : 'play.problemSetupUnfinished'));
     const ready = problems.length === 0;
-    const left = setup ? setup.steps.filter((x) => x.state !== 'done').map((x) => stepTitle(x)) : [];
+    const left = setup ? setup.steps.filter((x) => x.id !== 'shader_pack' && x.state !== 'done').map((x) => stepTitle(x)) : [];
 
     // The title list's Play entry starts the game (main.js clicks #play below); this page is the state of the install beside it.
     ctx.title({ ready, running });

@@ -330,6 +330,8 @@
     "setup.step.exe": "",
     "setup.step.harness": "",
     "setup.step.shaders": "",
+    "setup.step.shader_pack": "",
+    "setup.progress.shader_pack": "",
     "setup.step.ini": "",
     "setup.check.decrypted": "",
     "setup.check.version": "",

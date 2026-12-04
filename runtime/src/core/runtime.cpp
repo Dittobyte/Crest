@@ -40,8 +40,10 @@ bool g_up = false;
 bool init(const InitOptions& opt) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_up) return true;
-    const char* ini = opt.ini_path ? opt.ini_path : std::getenv("NXRT_INI");
-    config_load_file(ini && *ini ? ini : "nxrt.ini");
+    if (!opt.config_loaded) {
+        const char* ini = opt.ini_path ? opt.ini_path : std::getenv("NXRT_INI");
+        config_load_file(ini && *ini ? ini : "nxrt.ini");
+    }
     LogOptions lo;
     lo.path = opt.log_path;
     log_init(lo);

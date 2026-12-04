@@ -18,6 +18,7 @@
 #include <memory>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -296,6 +297,8 @@ public:
     // Opens `dir`: reads results.tsv once and indexes its lines by the hash in column 1. False (logged) if results.tsv
     // cannot be read or has no "resources" column. A cache opens once: a second open() returns false.
     bool open(const std::string& dir);
+    // Builds and publishes a pack without starting preload workers or opening the graphics device.
+    bool build_pack(const std::string& dir);
     // The stage whose code block is at `code` (guest = host memory) with control section `control`. Hashes the block,
     // loads <hash>.spv on first use and keeps the ShaderInfo for the life of the process (the pointer stays valid).
     // Null if there is no usable .spv (logged once per hash) or the control section is malformed.
@@ -337,18 +340,27 @@ private:
     void flush_order(const std::string& lines);
     std::unique_ptr<Preloaded> take_preloaded(const std::string& hash);
 
-    // The preload pack (<dir>.preload.pack, nvn_shaders.cpp "the preload pack"): the order file's .spv files in one file, zstd-compressed,
-    // written by the runtime after a run's boot preload and read instead of the separate files by the runs after it.
+    // The preload pack (<dir>.preload.pack): translated .spv files in one file, zstd-compressed and indexed by shader hash.
+    // Set up can build one before any play, and a background writer can stage an update for the next run.
     struct PackEntry {
         uint64_t offset;
         uint32_t csize, usize;
     };
+    struct PackFileStamp {
+        uint64_t size, mtime;
+        bool operator==(const PackFileStamp&) const = default;
+    };
+    static std::optional<PackFileStamp> pack_file_stamp(const std::wstring& path);
+    bool open_results(const std::string& dir);                         // open() or build_pack(), lock_ held
+    void read_order();                                                // fills pre_list_ and order_known_
+    void append_pack_tail(bool setup);                                // translated hashes not already in the order file
     void pack_open();                                                  // open(), lock_ held
     bool pack_read(const std::string& hash, std::string& out, bool* from_mem = nullptr);   // any thread, no lock
     bool read_spv(const std::string& hash, std::string& out, int* source = nullptr);       // the pack, else <dir>/<hash>.spv; source 1 pack in memory, 2 pack file, 3 .spv file
     void pack_prefetch();                                              // own thread
     void preload_done();                                               // the last preload worker as it ends
-    void pack_build(size_t missing);                                   // own thread
+    void pack_build(size_t missing);                                   // own thread, waits until after boot
+    bool pack_write(bool setup, size_t missing);                       // both writers use the same format
     void order_writer();                                               // own thread: appends new order-file lines every few seconds
     void note_load(int source, int64_t us);                            // load(): counters and the periodic line
     // [nvn] shader_pack_all: the pack holds every shader of results.tsv that has SPIR-V, the order file's first (pack_list_), so a shader the
@@ -366,6 +378,8 @@ private:
     std::atomic<uint64_t> ld_logged_ms_{0}, ld_logged_count_{0};
     void* pack_file_ = nullptr;                                        // HANDLE of preload.pack; set in open(), then read-only
     uint64_t pack_data_end_ = 0;
+    bool pack_needs_order_ = false;                                    // the pack was written without a recorded order
+    std::optional<PackFileStamp> results_stamp_;                       // results.tsv when this cache read it
     std::unordered_map<std::string, PackEntry> pack_;                  // the usable entries; set in open(), then read-only
     std::atomic<bool> pack_stop_{false};
     std::thread pack_prefetch_thread_, pack_build_thread_;

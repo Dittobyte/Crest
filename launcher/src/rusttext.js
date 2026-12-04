@@ -41,6 +41,7 @@ const DUMP_ERRORS = {
   'These game files are a different version from the one this recomp supports. Dump the supported update.': 'setup.err.differentVersion',
   'No usable game files found. The folder needs exefs/ (main, sdk, subsdk0, subsdk1, subsdk2, rtld, decrypted) and romfs/.': 'setup.err.noUsableFiles',
   'Setup finished. Press Play.': 'setup.doneMsg',
+  'Building the shader preload pack': 'setup.progress.shader_pack',
   'Paused. Set up continues where it stopped.': 'setup.pausedMsg',
   'Update cancelled.': 'about.cancelled',
   Installing: 'about.step.installing',

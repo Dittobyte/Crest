@@ -126,6 +126,9 @@ struct PipelineBuildResult {
 };
 bool build_pipelines(const PipelineBuildOptions& o, PipelineBuildResult* r);   // false: nothing could be done (see r->error)
 
+// Build the translated SPIR-V pack without installing the back end or creating a graphics device.
+bool build_shader_pack();
+
 struct BackendStats {
     uint64_t submits = 0, lists_replayed = 0, draws = 0, draws_skipped = 0, dispatches = 0, clears = 0, copies = 0, presents = 0;
     uint64_t passes = 0, pass_breaks = 0, pipelines_created = 0, pipeline_cache_hits = 0, descriptor_sets = 0;
