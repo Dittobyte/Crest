@@ -254,9 +254,11 @@ pub fn game_command(exe: &Path, dir: &Path, launcher_dir: &Path, runner: &[Strin
             cmd.env("STEAM_COMPAT_MOUNTS", m);
         }
     }
-    // umu-run wants a game id (it picks protonfixes for known games from it); "0" is the generic one its README uses
+    // umu-run wants a game id (it picks protonfixes for known games from it). Not "0": protonfixes splits the id at '-' and reads the
+    // second part (fix.py run_fix), so an id without a '-' ends Play with an IndexError before the game starts (UMU-Proton 11.0-2e).
+    // "umu-default" has no game-specific fix and gets only protonfixes' global default.
     if is_umu(runner) && std::env::var_os("GAMEID").is_none() && !assign.iter().any(|w| w.starts_with("GAMEID=")) {
-        cmd.env("GAMEID", "0");
+        cmd.env("GAMEID", "umu-default");
     }
     // Crest.exe reads Crest.ini from its working directory: every path comes from there
     cmd.current_dir(dir);
