@@ -59,6 +59,18 @@ pub fn game_path(p: &Path, native: bool) -> String {
     }
 }
 
+/// A path Crest.ini holds, as a path on this machine: the inverse of game_path (outside Windows, Wine's `Z:/x` is `/x`), and a
+/// relative value is relative to the game folder `dir`, as the game reads it.
+pub fn host_path(value: &str, dir: &Path) -> PathBuf {
+    let v = value.trim().replace('\\', "/");
+    if !cfg!(windows) {
+        if let Some(rest) = v.strip_prefix("Z:").or_else(|| v.strip_prefix("z:")) {
+            return PathBuf::from(rest);
+        }
+    }
+    dir.join(v) // join keeps an absolute value as it is
+}
+
 /// The builds of main the recomp supports: `BUILDS = { '<40 hex>': '<version>', ... }` in recomp/games/fefw/config.py.
 pub fn supported_builds(repo: &Path) -> Vec<(String, String)> {
     let text = fs::read_to_string(repo.join("recomp").join("games").join("fefw").join("config.py")).unwrap_or_default();
@@ -207,6 +219,10 @@ mod tests {
             assert_eq!(game_path(Path::new(r"C:\games\fefw\exefs"), false), "C:/games/fefw/exefs");
         } else {
             assert_eq!(game_path(Path::new("/home/deck/fefw/exefs"), false), "Z:/home/deck/fefw/exefs");
+        if !cfg!(windows) {
+            assert_eq!(host_path("Z:/home/deck/saves", Path::new("/g")), PathBuf::from("/home/deck/saves"));
+        }
+        assert_eq!(host_path("save", Path::new("/g")), Path::new("/g").join("save"));
         }
     }
 

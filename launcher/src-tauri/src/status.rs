@@ -12,10 +12,10 @@
 //! gets a Crest.ini copy of it (settings::game_ini), as the game does at its start.
 
 use super::{dump, game_dir_of, need_repo, nup, nup_dir, paths, settings, setup, Config};
-use crate::cli::{launcher_options, value};
+use crate::cli::{game_arg, launcher_options};
 use serde::Serialize;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The version of this JSON: a host refuses (or ignores) a format it does not know.
 const FORMAT: u32 = 1;
@@ -77,19 +77,22 @@ fn status(args: &[String]) -> Status {
     let native = crate::host::native_game(&cfg.runner);
     let repo = match need_repo(&cfg) {
         Ok(r) => r,
-        Err(e) => return answer("setup", e, vec![], files(&PathBuf::new(), None, native, None)),
+        // no package and no checkout around the launcher: the paths are where the package would have them
+        Err(e) => return answer("setup", e, vec![], files(&crate::exe_dir(), None, native, None)),
     };
     let install = game_dir_of(&cfg, &repo);
     let fallback = || files(&install, Some(&repo), native, None);
-    let Some(game) = value(args, "--game") else {
+    let Some(game) = game_arg(args) else {
         return answer("no_game", "No game files were given: --status needs --game <your dump folder or .nup file>.".into(), vec![], fallback());
     };
     cfg.dump_dir = game.clone();
-    if game.to_ascii_lowercase().ends_with(".nup") {
-        // prepare unpacks a .nup into the game folder; until it has, nothing in the package is the dump
+    // prepare unpacks a .nup into the game folder and the game reads that: the unpack counts, also when the package is gone since
+    let given = Path::new(&game);
+    if nup::is_named(given) {
         match nup_dir(&cfg) {
-            Ok(dir) if nup::unpacked(Path::new(&game), &dir) => cfg.dump_dir = dump::fwd(&dir),
-            _ => return answer("setup", "Your .nup package is not unpacked yet: Set up unpacks it.".into(), vec![], fallback()),
+            Ok(dir) if nup::unpacked(given, &dir) => cfg.dump_dir = dump::fwd(&dir),
+            _ if given.is_file() => return answer("setup", "Your .nup package is not unpacked yet: Set up unpacks it.".into(), vec![], fallback()),
+            _ => return answer("no_game", format!("The .nup package {game} was not found."), vec![], fallback()),
         }
     }
     let p = match paths(&cfg) {
@@ -120,7 +123,7 @@ fn files(install: &Path, repo: Option<&Path>, native: bool, p: Option<&setup::Pa
     let ini = crate::ini::Ini::parse(&std::fs::read_to_string(install.join(settings::GAME_INI)).unwrap_or_default());
     let at = |section: &str, key: &str, default: &str| {
         let v = ini.get(section, key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string());
-        dump::fwd(&install.join(v))   // join keeps an absolute value as it is
+        dump::fwd(&dump::host_path(&v, install))
     };
     let exe = match (p, repo) {
         (Some(p), _) => p.exe(),

@@ -35,6 +35,13 @@ pub fn value(args: &[String], name: &str) -> Option<String> {
     None
 }
 
+/// `--game`, made absolute against the current folder. A relative dump would be written into Crest.ini as it is, where the game
+/// reads it relative to its own folder, not the host's.
+pub fn game_arg(args: &[String]) -> Option<String> {
+    let given = value(args, "--game")?;
+    Some(std::path::absolute(&given).map(|p| crate::dump::fwd(&p)).unwrap_or(given))
+}
+
 /// The launcher's own options that change what Set up builds (its Settings page: build processes; on Linux the runner), read from its
 /// launcher.json in the app config folder as Tauri keeps it, without Tauri. A player who uses both this launcher and a host then
 /// gets the same build from either; without the file, the defaults.
@@ -83,6 +90,13 @@ mod tests {
     #[test]
     fn a_similar_option_is_not_taken_for_it() {
         assert_eq!(value(&args(&["--gamedir=x"]), "--game"), None);
+    }
+
+    #[test]
+    fn the_game_is_made_absolute() {
+        let g = game_arg(&args(&["--status", "--game=mydump"])).unwrap();
+        assert!(std::path::Path::new(&g).is_absolute(), "{g}");
+        assert!(g.ends_with("/mydump"), "{g}");
     }
 
     #[test]

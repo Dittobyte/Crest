@@ -218,6 +218,12 @@ fn stamp(nup: &Nup) -> String {
     format!("{}:{}{}", uuid_hex(&nup.uuid), nup.file_size, if has_addons { ":dlc" } else { "" })
 }
 
+/// Whether the game files a host names are a .nup package, by the name alone (the file need not exist any more): prepare and
+/// status then go by the unpack in the game folder (`unpacked`), not by the package.
+pub fn is_named(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nup"))
+}
+
 /// Whether `out` holds a finished unpack that extract would reuse for `nup_path`, without unpacking anything (`--status`). A package
 /// that is gone or cannot be read counts when `out` has a finished unpack: the game reads the unpacked files, not the package.
 pub fn unpacked(nup_path: &Path, out: &Path) -> bool {

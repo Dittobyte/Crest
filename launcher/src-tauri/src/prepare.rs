@@ -16,7 +16,7 @@
 //! Without --prepare the launcher starts as it always has.
 
 use super::{cpu, dump, jobs_of, nup, nup_dir, paths, settings, setup, Config};
-use crate::cli::{launcher_options, value};
+use crate::cli::{game_arg, launcher_options, value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -172,10 +172,6 @@ impl Drop for Heartbeat {
     }
 }
 
-fn is_nup(path: &Path) -> bool {
-    path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("nup"))
-}
-
 /// A .nup is unpacked as the Setup page's .nup button does (main.rs import_nup), into the same folder, and that folder is the dump.
 /// A finished unpack of the same package is reused.
 fn unpack(out: Out, cfg: &Config, nup_file: &Path, share: f64, cancel: &dyn Fn() -> bool) -> Result<PathBuf, String> {
@@ -217,7 +213,7 @@ const CANCELLED: &str = "Set up was cancelled. The next Set up keeps the steps t
 /// The headless setup. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
     let out = Out(if args.iter().any(|a| a == "--json") { Format::Json } else { Format::Plain });
-    let Some(game) = value(args, "--game") else {
+    let Some(game) = game_arg(args) else {
         return out.fail(Kind::Input, "No game files were given: --prepare needs --game <your dump folder or .nup file>.");
     };
     if let Some(why) = cpu::check() {
@@ -236,13 +232,21 @@ pub fn run(args: &[String]) -> i32 {
     // a .nup takes the first tenth of the bar; setup the rest
     let mut start = 0.0f64;
     let given = PathBuf::from(&game);
-    if is_nup(&given) {
-        match unpack(out, &cfg, &given, 0.1, &cancelled) {
-            Ok(dir) => cfg.dump_dir = dump::fwd(&dir),
-            Err(_) if cancelled() => return out.fail(Kind::Cancelled, CANCELLED),
-            Err(e) => return out.fail(Kind::Input, &e),
+    // a .nup that is gone still counts when the game folder has its finished unpack (the game reads that), as --status says
+    if nup::is_named(&given) {
+        if given.is_file() {
+            match unpack(out, &cfg, &given, 0.1, &cancelled) {
+                Ok(dir) => cfg.dump_dir = dump::fwd(&dir),
+                Err(_) if cancelled() => return out.fail(Kind::Cancelled, CANCELLED),
+                Err(e) => return out.fail(Kind::Input, &e),
+            }
+            start = 0.1;
+        } else {
+            match nup_dir(&cfg) {
+                Ok(dir) if nup::unpacked(&given, &dir) => cfg.dump_dir = dump::fwd(&dir),
+                _ => return out.fail(Kind::Input, &format!("The .nup package {game} was not found.")),
+            }
         }
-        start = 0.1;
     }
     let p = match paths(&cfg) {
         Ok(p) => p,
