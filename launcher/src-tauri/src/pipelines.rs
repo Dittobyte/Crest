@@ -87,17 +87,7 @@ fn keys_file(dir: &Path) -> PathBuf {
     let ini = crate::ini::Ini::parse(&std::fs::read_to_string(crate::settings::game_ini(dir)).unwrap_or_default());
     let v = ini.get("nvn", "pipeline_keys").unwrap_or_default().replace('\\', "/");
     let v = if v.trim().is_empty() { "pipeline_keys.bin".to_string() } else { v.trim().to_string() };
-    if !cfg!(windows) {
-        if let Some(rest) = v.strip_prefix("Z:").or_else(|| v.strip_prefix("z:")) {
-            return PathBuf::from(rest);
-        }
-    }
-    let p = PathBuf::from(&v);
-    if p.is_absolute() {
-        p
-    } else {
-        dir.join(p)
-    }
+    crate::dump::host_path(&v, dir)
 }
 
 /// The key file holds at least one record (16 bytes of header, then the records).

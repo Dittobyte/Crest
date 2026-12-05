@@ -3,9 +3,11 @@
 //! repository's own lift and build scripts on this PC, writes Crest.ini in a run folder and starts the game. It ships no game files.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 mod cpu;
 mod dump;
 mod host;
+mod host_settings;
 mod ini;
 mod locale;
 mod mod_browse;
@@ -18,6 +20,8 @@ mod play;
 mod prepare;
 mod settings;
 mod setup;
+mod status;
+mod std_handles;
 mod steam;
 mod update;
 
@@ -928,8 +932,8 @@ fn restart_launcher(app: AppHandle) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if prepare::wanted(&args) {
-        std::process::exit(prepare::run(&args));
+    if let Some(code) = cli::run(&args) {
+        std::process::exit(code);
     }
     if package_tools().is_some() {
         update::cleanup(&exe_dir());

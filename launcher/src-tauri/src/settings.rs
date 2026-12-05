@@ -158,9 +158,16 @@ pub fn relative_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+/// Crest.ini holds the paths setup owns, absolute as ensure_play_paths writes them or relative to the game folder as
+/// relative_play_paths leaves them after `--prepare` (the game reads both the same way). Accepting the relative form is what lets a
+/// prepared folder count as set up (setup::complete), for `--status` and for the next `--prepare` ("Already built").
 pub fn play_paths_ok(dir: &Path, p: &Paths) -> bool {
     let Ok(Some(ini)) = load(&game_ini(dir)) else { return false };
-    owned(p).iter().all(|(s, k, v)| ini.get(s, k).unwrap_or_default().replace('\\', "/") == *v)
+    let prefix = format!("{}/", crate::dump::game_path(dir, false).trim_end_matches('/'));
+    owned(p).iter().all(|(s, k, v)| {
+        let have = ini.get(s, k).unwrap_or_default().replace('\\', "/");
+        have == *v || (!have.is_empty() && v.strip_prefix(&prefix) == Some(have.as_str()))
+    })
 }
 
 /// The shipped language tables (`locales\*.ini`), from the package next to the launcher or from the checkout.
@@ -268,6 +275,8 @@ mod tests {
         assert_eq!(ini.get("fs", "save_dir").unwrap_or_default(), "save");
         // outside the game folder: left absolute
         assert_eq!(ini.get("aoc", "dir").unwrap_or_default(), crate::dump::game_path(&elsewhere.join("dlc"), false));
+        // the relative form still counts as written (setup::complete after --prepare)
+        assert!(play_paths_ok(&dir, &p));
         let _ = fs::remove_dir_all(&dir);
     }
     use super::*;

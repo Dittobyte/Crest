@@ -1,0 +1,2069 @@
+{
+  "format": 1,
+  "generated_by": "launcher/scripts/gen-host-settings.mjs from launcher/src/settings-schema.js",
+  "languages": [
+    "en",
+    "zh"
+  ],
+  "files": {
+    "game": {
+      "name": "Crest.ini"
+    },
+    "controls": {
+      "name": "controls.ini",
+      "created_by_game": true
+    }
+  },
+  "sections": [
+    {
+      "id": "picture",
+      "title": {
+        "key": "settings.sec.picture",
+        "en": "Picture",
+        "zh": "画面"
+      },
+      "tab": {
+        "key": "settings.tab.picture",
+        "en": "Picture",
+        "zh": "画面"
+      },
+      "file": "game",
+      "fields": [
+        {
+          "id": "preset",
+          "label": {
+            "key": "settings.preset.label",
+            "en": "Graphics preset",
+            "zh": "画质预设"
+          },
+          "help": {
+            "key": "settings.preset.hint",
+            "en": "Sets Render scale, Shadow map size, Quality and the four detail settings together. Low: 50% render, 1024 shadows, handheld effects, reduced reflections, no ambient occlusion, simpler crowds and scenery, for a slower GPU (the detail settings apply at the next start). Medium: the console's picture (the defaults). High: 67% render, 4096 shadows, docked effects. Ultra: native render (DLAA), 8192 shadows, docked effects, about 1.3 GB more video memory. Changing one of them afterwards shows Custom. Output resolution and the upscaler are not changed. The same presets are in the game's Recomp Options and the F1 menu.",
+            "zh": "同时设置渲染比例、阴影贴图尺寸、画质与四项细节设置。低：50% 渲染、1024 阴影、掌机特效、降低反射、关闭环境光遮蔽、简化人群与场景，适合较慢的显卡（细节设置在下次启动时生效）。中：主机画面（默认值）。高：67% 渲染、4096 阴影、底座特效。极高：原生渲染（DLAA）、8192 阴影、底座特效，约多占 1.3 GB 显存。之后单独修改其中任何一项会显示为“自定义”。不会改动输出分辨率与超分方式。游戏内的 Recomp Options 与 F1 菜单中有相同的预设。"
+          },
+          "type": "select",
+          "stored": false,
+          "defaults": {
+            "fefw.render_ratio": "0",
+            "fefw.shadow_size": "0",
+            "fefw.quality": "console",
+            "fefw.reflections": "full",
+            "fefw.ambient_occlusion": "1",
+            "fefw.crowd_detail": "full",
+            "fefw.scenery_detail": "full"
+          },
+          "options": [
+            {
+              "value": "low",
+              "label": {
+                "key": "settings.preset.low",
+                "en": "Low",
+                "zh": "低"
+              },
+              "set": {
+                "fefw.render_ratio": "0.5",
+                "fefw.shadow_size": "1024",
+                "fefw.quality": "handheld",
+                "fefw.reflections": "reduced",
+                "fefw.ambient_occlusion": "0",
+                "fefw.crowd_detail": "reduced",
+                "fefw.scenery_detail": "reduced"
+              }
+            },
+            {
+              "value": "medium",
+              "label": {
+                "key": "settings.preset.medium",
+                "en": "Medium (console)",
+                "zh": "中（主机）"
+              },
+              "set": {
+                "fefw.render_ratio": "0",
+                "fefw.shadow_size": "0",
+                "fefw.quality": "console",
+                "fefw.reflections": "full",
+                "fefw.ambient_occlusion": "1",
+                "fefw.crowd_detail": "full",
+                "fefw.scenery_detail": "full"
+              }
+            },
+            {
+              "value": "high",
+              "label": {
+                "key": "settings.preset.high",
+                "en": "High",
+                "zh": "高"
+              },
+              "set": {
+                "fefw.render_ratio": "0.67",
+                "fefw.shadow_size": "4096",
+                "fefw.quality": "docked",
+                "fefw.reflections": "full",
+                "fefw.ambient_occlusion": "1",
+                "fefw.crowd_detail": "full",
+                "fefw.scenery_detail": "full"
+              }
+            },
+            {
+              "value": "ultra",
+              "label": {
+                "key": "settings.preset.ultra",
+                "en": "Ultra",
+                "zh": "极高"
+              },
+              "set": {
+                "fefw.render_ratio": "1.0",
+                "fefw.shadow_size": "8192",
+                "fefw.quality": "docked",
+                "fefw.reflections": "full",
+                "fefw.ambient_occlusion": "1",
+                "fefw.crowd_detail": "full",
+                "fefw.scenery_detail": "full"
+              }
+            }
+          ]
+        },
+        {
+          "id": "output",
+          "label": {
+            "key": "settings.output.label",
+            "en": "Output resolution",
+            "zh": "输出分辨率"
+          },
+          "help": {
+            "key": "settings.output.hint",
+            "en": "The size the game draws its picture, UI and effects at, not the size of the window. For an ultrawide monitor pick its size under 21:9 or 32:9 (the entry marked as this monitor), keep Ultrawide on Auto, and set the window mode to Borderless on the Window tab so the picture fills the screen. Above 3840 x 2160 the shape is kept and drawn smaller, then scaled up. Applies at the next start.",
+            "zh": "游戏绘制画面、界面与特效的尺寸，而不是窗口尺寸。超宽屏显示器请在 21:9 或 32:9 分组中选择它的尺寸（标有“此显示器”的一项），超宽屏保持“自动”，并在“窗口”页把窗口模式设为无边框，使画面铺满屏幕。超过 3840 x 2160 时保持比例缩小绘制，再放大显示。下次启动生效。"
+          },
+          "type": "select",
+          "key": "fefw.output",
+          "defaults": {
+            "fefw.output": "console"
+          },
+          "options": [
+            {
+              "value": "720p",
+              "label": {
+                "en": "1280 x 720",
+                "zh": "1280 x 720"
+              },
+              "group": {
+                "key": "settings.output.group169",
+                "en": "Standard 16:9",
+                "zh": "标准 16:9"
+              },
+              "set": {
+                "fefw.output": "720p"
+              }
+            },
+            {
+              "value": "1080p",
+              "label": {
+                "en": "1920 x 1080",
+                "zh": "1920 x 1080"
+              },
+              "group": {
+                "key": "settings.output.group169",
+                "en": "Standard 16:9",
+                "zh": "标准 16:9"
+              },
+              "set": {
+                "fefw.output": "1080p"
+              }
+            },
+            {
+              "value": "1440p",
+              "label": {
+                "en": "2560 x 1440",
+                "zh": "2560 x 1440"
+              },
+              "group": {
+                "key": "settings.output.group169",
+                "en": "Standard 16:9",
+                "zh": "标准 16:9"
+              },
+              "set": {
+                "fefw.output": "1440p"
+              }
+            },
+            {
+              "value": "2160p",
+              "label": {
+                "en": "3840 x 2160 (4K)",
+                "zh": "3840 x 2160 (4K)"
+              },
+              "group": {
+                "key": "settings.output.group169",
+                "en": "Standard 16:9",
+                "zh": "标准 16:9"
+              },
+              "set": {
+                "fefw.output": "2160p"
+              }
+            },
+            {
+              "value": "2560x1080",
+              "label": {
+                "en": "2560 x 1080",
+                "zh": "2560 x 1080"
+              },
+              "group": {
+                "key": "settings.output.group219",
+                "en": "Ultrawide 21:9",
+                "zh": "超宽屏 21:9"
+              },
+              "set": {
+                "fefw.output": "2560x1080"
+              }
+            },
+            {
+              "value": "3440x1440",
+              "label": {
+                "en": "3440 x 1440",
+                "zh": "3440 x 1440"
+              },
+              "group": {
+                "key": "settings.output.group219",
+                "en": "Ultrawide 21:9",
+                "zh": "超宽屏 21:9"
+              },
+              "set": {
+                "fefw.output": "3440x1440"
+              }
+            },
+            {
+              "value": "3840x1600",
+              "label": {
+                "en": "3840 x 1600",
+                "zh": "3840 x 1600"
+              },
+              "group": {
+                "key": "settings.output.group219",
+                "en": "Ultrawide 21:9",
+                "zh": "超宽屏 21:9"
+              },
+              "set": {
+                "fefw.output": "3840x1600"
+              }
+            },
+            {
+              "value": "5120x2160",
+              "label": {
+                "key": "settings.output.uw5120x2160",
+                "en": "5120 x 2160 (drawn at 3840 x 1620)",
+                "zh": "5120 x 2160（按 3840 x 1620 绘制）"
+              },
+              "group": {
+                "key": "settings.output.group219",
+                "en": "Ultrawide 21:9",
+                "zh": "超宽屏 21:9"
+              },
+              "set": {
+                "fefw.output": "5120x2160"
+              }
+            },
+            {
+              "value": "3840x1080",
+              "label": {
+                "en": "3840 x 1080",
+                "zh": "3840 x 1080"
+              },
+              "group": {
+                "key": "settings.output.group329",
+                "en": "Super ultrawide 32:9",
+                "zh": "带鱼屏 32:9"
+              },
+              "set": {
+                "fefw.output": "3840x1080"
+              }
+            },
+            {
+              "value": "5120x1440",
+              "label": {
+                "key": "settings.output.uw5120",
+                "en": "5120 x 1440 (drawn at 3840 x 1080)",
+                "zh": "5120 x 1440（按 3840 x 1080 绘制）"
+              },
+              "group": {
+                "key": "settings.output.group329",
+                "en": "Super ultrawide 32:9",
+                "zh": "带鱼屏 32:9"
+              },
+              "set": {
+                "fefw.output": "5120x1440"
+              }
+            },
+            {
+              "value": "console",
+              "label": {
+                "key": "settings.output.console",
+                "en": "Console (docked 1440p)",
+                "zh": "主机模式（底座 1440p）"
+              },
+              "group": {
+                "key": "settings.output.groupOther",
+                "en": "Other",
+                "zh": "其他"
+              },
+              "set": {
+                "fefw.output": "console"
+              }
+            },
+            {
+              "value": "window",
+              "label": {
+                "key": "settings.output.window",
+                "en": "Window size at start",
+                "zh": "启动时窗口尺寸"
+              },
+              "group": {
+                "key": "settings.output.groupOther",
+                "en": "Other",
+                "zh": "其他"
+              },
+              "set": {
+                "fefw.output": "window"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ultrawide",
+          "label": {
+            "key": "settings.ultrawide.label",
+            "en": "Ultrawide",
+            "zh": "超宽屏"
+          },
+          "help": {
+            "key": "settings.ultrawide.hint",
+            "en": "Auto: with a 21:9 or 32:9 Output resolution (or the window size at start in a wide window) the 3D view gets wider and the menus, HUD and movies stay in the centre at 16:9. Off stretches the 16:9 picture to the wide output. The window size alone does not make the picture wide: the Output resolution does.",
+            "zh": "自动：输出分辨率为 21:9 或 32:9（或在宽窗口下启动时的窗口尺寸）时，3D 视野变宽，菜单、HUD 与影片保持在中央的 16:9 区域。关闭则把 16:9 画面拉伸到宽输出。只改窗口尺寸不会让画面变宽，决定画面形状的是输出分辨率。"
+          },
+          "type": "toggle",
+          "key": "fefw.ultrawide",
+          "defaults": {
+            "fefw.ultrawide": "auto"
+          },
+          "on": "auto",
+          "off": "off",
+          "on_label": {
+            "key": "settings.ultrawide.auto",
+            "en": "Auto",
+            "zh": "自动"
+          },
+          "off_label": {
+            "key": "settings.ultrawide.off",
+            "en": "Off",
+            "zh": "关闭"
+          }
+        },
+        {
+          "id": "render_ratio",
+          "label": {
+            "key": "settings.renderRatio.label",
+            "en": "Render scale",
+            "zh": "渲染比例"
+          },
+          "help": {
+            "key": "settings.renderRatio.hint",
+            "en": "3D render size per side, as a share of the output. The upscaler fills in the rest. The F1 menu (Display, Resolution) offers the same steps; a [fefw] render size written in Crest.ini takes priority over this.",
+            "zh": "每边 3D 渲染尺寸占输出画面的比例，其余部分由放大器补齐。F1 菜单（显示 → 分辨率）里是同一套档位；Crest.ini 里若写死了 [fefw] render 尺寸，则以该尺寸为准。"
+          },
+          "type": "select",
+          "key": "fefw.render_ratio",
+          "defaults": {
+            "fefw.render_ratio": "0"
+          },
+          "options": [
+            {
+              "value": "0",
+              "label": {
+                "key": "settings.renderRatio.game",
+                "en": "Game's own (50%)",
+                "zh": "游戏原生（50%）"
+              },
+              "set": {
+                "fefw.render_ratio": "0"
+              }
+            },
+            {
+              "value": "0.5",
+              "label": {
+                "en": "50%",
+                "zh": "50%"
+              },
+              "set": {
+                "fefw.render_ratio": "0.5"
+              }
+            },
+            {
+              "value": "0.67",
+              "label": {
+                "en": "67%",
+                "zh": "67%"
+              },
+              "set": {
+                "fefw.render_ratio": "0.67"
+              }
+            },
+            {
+              "value": "0.75",
+              "label": {
+                "en": "75%",
+                "zh": "75%"
+              },
+              "set": {
+                "fefw.render_ratio": "0.75"
+              }
+            },
+            {
+              "value": "1.0",
+              "label": {
+                "key": "settings.renderRatio.full",
+                "en": "100% (native, sharpest)",
+                "zh": "100%（原生，最清晰）"
+              },
+              "set": {
+                "fefw.render_ratio": "1.0"
+              }
+            }
+          ]
+        },
+        {
+          "id": "sr_tier",
+          "label": {
+            "key": "settings.srTier.label",
+            "en": "Upscaling tier",
+            "zh": "超分档位"
+          },
+          "help": {
+            "key": "settings.srTier.hint",
+            "en": "The DLSS quality tier, the same list as Render scale in the F1 menu. Writes the same render_ratio key as Render scale and stays in step with it: DLAA=100%, Ultra Quality=75%, 85%=85%, Quality=67%, Balanced=59%, Performance=50%, Ultra Performance=33%.",
+            "zh": "DLSS 画质档，与 F1 菜单里的「渲染比例」同一套档位，写同一个 render_ratio 键，两边始终同步：DLAA=100%、超质量=75%、85%=85%、质量=67%、平衡=59%、性能=50%、超级性能=33%。"
+          },
+          "hidden_with_native_runner": true,
+          "type": "select",
+          "key": "fefw.render_ratio",
+          "defaults": {
+            "fefw.render_ratio": "0"
+          },
+          "options": [
+            {
+              "value": "0",
+              "label": {
+                "key": "settings.srTier.game",
+                "en": "Game native",
+                "zh": "游戏原生"
+              },
+              "set": {
+                "fefw.render_ratio": "0"
+              }
+            },
+            {
+              "value": "0.33",
+              "label": {
+                "key": "settings.srTier.ultraPerformance",
+                "en": "Ultra Performance",
+                "zh": "超级性能"
+              },
+              "set": {
+                "fefw.render_ratio": "0.33"
+              }
+            },
+            {
+              "value": "0.5",
+              "label": {
+                "key": "settings.srTier.performance",
+                "en": "Performance",
+                "zh": "性能"
+              },
+              "set": {
+                "fefw.render_ratio": "0.5"
+              }
+            },
+            {
+              "value": "0.59",
+              "label": {
+                "key": "settings.srTier.balanced",
+                "en": "Balanced",
+                "zh": "平衡"
+              },
+              "set": {
+                "fefw.render_ratio": "0.59"
+              }
+            },
+            {
+              "value": "0.67",
+              "label": {
+                "key": "settings.srTier.quality",
+                "en": "Quality",
+                "zh": "质量"
+              },
+              "set": {
+                "fefw.render_ratio": "0.67"
+              }
+            },
+            {
+              "value": "0.75",
+              "label": {
+                "key": "settings.srTier.ultraQuality",
+                "en": "Ultra Quality",
+                "zh": "超质量"
+              },
+              "set": {
+                "fefw.render_ratio": "0.75"
+              }
+            },
+            {
+              "value": "0.85",
+              "label": {
+                "key": "settings.srTier.highQuality",
+                "en": "High Quality",
+                "zh": "高质量"
+              },
+              "set": {
+                "fefw.render_ratio": "0.85"
+              }
+            },
+            {
+              "value": "1.0",
+              "label": {
+                "key": "settings.srTier.dlaa",
+                "en": "DLAA",
+                "zh": "DLAA"
+              },
+              "set": {
+                "fefw.render_ratio": "1.0"
+              }
+            }
+          ]
+        },
+        {
+          "id": "quality",
+          "label": {
+            "key": "settings.quality.label",
+            "en": "Quality",
+            "zh": "画质"
+          },
+          "type": "select",
+          "key": "fefw.quality",
+          "defaults": {
+            "fefw.quality": "console"
+          },
+          "options": [
+            {
+              "value": "console",
+              "label": {
+                "key": "settings.quality.console",
+                "en": "As the console picks",
+                "zh": "随主机自动选择"
+              },
+              "set": {
+                "fefw.quality": "console"
+              }
+            },
+            {
+              "value": "docked",
+              "label": {
+                "key": "settings.quality.docked",
+                "en": "Always docked quality",
+                "zh": "始终使用底座画质"
+              },
+              "set": {
+                "fefw.quality": "docked"
+              }
+            },
+            {
+              "value": "handheld",
+              "label": {
+                "key": "settings.quality.handheld",
+                "en": "Always handheld quality (lighter)",
+                "zh": "始终使用掌机画质（更轻）"
+              },
+              "set": {
+                "fefw.quality": "handheld"
+              }
+            }
+          ]
+        },
+        {
+          "id": "shadow_size",
+          "label": {
+            "key": "settings.shadowSize.label",
+            "en": "Shadow map size",
+            "zh": "阴影贴图尺寸"
+          },
+          "type": "select",
+          "key": "fefw.shadow_size",
+          "defaults": {
+            "fefw.shadow_size": "0"
+          },
+          "options": [
+            {
+              "value": "0",
+              "label": {
+                "key": "settings.shadowSize.game",
+                "en": "Game's own",
+                "zh": "游戏原生"
+              },
+              "set": {
+                "fefw.shadow_size": "0"
+              }
+            },
+            {
+              "value": "1024",
+              "label": {
+                "en": "1024",
+                "zh": "1024"
+              },
+              "set": {
+                "fefw.shadow_size": "1024"
+              }
+            },
+            {
+              "value": "1536",
+              "label": {
+                "en": "1536",
+                "zh": "1536"
+              },
+              "set": {
+                "fefw.shadow_size": "1536"
+              }
+            },
+            {
+              "value": "2048",
+              "label": {
+                "en": "2048",
+                "zh": "2048"
+              },
+              "set": {
+                "fefw.shadow_size": "2048"
+              }
+            },
+            {
+              "value": "3072",
+              "label": {
+                "en": "3072",
+                "zh": "3072"
+              },
+              "set": {
+                "fefw.shadow_size": "3072"
+              }
+            },
+            {
+              "value": "4096",
+              "label": {
+                "en": "4096",
+                "zh": "4096"
+              },
+              "set": {
+                "fefw.shadow_size": "4096"
+              }
+            },
+            {
+              "value": "6144",
+              "label": {
+                "en": "6144",
+                "zh": "6144"
+              },
+              "set": {
+                "fefw.shadow_size": "6144"
+              }
+            },
+            {
+              "value": "8192",
+              "label": {
+                "en": "8192",
+                "zh": "8192"
+              },
+              "set": {
+                "fefw.shadow_size": "8192"
+              }
+            }
+          ]
+        },
+        {
+          "id": "reflections",
+          "label": {
+            "key": "settings.reflections.label",
+            "en": "Reflections",
+            "zh": "反射"
+          },
+          "help": {
+            "key": "settings.reflections.hint",
+            "en": "Screen-space reflections on floors and water. Reduced takes 8 rays instead of 32 and mostly helps in the hubs. Applies at the next start.",
+            "zh": "地面和水面的屏幕空间反射。降低时使用 8 条光线代替 32 条，主要在据点中提升帧率。下次启动时生效。"
+          },
+          "type": "select",
+          "key": "fefw.reflections",
+          "defaults": {
+            "fefw.reflections": "full"
+          },
+          "options": [
+            {
+              "value": "full",
+              "label": {
+                "key": "settings.detail.full",
+                "en": "Full",
+                "zh": "完整"
+              },
+              "set": {
+                "fefw.reflections": "full"
+              }
+            },
+            {
+              "value": "reduced",
+              "label": {
+                "key": "settings.reflections.reduced",
+                "en": "Reduced (8 rays, a little grainier)",
+                "zh": "降低（8 条光线，略有颗粒感）"
+              },
+              "set": {
+                "fefw.reflections": "reduced"
+              }
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "settings.detail.off",
+                "en": "Off",
+                "zh": "关"
+              },
+              "set": {
+                "fefw.reflections": "off"
+              }
+            }
+          ]
+        },
+        {
+          "id": "ambient_occlusion",
+          "label": {
+            "key": "settings.ao.label",
+            "en": "Ambient occlusion",
+            "zh": "环境光遮蔽"
+          },
+          "help": {
+            "key": "settings.ao.hint",
+            "en": "The soft shading in corners. Off saves GPU time everywhere, with flatter lighting. Applies at the next start.",
+            "zh": "角落中的柔和阴影。关闭后在所有场景中节省 GPU 时间，光照会显得更平。下次启动时生效。"
+          },
+          "type": "select",
+          "key": "fefw.ambient_occlusion",
+          "defaults": {
+            "fefw.ambient_occlusion": "1"
+          },
+          "options": [
+            {
+              "value": "1",
+              "label": {
+                "key": "settings.detail.on",
+                "en": "On",
+                "zh": "开"
+              },
+              "set": {
+                "fefw.ambient_occlusion": "1"
+              }
+            },
+            {
+              "value": "0",
+              "label": {
+                "key": "settings.detail.off",
+                "en": "Off",
+                "zh": "关"
+              },
+              "set": {
+                "fefw.ambient_occlusion": "0"
+              }
+            }
+          ]
+        },
+        {
+          "id": "crowd_detail",
+          "label": {
+            "key": "settings.crowdDetail.label",
+            "en": "Crowd detail",
+            "zh": "人群细节"
+          },
+          "help": {
+            "key": "settings.crowdDetail.hint",
+            "en": "Reduced: crowd characters switch to their simpler models twice as soon, lightening busy towns and battles. Applies at the next start.",
+            "zh": "降低：人群角色提前一倍切换为简化模型，减轻热闹城镇和战斗的负担。下次启动时生效。"
+          },
+          "type": "select",
+          "key": "fefw.crowd_detail",
+          "defaults": {
+            "fefw.crowd_detail": "full"
+          },
+          "options": [
+            {
+              "value": "full",
+              "label": {
+                "key": "settings.detail.full",
+                "en": "Full",
+                "zh": "完整"
+              },
+              "set": {
+                "fefw.crowd_detail": "full"
+              }
+            },
+            {
+              "value": "reduced",
+              "label": {
+                "key": "settings.detail.reduced",
+                "en": "Reduced",
+                "zh": "降低"
+              },
+              "set": {
+                "fefw.crowd_detail": "reduced"
+              }
+            }
+          ]
+        },
+        {
+          "id": "scenery_detail",
+          "label": {
+            "key": "settings.sceneryDetail.label",
+            "en": "Scenery detail",
+            "zh": "场景细节"
+          },
+          "help": {
+            "key": "settings.sceneryDetail.hint",
+            "en": "Reduced: scenery switches to its simpler versions at 60% of the distance (50 m becomes 30 m). Applies at the next start.",
+            "zh": "降低：场景在 60% 的距离处切换为简化版本（50 米变为 30 米）。下次启动时生效。"
+          },
+          "type": "select",
+          "key": "fefw.scenery_detail",
+          "defaults": {
+            "fefw.scenery_detail": "full"
+          },
+          "options": [
+            {
+              "value": "full",
+              "label": {
+                "key": "settings.detail.full",
+                "en": "Full",
+                "zh": "完整"
+              },
+              "set": {
+                "fefw.scenery_detail": "full"
+              }
+            },
+            {
+              "value": "reduced",
+              "label": {
+                "key": "settings.detail.reduced",
+                "en": "Reduced",
+                "zh": "降低"
+              },
+              "set": {
+                "fefw.scenery_detail": "reduced"
+              }
+            }
+          ]
+        },
+        {
+          "id": "upscaler",
+          "label": {
+            "key": "settings.upscaler.label",
+            "en": "Upscaler",
+            "zh": "画面放大器"
+          },
+          "help": {
+            "key": "settings.upscaler.hint",
+            "en": "Stands in for the console's DLSS. TAAU needs no extra files. FSR 3 needs AMD's files in upscalers/fsr; XeSS needs Intel's libxess.dll in upscalers/xess and the Visual C++ 2015-2022 runtime; DLSS needs NVIDIA's (see the README). If a file is missing the game says which in Crest.log and uses TAAU. Applies at the next start.",
+            "zh": "替代主机上的 DLSS。TAAU 无需额外文件；DLSS、XeSS 与 FSR 3 需要各自的 DLL，改动在下次启动生效。"
+          },
+          "type": "select",
+          "key": "dlss.upscaler",
+          "defaults": {
+            "dlss.upscaler": "taau"
+          },
+          "options": [
+            {
+              "value": "taau",
+              "label": {
+                "key": "settings.upscaler.taau",
+                "en": "Built-in temporal (TAAU)",
+                "zh": "内置时域（TAAU）"
+              },
+              "set": {
+                "dlss.upscaler": "taau"
+              }
+            },
+            {
+              "value": "dlss",
+              "label": {
+                "key": "settings.upscaler.dlss",
+                "en": "NVIDIA DLSS (RTX; needs the Streamline files)",
+                "zh": "NVIDIA DLSS（RTX；需 Streamline 文件）"
+              },
+              "set": {
+                "dlss.upscaler": "dlss"
+              }
+            },
+            {
+              "value": "fsr3",
+              "label": {
+                "key": "settings.upscaler.fsr3",
+                "en": "AMD FSR 3 upscaling (any GPU; needs AMD's files)",
+                "zh": "AMD FSR 3.1（需自带 DLL）"
+              },
+              "set": {
+                "dlss.upscaler": "fsr3"
+              }
+            },
+            {
+              "value": "xess",
+              "label": {
+                "key": "settings.upscaler.xess",
+                "en": "Intel XeSS (any GPU with DP4a; needs libxess.dll)",
+                "zh": "Intel XeSS（支持 DP4a 的显卡；需 libxess.dll）"
+              },
+              "set": {
+                "dlss.upscaler": "xess"
+              }
+            },
+            {
+              "value": "bilinear",
+              "label": {
+                "key": "settings.upscaler.bilinear",
+                "en": "Bilinear (no history)",
+                "zh": "双线性（无历史帧）"
+              },
+              "set": {
+                "dlss.upscaler": "bilinear"
+              }
+            },
+            {
+              "value": "auto",
+              "label": {
+                "key": "settings.upscaler.auto",
+                "en": "Automatic (DLSS, else XeSS, else FSR 3, else TAAU)",
+                "zh": "自动（DLSS，其次 XeSS，再次 FSR 3，最后 TAAU）"
+              },
+              "set": {
+                "dlss.upscaler": "auto"
+              }
+            }
+          ],
+          "native_runner_options": [
+            "taau",
+            "bilinear"
+          ]
+        },
+        {
+          "id": "fsr_dll",
+          "label": {
+            "key": "settings.fsrDll.label",
+            "en": "FSR 3 (AMD) folder",
+            "zh": "FSR 3.1 放大器 DLL 目录"
+          },
+          "help": {
+            "key": "settings.fsrDll.hint",
+            "en": "AMD files, not included. Upscaling: amd_fidelityfx_upscaler_vk.dll and amd_fidelityfx_loader_vk.dll (FSR SDK v2.4.0, signedbin). Frame generation: amd_fidelityfx_vk.dll (FidelityFX SDK v1.1.4). Leave empty for upscalers/fsr next to the launcher.",
+            "zh": "AMD 的文件，不随包提供。超分：amd_fidelityfx_upscaler_vk.dll 与 amd_fidelityfx_loader_vk.dll（FSR SDK v2.4.0，signedbin）。帧生成：amd_fidelityfx_vk.dll（FidelityFX SDK v1.1.4）。留空则使用启动器旁边的 upscalers/fsr。"
+          },
+          "hidden_with_native_runner": true,
+          "type": "path",
+          "key": "upscale.fsr_dll",
+          "defaults": {
+            "upscale.fsr_dll": ""
+          },
+          "placeholder": {
+            "key": "settings.fsrDll.placeholder",
+            "en": "upscalers/fsr next to the launcher",
+            "zh": "含 amd_fidelityfx_upscaler_vk.dll 的目录"
+          }
+        },
+        {
+          "id": "dlss_dll",
+          "label": {
+            "key": "settings.dlssDll.label",
+            "en": "DLSS (Streamline) folder",
+            "zh": "DLSS（Streamline）文件夹"
+          },
+          "help": {
+            "key": "settings.dlssDll.hint",
+            "en": "NVIDIA files, not included: sl.interposer.dll, sl.common.dll, sl.dlss.dll and nvngx_dlss.dll from the Streamline SDK (bin/x64); DLSS frame generation also needs sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll and NvLowLatencyVk.dll. Leave empty for upscalers/streamline next to the launcher.",
+            "zh": "NVIDIA 文件，本项目不附带：Streamline SDK 里的 sl.interposer.dll、sl.common.dll、sl.dlss.dll 与 nvngx_dlss.dll。留空则使用启动器旁的 upscalers/streamline。"
+          },
+          "hidden_with_native_runner": true,
+          "type": "path",
+          "key": "upscale.dlss_dll",
+          "defaults": {
+            "upscale.dlss_dll": ""
+          },
+          "placeholder": {
+            "key": "settings.dlssDll.placeholder",
+            "en": "upscalers/streamline next to the launcher",
+            "zh": "启动器旁的 upscalers/streamline"
+          }
+        },
+        {
+          "id": "xess_dll",
+          "label": {
+            "key": "settings.xessDll.label",
+            "en": "XeSS (Intel) folder",
+            "zh": "XeSS（Intel）文件夹"
+          },
+          "help": {
+            "key": "settings.xessDll.hint",
+            "en": "Intel's libxess.dll, not included: take it from bin/ of the XeSS SDK 3.0.2 (github.com/intel/xess). It needs the Microsoft Visual C++ 2015-2022 Redistributable (x64). Leave empty for upscalers/xess next to the launcher.",
+            "zh": "Intel 的 libxess.dll，未随附：请从 XeSS SDK 3.0.2 的 bin/ 目录获取（github.com/intel/xess）。需要安装 Microsoft Visual C++ 2015-2022 运行库（x64）。留空则使用启动器旁的 upscalers/xess。"
+          },
+          "hidden_with_native_runner": true,
+          "type": "path",
+          "key": "upscale.xess_dll",
+          "defaults": {
+            "upscale.xess_dll": ""
+          },
+          "placeholder": {
+            "key": "settings.xessDll.placeholder",
+            "en": "upscalers/xess next to the launcher",
+            "zh": "启动器旁的 upscalers/xess"
+          }
+        },
+        {
+          "id": "texture_detail",
+          "label": {
+            "key": "settings.textureDetail.label",
+            "en": "Texture detail",
+            "zh": "贴图精度"
+          },
+          "help": {
+            "key": "settings.textureDetail.hint",
+            "en": "Half stores the game's large textures at half size, which is what the console's memory holds. Pick it if the game slows down or stops in the capital and other big areas; pick Full on an 8 GB GPU for sharper textures at the cost of video memory. Applies at the next start.",
+            "zh": "「一半」把游戏的大贴图按一半尺寸存放，与主机内存容量相当。若游戏在都城等大区域变慢或卡住，就选它；8 GB 显存的显卡想要更清晰的贴图可选「完整」，代价是占用更多显存。下次启动生效。"
+          },
+          "type": "select",
+          "key": "gfx.texture_detail",
+          "defaults": {
+            "gfx.texture_detail": "auto"
+          },
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "settings.textureDetail.auto",
+                "en": "Automatic (half on GPUs with less than 9 GB of video memory)",
+                "zh": "自动（显存小于 9 GB 的显卡用一半）"
+              },
+              "set": {
+                "gfx.texture_detail": "auto"
+              }
+            },
+            {
+              "value": "full",
+              "label": {
+                "key": "settings.textureDetail.full",
+                "en": "Full",
+                "zh": "完整"
+              },
+              "set": {
+                "gfx.texture_detail": "full"
+              }
+            },
+            {
+              "value": "half",
+              "label": {
+                "key": "settings.textureDetail.half",
+                "en": "Half (about 2 GB less video memory)",
+                "zh": "一半（约省 2 GB 显存）"
+              },
+              "set": {
+                "gfx.texture_detail": "half"
+              }
+            }
+          ]
+        },
+        {
+          "id": "astc_bc",
+          "label": {
+            "key": "settings.astcBc.label",
+            "en": "Compact textures",
+            "zh": "紧凑贴图"
+          },
+          "help": {
+            "key": "settings.astcBc.hint",
+            "en": "Compact stores the game's textures that have no transparency as BC1, half the video memory of the usual BC7, at the cost of some banding in smooth gradients. Transparent textures stay BC7. Pick it on a GPU with little video memory. Applies at the next start.",
+            "zh": "「紧凑」把游戏中没有透明部分的贴图存为 BC1，显存占用是通常 BC7 的一半，代价是平滑渐变处会有些色带。带透明的贴图仍用 BC7。显存小的显卡可选它。下次启动生效。"
+          },
+          "type": "select",
+          "key": "gfx.astc_bc",
+          "defaults": {
+            "gfx.astc_bc": "auto"
+          },
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "settings.astcBc.auto",
+                "en": "Automatic (compact on GPUs with less than 7 GB of video memory and integrated GPUs)",
+                "zh": "自动（显存小于 7 GB 的显卡和核显用紧凑）"
+              },
+              "set": {
+                "gfx.astc_bc": "auto"
+              }
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "settings.astcBc.off",
+                "en": "Off",
+                "zh": "关闭"
+              },
+              "set": {
+                "gfx.astc_bc": "off"
+              }
+            },
+            {
+              "value": "bc1",
+              "label": {
+                "key": "settings.astcBc.bc1",
+                "en": "Compact (BC1)",
+                "zh": "紧凑（BC1）"
+              },
+              "set": {
+                "gfx.astc_bc": "bc1"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "language",
+      "title": {
+        "key": "settings.sec.language",
+        "en": "Language",
+        "zh": "语言"
+      },
+      "tab": {
+        "key": "settings.tab.language",
+        "en": "Language",
+        "zh": "语言"
+      },
+      "file": "controls",
+      "fields": [
+        {
+          "id": "language",
+          "label": {
+            "key": "settings.gameLang.label",
+            "en": "Game language",
+            "zh": "游戏语言"
+          },
+          "help": {
+            "key": "settings.gameLang.hint",
+            "en": "The language of the game's text and voices. Automatic uses your Windows display language when the game has it, else English. Applies at the next start of the game.",
+            "zh": "游戏文字与语音的语言。自动会使用你的 Windows 显示语言（若游戏支持），否则英文。下次启动游戏生效。"
+          },
+          "type": "select",
+          "key": "tweaks.language",
+          "defaults": {
+            "tweaks.language": "auto"
+          },
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "settings.gameLang.auto",
+                "en": "Automatic (Windows language)",
+                "zh": "自动（Windows 语言）"
+              },
+              "set": {
+                "tweaks.language": "auto"
+              }
+            },
+            {
+              "value": "AmericanEnglish",
+              "label": {
+                "key": "settings.gameLang.americanEnglish",
+                "en": "English (US)",
+                "zh": "English (US)"
+              },
+              "set": {
+                "tweaks.language": "AmericanEnglish"
+              }
+            },
+            {
+              "value": "BritishEnglish",
+              "label": {
+                "key": "settings.gameLang.britishEnglish",
+                "en": "English (UK)",
+                "zh": "English (UK)"
+              },
+              "set": {
+                "tweaks.language": "BritishEnglish"
+              }
+            },
+            {
+              "value": "Japanese",
+              "label": {
+                "key": "settings.gameLang.japanese",
+                "en": "日本語 (Japanese)",
+                "zh": "日本語"
+              },
+              "set": {
+                "tweaks.language": "Japanese"
+              }
+            },
+            {
+              "value": "French",
+              "label": {
+                "key": "settings.gameLang.french",
+                "en": "Français (French)",
+                "zh": "Français（法语）"
+              },
+              "set": {
+                "tweaks.language": "French"
+              }
+            },
+            {
+              "value": "CanadianFrench",
+              "label": {
+                "key": "settings.gameLang.canadianFrench",
+                "en": "Français (Canada)",
+                "zh": "Français（加拿大）"
+              },
+              "set": {
+                "tweaks.language": "CanadianFrench"
+              }
+            },
+            {
+              "value": "German",
+              "label": {
+                "key": "settings.gameLang.german",
+                "en": "Deutsch (German)",
+                "zh": "Deutsch（德语）"
+              },
+              "set": {
+                "tweaks.language": "German"
+              }
+            },
+            {
+              "value": "Italian",
+              "label": {
+                "key": "settings.gameLang.italian",
+                "en": "Italiano (Italian)",
+                "zh": "Italiano（意大利语）"
+              },
+              "set": {
+                "tweaks.language": "Italian"
+              }
+            },
+            {
+              "value": "Spanish",
+              "label": {
+                "key": "settings.gameLang.spanish",
+                "en": "Español (Spain)",
+                "zh": "Español（西班牙）"
+              },
+              "set": {
+                "tweaks.language": "Spanish"
+              }
+            },
+            {
+              "value": "LatinAmericanSpanish",
+              "label": {
+                "key": "settings.gameLang.latinSpanish",
+                "en": "Español (Latin America)",
+                "zh": "Español（拉美）"
+              },
+              "set": {
+                "tweaks.language": "LatinAmericanSpanish"
+              }
+            },
+            {
+              "value": "Korean",
+              "label": {
+                "key": "settings.gameLang.korean",
+                "en": "한국어 (Korean)",
+                "zh": "한국어（韩语）"
+              },
+              "set": {
+                "tweaks.language": "Korean"
+              }
+            },
+            {
+              "value": "SimplifiedChinese",
+              "label": {
+                "key": "settings.gameLang.simplifiedChinese",
+                "en": "简体中文 (Simplified Chinese)",
+                "zh": "简体中文"
+              },
+              "set": {
+                "tweaks.language": "SimplifiedChinese"
+              }
+            },
+            {
+              "value": "TraditionalChinese",
+              "label": {
+                "key": "settings.gameLang.traditionalChinese",
+                "en": "繁體中文 (Traditional Chinese)",
+                "zh": "繁體中文"
+              },
+              "set": {
+                "tweaks.language": "TraditionalChinese"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "frameRate",
+      "title": {
+        "key": "settings.sec.frameRate",
+        "en": "Frame rate",
+        "zh": "帧率"
+      },
+      "tab": {
+        "key": "settings.tab.frameRate",
+        "en": "Frame Rate",
+        "zh": "帧率"
+      },
+      "file": "game",
+      "fields": [
+        {
+          "id": "fps_target",
+          "label": {
+            "key": "settings.fpsTarget.label",
+            "en": "Gameplay frame rate",
+            "zh": "游玩帧率"
+          },
+          "help": {
+            "key": "settings.fpsTarget.hint",
+            "en": "The game runs at 30 on the console. At 60 and above dialogue text also types faster. 120 needs a fast CPU; a frame rate limit below 120 is raised to 120 while it is chosen, and a 60 Hz display, or vsync on one, still shows 60.",
+            "zh": "主机上游玩为 30 帧。60 帧及以上时对话文字打字速度也会加快。120 帧需要较快的 CPU。"
+          },
+          "type": "select",
+          "defaults": {
+            "fefw.fps60": "0",
+            "fefw.fps120": "0",
+            "fefw.fps240": "0"
+          },
+          "options": [
+            {
+              "value": "30",
+              "label": {
+                "key": "settings.fpsTarget.30",
+                "en": "30 fps (as the console)",
+                "zh": "30 帧（与主机相同）"
+              },
+              "set": {
+                "fefw.fps60": "0",
+                "fefw.fps120": "0",
+                "fefw.fps240": "0"
+              }
+            },
+            {
+              "value": "60",
+              "label": {
+                "key": "settings.fpsTarget.60",
+                "en": "60 fps",
+                "zh": "60 帧"
+              },
+              "set": {
+                "fefw.fps60": "1",
+                "fefw.fps120": "0",
+                "fefw.fps240": "0"
+              }
+            },
+            {
+              "value": "120",
+              "label": {
+                "key": "settings.fpsTarget.120",
+                "en": "120 fps",
+                "zh": "120 帧"
+              },
+              "set": {
+                "fefw.fps60": "0",
+                "fefw.fps120": "1",
+                "fefw.fps240": "0"
+              }
+            }
+          ]
+        },
+        {
+          "id": "smooth_step",
+          "label": {
+            "key": "settings.smoothStep.label",
+            "en": "Exact game clock",
+            "zh": "精确游戏时钟"
+          },
+          "help": {
+            "key": "settings.smoothStep.hint",
+            "en": "Keeps game time exact when frame times vary. Unset, it is on with 60 and 120 fps gameplay and off at the original 30.",
+            "zh": "帧时间波动时保持游戏时间精确。开启 60 帧或 120 帧时默认启用。"
+          },
+          "type": "toggle",
+          "key": "fefw.smooth_step",
+          "defaults": {
+            "fefw.smooth_step": "0"
+          },
+          "on": "1",
+          "off": "0",
+          "on_label": {
+            "key": "common.on",
+            "en": "On",
+            "zh": "开"
+          },
+          "off_label": {
+            "key": "common.off",
+            "en": "Off",
+            "zh": "关"
+          }
+        },
+        {
+          "id": "frame_gen",
+          "label": {
+            "key": "settings.frameGen.label",
+            "en": "Frame generation",
+            "zh": "帧生成"
+          },
+          "help": {
+            "key": "settings.frameGen.hint",
+            "en": "One generated frame between real ones; the HUD and text come from the real frame. Best with VSync off on a 120 Hz or faster display. With VSync on the game renders at most half the refresh rate, and below twice the game frame rate generation pauses. FSR 3 uses amd_fidelityfx_vk.dll from the FSR 3 folder (Picture). DLSS needs Windows hardware-accelerated GPU scheduling and the Streamline frame generation files. Applies at the next start.",
+            "zh": "使用帧生成时请保持垂直同步关闭。DLSS 帧生成还需开启硬件 GPU 调度，且显卡须为 RTX 40 系或更新。"
+          },
+          "hidden_with_native_runner": true,
+          "type": "select",
+          "key": "dlss.frame_gen",
+          "defaults": {
+            "dlss.frame_gen": "0"
+          },
+          "options": [
+            {
+              "value": "0",
+              "label": {
+                "key": "settings.frameGen.off",
+                "en": "Off",
+                "zh": "关"
+              },
+              "set": {
+                "dlss.frame_gen": "0"
+              }
+            },
+            {
+              "value": "dlss",
+              "label": {
+                "key": "settings.frameGen.dlss",
+                "en": "NVIDIA DLSS frame generation (RTX 40 or newer; Streamline files)",
+                "zh": "NVIDIA DLSS 帧生成（RTX 40 系）"
+              },
+              "set": {
+                "dlss.frame_gen": "dlss"
+              }
+            },
+            {
+              "value": "fsr3",
+              "label": {
+                "key": "settings.frameGen.fsr3",
+                "en": "AMD FSR 3 frame generation (any GPU; needs AMD's file)",
+                "zh": "AMD FSR 3（需 amd_fidelityfx_vk.dll）"
+              },
+              "set": {
+                "dlss.frame_gen": "fsr3"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "window",
+      "title": {
+        "key": "settings.sec.window",
+        "en": "Window",
+        "zh": "窗口"
+      },
+      "tab": {
+        "key": "settings.tab.window",
+        "en": "Window",
+        "zh": "窗口"
+      },
+      "file": "controls",
+      "fields": [
+        {
+          "id": "window_mode",
+          "label": {
+            "key": "settings.windowMode.label",
+            "en": "Window mode",
+            "zh": "窗口模式"
+          },
+          "help": {
+            "key": "settings.windowMode.hint",
+            "en": "Alt+Enter switches while playing.",
+            "zh": "游戏中按 Alt+Enter 可切换。"
+          },
+          "type": "select",
+          "key": "display.window_mode",
+          "defaults": {
+            "display.window_mode": "windowed"
+          },
+          "options": [
+            {
+              "value": "windowed",
+              "label": {
+                "key": "settings.windowMode.windowed",
+                "en": "Windowed",
+                "zh": "窗口"
+              },
+              "set": {
+                "display.window_mode": "windowed"
+              }
+            },
+            {
+              "value": "borderless",
+              "label": {
+                "key": "settings.windowMode.borderless",
+                "en": "Borderless fullscreen",
+                "zh": "无边框全屏"
+              },
+              "set": {
+                "display.window_mode": "borderless"
+              }
+            },
+            {
+              "value": "exclusive",
+              "label": {
+                "key": "settings.windowMode.exclusive",
+                "en": "Exclusive fullscreen",
+                "zh": "独占全屏"
+              },
+              "set": {
+                "display.window_mode": "exclusive"
+              }
+            }
+          ]
+        },
+        {
+          "id": "size",
+          "label": {
+            "key": "settings.windowSize.label",
+            "en": "Window size",
+            "zh": "窗口尺寸"
+          },
+          "type": "size",
+          "keys": [
+            "display.width",
+            "display.height"
+          ],
+          "defaults": {
+            "display.width": "1280",
+            "display.height": "720"
+          },
+          "min": 320,
+          "max": 16384
+        },
+        {
+          "id": "fps_limit",
+          "label": {
+            "key": "settings.fpsLimit.label",
+            "en": "Frame rate limit",
+            "zh": "帧率上限"
+          },
+          "help": {
+            "key": "settings.fpsLimit.hint",
+            "en": "Auto follows the display refresh rate. 0 is unlimited. 60 and 120 fps gameplay raise a lower number to their own rate while they are on.",
+            "zh": "自动跟随显示器刷新率。0 为不限制。"
+          },
+          "type": "autonum",
+          "key": "display.fps_limit",
+          "defaults": {
+            "display.fps_limit": "auto"
+          },
+          "auto": "auto",
+          "min": 0,
+          "max": 1000,
+          "number_default": 60,
+          "auto_label": {
+            "key": "settings.fpsLimit.auto",
+            "en": "Auto",
+            "zh": "自动"
+          },
+          "unit": {
+            "key": "settings.fpsLimit.unit",
+            "en": "fps",
+            "zh": "帧"
+          }
+        },
+        {
+          "id": "vsync",
+          "label": {
+            "key": "settings.vsync.label",
+            "en": "VSync",
+            "zh": "垂直同步"
+          },
+          "type": "toggle",
+          "key": "display.vsync",
+          "defaults": {
+            "display.vsync": "1"
+          },
+          "on": "1",
+          "off": "0",
+          "on_label": {
+            "key": "common.on",
+            "en": "On",
+            "zh": "开"
+          },
+          "off_label": {
+            "key": "common.off",
+            "en": "Off",
+            "zh": "关"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sound",
+      "title": {
+        "key": "settings.sec.sound",
+        "en": "Sound and controls",
+        "zh": "声音与操作"
+      },
+      "tab": {
+        "key": "settings.tab.sound",
+        "en": "Sound & Pad",
+        "zh": "声音与手柄"
+      },
+      "file": "controls",
+      "fields": [
+        {
+          "id": "volume",
+          "label": {
+            "key": "settings.volume.label",
+            "en": "Master volume",
+            "zh": "主音量"
+          },
+          "type": "range",
+          "key": "audio.volume",
+          "defaults": {
+            "audio.volume": "1.0"
+          },
+          "min": 0,
+          "max": 2,
+          "unit": {
+            "key": "settings.volume.unit",
+            "en": "%",
+            "zh": "%"
+          }
+        },
+        {
+          "id": "mute_unfocused",
+          "label": {
+            "key": "settings.muteUnfocused.label",
+            "en": "Mute when the window is in the background",
+            "zh": "窗口在后台时静音"
+          },
+          "type": "toggle",
+          "key": "audio.mute_unfocused",
+          "defaults": {
+            "audio.mute_unfocused": "0"
+          },
+          "on": "1",
+          "off": "0",
+          "on_label": {
+            "key": "common.on",
+            "en": "On",
+            "zh": "开"
+          },
+          "off_label": {
+            "key": "common.off",
+            "en": "Off",
+            "zh": "关"
+          }
+        },
+        {
+          "id": "audio_channels",
+          "label": {
+            "key": "settings.audioChannels.label",
+            "en": "Speakers",
+            "zh": "扬声器"
+          },
+          "help": {
+            "key": "settings.audioChannels.hint",
+            "en": "The channel layout the game mixes for. Pick 5.1 only when Windows is set to 5.1 or 7.1 speakers; on a stereo device Windows downmixes it. Applies at the next start.",
+            "zh": "游戏混音所用的声道布局。仅当 Windows 设置为 5.1 或 7.1 扬声器时选择 5.1；在立体声设备上 Windows 会自动缩混。下次启动时生效。"
+          },
+          "type": "select",
+          "key": "audio.channels",
+          "defaults": {
+            "audio.channels": "2"
+          },
+          "options": [
+            {
+              "value": "2",
+              "label": {
+                "key": "settings.audioChannels.stereo",
+                "en": "Stereo",
+                "zh": "立体声"
+              },
+              "set": {
+                "audio.channels": "2"
+              }
+            },
+            {
+              "value": "6",
+              "label": {
+                "key": "settings.audioChannels.surround",
+                "en": "5.1 surround",
+                "zh": "5.1 环绕声"
+              },
+              "set": {
+                "audio.channels": "6"
+              }
+            }
+          ]
+        },
+        {
+          "id": "prompt_style",
+          "label": {
+            "key": "settings.promptStyle.label",
+            "en": "Button prompts",
+            "zh": "按键图标"
+          },
+          "help": {
+            "key": "settings.promptStyle.hint",
+            "en": "Keyboard: WASD move, arrows or IJKL camera, Enter or Space A, Esc or Backspace B, R X, F Y, Q L, E R, Z ZL, C ZR, Tab +, M -, 1-4 d-pad. F1 > Controls lists them; change them in [bindings.all] of controls.ini.",
+            "zh": "键盘：WASD 移动，方向键或 IJKL 视角，Enter 或 Space 为 A，Esc 或 Backspace 为 B，R 为 X，F 为 Y，Q 为 L，E 为 R，Z 为 ZL，C 为 ZR，Tab 为 +，M 为 -，1-4 为十字键。游戏内 F1 > Controls 可查看；可在 controls.ini 的 [bindings.all] 中修改。"
+          },
+          "type": "select",
+          "key": "prompts.style",
+          "defaults": {
+            "prompts.style": "auto"
+          },
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "settings.promptStyle.auto",
+                "en": "Automatic (last device used)",
+                "zh": "自动（上次使用的设备）"
+              },
+              "set": {
+                "prompts.style": "auto"
+              }
+            },
+            {
+              "value": "switch",
+              "label": {
+                "key": "settings.promptStyle.switch",
+                "en": "Switch (the game's own)",
+                "zh": "Switch（游戏原生）"
+              },
+              "set": {
+                "prompts.style": "switch"
+              }
+            },
+            {
+              "value": "xbox",
+              "label": {
+                "key": "settings.promptStyle.xbox",
+                "en": "Xbox",
+                "zh": "Xbox"
+              },
+              "set": {
+                "prompts.style": "xbox"
+              }
+            },
+            {
+              "value": "playstation",
+              "label": {
+                "key": "settings.promptStyle.playstation",
+                "en": "PlayStation",
+                "zh": "PlayStation"
+              },
+              "set": {
+                "prompts.style": "playstation"
+              }
+            },
+            {
+              "value": "keyboard",
+              "label": {
+                "key": "settings.promptStyle.keyboard",
+                "en": "Keyboard and mouse",
+                "zh": "键盘鼠标"
+              },
+              "set": {
+                "prompts.style": "keyboard"
+              }
+            }
+          ]
+        },
+        {
+          "id": "face_buttons",
+          "label": {
+            "key": "settings.faceButtons.label",
+            "en": "Face buttons",
+            "zh": "面键布局"
+          },
+          "help": {
+            "key": "settings.faceButtons.hint",
+            "en": "How the four face buttons are mapped. By label, the button printed A is the Switch A, as on an Xbox pad. By position, the bottom button is the Switch B, as on a Switch pad. The button icons follow the layout.",
+            "zh": "四个面键怎么映射。按印字：印着 A 的那个键就是 Switch 的 A，和 Xbox 手柄一致。按位置：底部那个键是 Switch 的 B，和 Switch 手柄一致。按键图标会跟着布局一起变。"
+          },
+          "type": "select",
+          "key": "pad.label_abxy",
+          "defaults": {
+            "pad.label_abxy": "1"
+          },
+          "options": [
+            {
+              "value": "1",
+              "label": {
+                "key": "settings.faceButtons.label_",
+                "en": "By label (Xbox A = Switch A)",
+                "zh": "按印字（Xbox 的 A = Switch 的 A）"
+              },
+              "set": {
+                "pad.label_abxy": "1"
+              }
+            },
+            {
+              "value": "0",
+              "label": {
+                "key": "settings.faceButtons.position",
+                "en": "By position (bottom = Switch B)",
+                "zh": "按位置（底部 = Switch 的 B）"
+              },
+              "set": {
+                "pad.label_abxy": "0"
+              }
+            }
+          ]
+        },
+        {
+          "id": "haptic",
+          "label": {
+            "key": "settings.haptic.label",
+            "en": "Vibration",
+            "zh": "震动模式"
+          },
+          "help": {
+            "key": "settings.haptic.hint",
+            "en": "How the HD Rumble value from the game reaches the pad. Automatic: DualSense haptics over a USB cable, HD Rumble packets for a Switch Pro Controller, the standard rumble for anything else. The game reads this when it starts, so a change takes effect on the next run.",
+            "zh": "游戏的高清震动值怎么送到手柄上。自动：有线 USB 的 DualSense 用触觉反馈，Switch Pro 手柄用 HD Rumble 数据包，其它手柄用普通震动。游戏启动时读取这一项，改完下次运行生效。"
+          },
+          "type": "select",
+          "key": "pad.haptic",
+          "defaults": {
+            "pad.haptic": "auto"
+          },
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "settings.haptic.auto",
+                "en": "Automatic",
+                "zh": "自动"
+              },
+              "set": {
+                "pad.haptic": "auto"
+              }
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "settings.haptic.off",
+                "en": "Off",
+                "zh": "关闭"
+              },
+              "set": {
+                "pad.haptic": "off"
+              }
+            },
+            {
+              "value": "rumble",
+              "label": {
+                "key": "settings.haptic.rumble",
+                "en": "Standard rumble",
+                "zh": "普通震动"
+              },
+              "set": {
+                "pad.haptic": "rumble"
+              }
+            },
+            {
+              "value": "dualsense",
+              "label": {
+                "key": "settings.haptic.dualsense",
+                "en": "DualSense haptics",
+                "zh": "DualSense 触觉反馈"
+              },
+              "set": {
+                "pad.haptic": "dualsense"
+              }
+            }
+          ]
+        },
+        {
+          "id": "haptic_strength",
+          "label": {
+            "key": "settings.hapticStrength.label",
+            "en": "Vibration strength",
+            "zh": "震动强度"
+          },
+          "help": {
+            "key": "settings.hapticStrength.hint",
+            "en": "0 to 100 percent for the haptic backends. -1 keeps using the rumble strength in the in-game menu, which is what an untouched controls.ini uses.",
+            "zh": "0 到 100 的百分比，只作用于触觉后端。-1 表示沿用游戏内菜单里的震动强度，也就是没改过的 controls.ini 的状态。"
+          },
+          "type": "number",
+          "key": "pad.haptic_strength",
+          "defaults": {
+            "pad.haptic_strength": "-1"
+          },
+          "min": -1,
+          "max": 100
+        }
+      ]
+    },
+    {
+      "id": "input",
+      "title": {
+        "key": "settings.sec.input",
+        "en": "Input, saves and log",
+        "zh": "输入、存档与日志"
+      },
+      "tab": {
+        "key": "settings.tab.input",
+        "en": "Files",
+        "zh": "文件"
+      },
+      "file": "game",
+      "fields": [
+        {
+          "id": "jc2_mouse",
+          "label": {
+            "key": "settings.jc2Mouse.label",
+            "en": "Mouse controls (the game's Joy-Con 2 mouse)",
+            "zh": "用 PC 鼠标模拟 Joy-Con 2 鼠标"
+          },
+          "help": {
+            "key": "settings.jc2Mouse.hint",
+            "en": "Moving or clicking the mouse switches the game to its mouse controls; a key or the controller switches back. Speeds: the game's own Settings.",
+            "zh": "移动或点击鼠标会把游戏切到鼠标操作；按任意键或动手柄则切回。速度：游戏自带的设置。"
+          },
+          "type": "select",
+          "key": "input.jc2_mouse",
+          "defaults": {
+            "input.jc2_mouse": "auto"
+          },
+          "options": [
+            {
+              "value": "auto",
+              "label": {
+                "key": "settings.jc2Mouse.auto",
+                "en": "Automatic (last device used)",
+                "zh": "自动"
+              },
+              "set": {
+                "input.jc2_mouse": "auto"
+              }
+            },
+            {
+              "value": "on",
+              "label": {
+                "key": "settings.jc2Mouse.on",
+                "en": "Always the mouse",
+                "zh": "开"
+              },
+              "set": {
+                "input.jc2_mouse": "on"
+              }
+            },
+            {
+              "value": "off",
+              "label": {
+                "key": "settings.jc2Mouse.off",
+                "en": "Off",
+                "zh": "关"
+              },
+              "set": {
+                "input.jc2_mouse": "off"
+              }
+            }
+          ]
+        },
+        {
+          "id": "save_dir",
+          "label": {
+            "key": "settings.saveDir.label",
+            "en": "Save folder",
+            "zh": "存档目录"
+          },
+          "type": "path",
+          "key": "fs.save_dir",
+          "defaults": {
+            "fs.save_dir": ""
+          },
+          "placeholder": {
+            "key": "settings.saveDir.placeholder",
+            "en": "save/ in the run folder",
+            "zh": "运行目录下的 save/"
+          }
+        },
+        {
+          "id": "log_level",
+          "label": {
+            "key": "settings.logLevel.label",
+            "en": "Log detail",
+            "zh": "日志详细度"
+          },
+          "type": "select",
+          "key": "log.level",
+          "defaults": {
+            "log.level": "info"
+          },
+          "options": [
+            {
+              "value": "error",
+              "label": {
+                "key": "settings.logLevel.error",
+                "en": "Errors",
+                "zh": "错误"
+              },
+              "set": {
+                "log.level": "error"
+              }
+            },
+            {
+              "value": "warn",
+              "label": {
+                "key": "settings.logLevel.warn",
+                "en": "Warnings",
+                "zh": "警告"
+              },
+              "set": {
+                "log.level": "warn"
+              }
+            },
+            {
+              "value": "info",
+              "label": {
+                "key": "settings.logLevel.info",
+                "en": "Normal",
+                "zh": "普通"
+              },
+              "set": {
+                "log.level": "info"
+              }
+            },
+            {
+              "value": "debug",
+              "label": {
+                "key": "settings.logLevel.debug",
+                "en": "Debug",
+                "zh": "调试"
+              },
+              "set": {
+                "log.level": "debug"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

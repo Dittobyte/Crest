@@ -313,7 +313,8 @@ game files or anything made from them.
 ## Building from source
 
 See [docs/BUILDING.md](docs/BUILDING.md). Profile-guided builds: [docs/PGO.md](docs/PGO.md). Repeatable performance runs (scripted
-routes, an A/B runner and a report): [docs/PERF_ROUTES.md](docs/PERF_ROUTES.md).
+routes, an A/B runner and a report): [docs/PERF_ROUTES.md](docs/PERF_ROUTES.md). Setting up and starting Crest from another
+launcher, without Crest-launcher's window: [docs/HOSTING.md](docs/HOSTING.md).
 
 ## Contributing
 

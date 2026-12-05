@@ -376,13 +376,27 @@ struct CheckKey {
     mods_stamp: u64,
     ini_time: Option<std::time::SystemTime>,
 }
-static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
+/// The last check's inputs, its answer and its reason (fefw_build.py prints `{"current": .., "reason": ..}`).
+static BUILD_CHECK: Mutex<Option<(CheckKey, bool, String)>> = Mutex::new(None);
 
 fn package_build_ok(p: &Paths) -> bool {
-    let Some(tools) = &p.package else { return false };
+    package_build_check(p).0
+}
+
+/// Why the release package's build is or is not current, in fefw_build.py's words ("Crest.exe matches this release", "this release
+/// changes ..."); empty outside the package or when the check said nothing. For `--status` (status.rs).
+pub fn package_build_reason(p: &Paths) -> String {
+    package_build_check(p).1
+}
+
+fn package_build_check(p: &Paths) -> (bool, String) {
+    let Some(tools) = &p.package else { return (false, String::new()) };
     let done = p.in_game(&["build", if p.native { "done-linux.json" } else { "done.json" }]);
     let exe = p.exe();
-    let (Ok(dm), true) = (fs::metadata(&done), exe.is_file()) else { return false };
+    let (Ok(dm), true) = (fs::metadata(&done), exe.is_file()) else {
+        let name = crate::host::game_exe_name(p.native);
+        return (false, if exe.is_file() { format!("{name} has no finished build record") } else { format!("{name} is not built yet") });
+    };
     let key = CheckKey {
         exe_time: mtime(&exe),
         exe,
@@ -392,9 +406,9 @@ fn package_build_ok(p: &Paths) -> bool {
         mods_stamp: mods_exefs_stamp(p),
         ini_time: mtime(&p.in_game(&["Crest.ini"])), // Set up reads [mods] exefs_order
     };
-    if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
+    if let Some((k, b, why)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
-            return *b;
+            return (*b, why.clone());
         }
     }
     let mut cmd = Command::new(p.python());
@@ -405,9 +419,15 @@ fn package_build_ok(p: &Paths) -> bool {
         cmd.args(["--cpu", v]);
     }
     quiet(&mut cmd);
-    let ok = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
-    *BUILD_CHECK.lock().unwrap() = Some((key, ok));
-    ok
+    let (ok, why) = match cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() {
+        Ok(o) => {
+            let said: serde_json::Value = String::from_utf8_lossy(&o.stdout).lines().rev().find_map(|l| serde_json::from_str(l).ok()).unwrap_or_default();
+            (o.status.success(), said["reason"].as_str().unwrap_or_default().to_string())
+        }
+        Err(e) => (false, format!("the build check did not run: {e}")),
+    };
+    *BUILD_CHECK.lock().unwrap() = Some((key, ok, why.clone()));
+    (ok, why)
 }
 
 /// The release package's Python: tools/python/python.exe (the embeddable package) on Windows. On Linux tools/python/bin/python3
