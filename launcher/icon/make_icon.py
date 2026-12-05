@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Draws Crest's app icon: the logo (launcher/icon/logo-source.png, a white C with wings) on a deep teal tile, the launcher's
-colours. Also writes docs/assets/logo.png. Needs Pillow.
+colours. Needs Pillow.
 
     python launcher/icon/make_icon.py [--out-png PATH] [--no-ico] [--no-sizes]
 
@@ -89,7 +89,6 @@ def main():
         ico = os.path.join(ROOT, 'game-build', 'fefw', 'res', 'fefw.ico')
         os.makedirs(os.path.dirname(ico), exist_ok=True)
         size(256).save(ico, sizes=ICO_SIZES)
-    size(512).save(os.path.join(ROOT, 'docs', 'assets', 'logo.png'))
     print('wrote', a.out_png)
 
 
