@@ -14,29 +14,12 @@
 //! Without --prepare the launcher starts as it always has.
 
 use super::{cpu, dump, jobs_of, nup, nup_dir, paths, settings, setup, Config};
+use crate::cli::{launcher_options, value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-/// True when the command line asks for the headless setup.
-pub fn wanted(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--prepare")
-}
-
-/// The value of an option written as `--name value` or `--name=value`. None when it is missing or empty.
-fn value(args: &[String], name: &str) -> Option<String> {
-    let joined = format!("{name}=");
-    for (i, a) in args.iter().enumerate() {
-        let v = if a == name { args.get(i + 1).cloned() } else { a.strip_prefix(&joined).map(str::to_string) };
-        if let Some(v) = v {
-            let v = v.trim().to_string();
-            return (!v.is_empty()).then_some(v);
-        }
-    }
-    None
-}
 
 /// How prepare reports: RecompLauncher's plain lines (the default) or one JSON object per line (`--json`).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -146,25 +129,6 @@ impl Out {
     fn fail(self, kind: Kind, reason: &str) -> i32 {
         self.emit(Event::Error(kind, reason));
         1
-    }
-}
-
-/// The launcher's own options that change what Set up builds (its Settings page: build processes), read from its launcher.json in the app config folder as Tauri keeps it, without Tauri. A player who uses both launchers
-/// then gets the same build from either; without the file, the defaults.
-fn launcher_options(cfg: &mut Config) {
-    const ID: &str = "io.github.dittobyte.crest";   // tauri.conf.json "identifier"
-    let base = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-    };
-    let Some(file) = base.map(|b| b.join(ID).join("launcher.json")) else { return };
-    let Ok(text) = std::fs::read_to_string(file) else { return };
-    let Ok(own) = serde_json::from_str::<Config>(&text) else { return };
-    cfg.jobs = own.jobs;
-    #[cfg(target_os = "linux")]
-    {
-        cfg.runner = own.runner;
     }
 }
 
@@ -326,33 +290,6 @@ fn play_paths(p: &setup::Paths) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn prepare_is_found_anywhere_on_the_line() {
-        assert!(wanted(&args(&["--game", "D:/dump", "--prepare"])));
-        assert!(!wanted(&args(&["--game", "D:/dump"])));
-    }
-
-    #[test]
-    fn a_value_follows_its_option() {
-        assert_eq!(value(&args(&["--prepare", "--game", "D:/my dump"]), "--game").as_deref(), Some("D:/my dump"));
-    }
-
-    #[test]
-    fn a_value_can_be_joined_with_equals() {
-        assert_eq!(value(&args(&["--prepare", "--game=D:/dump.nup"]), "--game").as_deref(), Some("D:/dump.nup"));
-    }
-
-    #[test]
-    fn an_empty_or_missing_value_is_none() {
-        assert_eq!(value(&args(&["--prepare", "--game="]), "--game"), None);
-        assert_eq!(value(&args(&["--prepare", "--game"]), "--game"), None);
-        assert_eq!(value(&args(&["--prepare"]), "--game"), None);
-    }
-
     #[test]
     fn plain_lines_are_recomplaunchers_format() {
         assert_eq!(lines_of(Format::Plain, &Event::Progress(0.25, "Lifting")), ["progress 0.250 Lifting"]);
@@ -378,10 +315,5 @@ mod tests {
         assert_eq!(one(Event::Done("Already built")), serde_json::json!({"state": "done", "message": "Already built"}));
         assert_eq!(one(Event::Error(Kind::Input, "No dump\nmore")), serde_json::json!({"state": "error", "kind": "input", "message": "No dump\nmore"}));
         assert_eq!(one(Event::Error(Kind::Cpu, "")), serde_json::json!({"state": "error", "kind": "cpu", "message": NO_REASON}));
-    }
-
-    #[test]
-    fn a_similar_option_is_not_taken_for_it() {
-        assert_eq!(value(&args(&["--gamedir=x"]), "--game"), None);
     }
 }

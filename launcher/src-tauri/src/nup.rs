@@ -211,14 +211,29 @@ fn uuid_hex(u: &[u8; 16]) -> String {
     u.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// The marker a finished unpack of this package leaves.
+fn stamp(nup: &Nup) -> String {
+    // ":dlc" marks unpacks that include the add-ons: a package with add-ons unpacked before they were extracted is unpacked again.
+    let has_addons = nup.packages.iter().any(|p| p.kind == KIND_ADDON);
+    format!("{}:{}{}", uuid_hex(&nup.uuid), nup.file_size, if has_addons { ":dlc" } else { "" })
+}
+
+/// Whether `out` holds a finished unpack that extract would reuse for `nup_path`, without unpacking anything (`--status`). A package
+/// that is gone or cannot be read counts when `out` has a finished unpack: the game reads the unpacked files, not the package.
+pub fn unpacked(nup_path: &Path, out: &Path) -> bool {
+    let Ok(have) = fs::read_to_string(out.join(MARKER)) else { return false };
+    match File::open(nup_path).ok().and_then(|mut f| parse(&mut f).ok()) {
+        Some(nup) => have.trim() == stamp(&nup),
+        None => true,
+    }
+}
+
 /// Unpacks `nup_path` into `out`. A finished unpack of the same package is reused. `progress(done, total, current file)`
 /// is called per file; `cancel` is polled between files. Returns `out`.
 pub fn extract(nup_path: &Path, out: &Path, progress: &mut dyn FnMut(u64, u64, &str), cancel: &dyn Fn() -> bool) -> Result<PathBuf, String> {
     let mut file = File::open(nup_path).map_err(|e| format!("cannot open {}: {}", nup_path.display(), e))?;
     let nup = parse(&mut file)?;
-    // ":dlc" marks unpacks that include the add-ons: a package with add-ons unpacked before they were extracted is unpacked again.
-    let has_addons = nup.packages.iter().any(|p| p.kind == KIND_ADDON);
-    let stamp = format!("{}:{}{}", uuid_hex(&nup.uuid), nup.file_size, if has_addons { ":dlc" } else { "" });
+    let stamp = stamp(&nup);
     if fs::read_to_string(out.join(MARKER)).map(|s| s.trim() == stamp).unwrap_or(false) {
         return Ok(out.to_path_buf());
     }
