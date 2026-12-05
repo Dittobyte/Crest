@@ -55,7 +55,7 @@ bool detect(std::string* why) {
     const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family");
     // Steam Deck LCD / OLED. Lenovo's product names are SKU codes (83N6, 83N1, ...); the family names the model: "Legion Go 8APU1",
     // "Legion Go S 8APU1", "Legion Go 8AHP2" (Go 2, read on the device). Lenovo's laptops are "Legion 5 ...", "Legion Pro 7 ...".
-    if (product == "jupiter" || product == "galileo" || family.rfind("legion go", 0) == 0) return *why = "board " + product + " / " + family, true;
+    if (product == "jupiter" || product == "galileo" || family == "legion go" || family.rfind("legion go ", 0) == 0) return *why = "board " + product + " / " + family, true;
     *why = "not a known handheld (board '" + product + "' / '" + family + "')";
     return false;
 }

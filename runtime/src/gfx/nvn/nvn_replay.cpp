@@ -1915,8 +1915,10 @@ constexpr VkDeviceSize kShadowMax = 16ull << 20;
 bool compute_shadows_on() {
     static const bool on = [] {
         const bool handheld = nxrt::host_is_handheld();
-        if (nxrt::config_get_str("nvn", "compute_shadows", handheld ? "auto" : "true") != "auto")
-            return nxrt::config_get_bool("nvn", "compute_shadows", true);
+        std::string v = nxrt::config_get_str("nvn", "compute_shadows", handheld ? "auto" : "true");
+        v.erase(std::remove_if(v.begin(), v.end(), [](unsigned char c) { return std::isspace(c); }), v.end());
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (v != "auto" && !(v.empty() && handheld)) return nxrt::config_get_bool("nvn", "compute_shadows", true);
         const bool integrated = device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         const bool copies = mirror_copies_possible();
         const bool shadows = !integrated || copies;
