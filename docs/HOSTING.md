@@ -12,6 +12,11 @@ that folder, and its settings, saves and logs stay there too.
 `updates/`). A folder dump stays where it is, because the game reads its RomFS from there while it plays. A `.nup` is unpacked into
 `nup_dump/` in the install folder. Pass `--game=<dump>` as one argument, or `--game <dump>` as two.
 
+- **Relative paths:** a relative `<dump>` is taken from the current folder.
+- **A `.nup` that is gone:** it still counts when its finished unpack is in `nup_dump/`, because the game reads the unpack.
+- **A `.nup` that was never unpacked and isn't there:** it is not found (`--prepare` fails with kind `input`, `--status` says
+  `no_game`).
+
 RecompLauncher reads `recomplauncher.json` at the top of the zip and runs `--prepare` without `--json`. That use is unchanged.
 
 **Start it with stdout redirected** (a pipe or a file), and read stdout and stderr until the process ends. On Windows,
