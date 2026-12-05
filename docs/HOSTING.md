@@ -14,6 +14,13 @@ that folder, and its settings, saves and logs stay there too.
 
 RecompLauncher reads `recomplauncher.json` at the top of the zip and runs `--prepare` without `--json`. That use is unchanged.
 
+**Start it with stdout redirected** (a pipe or a file), and read stdout and stderr until the process ends. On Windows,
+`Crest-launcher.exe` is a GUI program:
+
+- **From a console:** it writes to that console, but the console doesn't wait for it, so the exit code is lost. To run a flag by
+  hand and keep the code, use `start /wait Crest-launcher.exe --status --game=...` or redirect its output.
+- **Handles:** the host's handles are not passed on to the programs Set up starts. Once the run ends, its stdout reaches its end.
+
 ## Set up: `--prepare`
 
     Crest-launcher.exe --prepare --json --game=<dump> [--jobs N]

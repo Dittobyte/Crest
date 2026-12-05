@@ -11,15 +11,17 @@ use std::path::PathBuf;
 /// The exit code of the mode the command line asks for, once it has run; None opens the window.
 pub fn run(args: &[String]) -> Option<i32> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
-    if has("--prepare") {
-        Some(crate::prepare::run(args))
+    let mode: fn(&[String]) -> i32 = if has("--prepare") {
+        crate::prepare::run
     } else if has("--status") {
-        Some(crate::status::run(args))
+        crate::status::run
     } else if has("--describe-settings") {
-        Some(crate::host_settings::run())
+        |_| crate::host_settings::run()
     } else {
-        None
-    }
+        return None;
+    };
+    crate::std_handles::prepare();
+    Some(mode(args))
 }
 
 /// The value of an option written as `--name value` or `--name=value`. None when it is missing or empty.

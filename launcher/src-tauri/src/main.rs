@@ -21,6 +21,7 @@ mod prepare;
 mod settings;
 mod setup;
 mod status;
+mod std_handles;
 mod steam;
 mod update;
 
