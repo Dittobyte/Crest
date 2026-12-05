@@ -3,8 +3,10 @@
 #include "pad_diag.h"
 
 #include <SDL3/SDL.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <xinput.h>
+#endif
 
 #include <cstdio>
 #include <string>
@@ -20,6 +22,7 @@ constexpr size_t kValueShown = 160;   // Steam's ignore list runs to thousands o
 
 const char* env(const char* name) { return SDL_GetEnvironmentVariable(SDL_GetEnvironment(), name); }
 
+#ifdef _WIN32   // the system's HID list and XInput: Windows (and Wine) only; the native Linux build logs SDL's list
 // Whether an SDL VID/PID list variable ("0x054c/0x0ce6,...") names this device.
 bool listed(const char* variable, unsigned vid, unsigned pid) {
     const char* v = env(variable);
@@ -39,6 +42,8 @@ std::string hardware_id(const char* path) {
     return s.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
 }
 
+#endif
+
 void log_sdl_joysticks() {
     int n = 0;
     SDL_JoystickID* ids = SDL_GetJoysticks(&n);
@@ -52,6 +57,7 @@ void log_sdl_joysticks() {
     SDL_free(ids);
 }
 
+#ifdef _WIN32
 // HID game controllers (generic desktop joystick or gamepad), and everything of Valve's: a Steam Deck's pad has other usages too.
 void log_hid_devices() {
     UINT n = 0;
@@ -98,9 +104,12 @@ void log_xinput_slots() {
     NXLOG_I(kTag, "XInput slots 0-3 connected: %s", slots);
 }
 
+#endif
+
 }  // namespace
 
 int xinput_slots() {
+#ifdef _WIN32
     // loaded here: nothing else in the runtime links XInput
     static const HMODULE dll = LoadLibraryA("xinput1_4.dll");
     using GetCapabilities = DWORD(WINAPI*)(DWORD, DWORD, XINPUT_CAPABILITIES*);
@@ -112,6 +121,9 @@ int xinput_slots() {
         if (get(i, 0, &caps) == ERROR_SUCCESS) mask |= 1 << i;
     }
     return mask;
+#else
+    return -1;
+#endif
 }
 
 void log_environment() {
@@ -132,8 +144,10 @@ void log_environment() {
 void log_snapshot(const char* when) {
     NXLOG_I(kTag, "controllers %s:", when);
     log_sdl_joysticks();
+#ifdef _WIN32
     log_hid_devices();
     log_xinput_slots();
+#endif
 }
 
 }  // namespace nxrt::platform::pad_diag
