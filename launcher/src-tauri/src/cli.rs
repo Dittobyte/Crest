@@ -3,6 +3,7 @@
 //! exits; without one of these flags the launcher opens its window as it always has.
 //! - `--prepare`: Set up from the player's game files (prepare.rs)
 //! - `--status`: whether the game in the folder is set up and current, and where its files are (status.rs)
+//! - `--describe-settings`: the settings of Crest.ini and controls.ini a host can offer (host_settings.rs)
 
 use super::Config;
 use std::path::PathBuf;
@@ -14,6 +15,8 @@ pub fn run(args: &[String]) -> Option<i32> {
         Some(crate::prepare::run(args))
     } else if has("--status") {
         Some(crate::status::run(args))
+    } else if has("--describe-settings") {
+        Some(crate::host_settings::run())
     } else {
         None
     }

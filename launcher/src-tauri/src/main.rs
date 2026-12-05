@@ -7,6 +7,7 @@ mod cli;
 mod cpu;
 mod dump;
 mod host;
+mod host_settings;
 mod ini;
 mod locale;
 mod mod_browse;
