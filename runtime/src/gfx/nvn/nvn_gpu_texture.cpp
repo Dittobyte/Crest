@@ -129,7 +129,15 @@ struct TexGpu {
     std::atomic<uint32_t> seen_ms{0};
     uint32_t demoted_ms = 0;
     uint32_t promoted_ms = 0;                           // tex_promote made it whole again then (resid_ms; 0: never)
+    // A new value whenever img is made, or remade in place with another shape or format (rescale, demotion, BC5 remake): a queued ASTC
+    // transcode planned for the old image is dropped (tex_gpu_image_id). From fefw-recomp #250 (metrist38).
+    uint64_t image_id = 0;
 };
+
+uint64_t next_image_id() {
+    static std::atomic<uint64_t> seq{1};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+}
 
 // A virtual-pool texture too big to back fully (Mario Kart World's terrain virtual texture caches: 8192x8192 arrays of 68 layers, 1.4 to
 // 5.8 GB, of which a few hundred MB of tiles are mapped) is a Vulkan sparse-residency image. Host sparse blocks get device memory when a
@@ -782,6 +790,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     g->seen_ms.store(resid_ms(), std::memory_order_relaxed);   // [gfx] residency: a new image counts as used
     // every image made (first use, retry, residency restore) tells the background jobs its format (nvn_texprep.h)
     auto made = [&]() -> TexGpu* {
+        g->image_id = next_image_id();
         t->image_format.store(static_cast<uint32_t>(g->format), std::memory_order_release);
         return g;
     };
@@ -2064,6 +2073,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
         device().destroy_image(old);
     });
     g->img = ni;
+    g->image_id = next_image_id();
     g->base = s.base;
     g->layout = nl;
     g->scale = to;
@@ -2163,6 +2173,7 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
         device().destroy_image(old);
     });
     g->img = ni;
+    g->image_id = next_image_id();
     g->base = ns.base;
     g->levels = ns.levels;
     g->drop += k;
@@ -2327,6 +2338,7 @@ bool tex_remake_from_bc5(Texture* t, TexGpu* g) {
         device().destroy_image(old);
     });
     g->img = ni;
+    g->image_id = next_image_id();
     g->format = chosen;
     g->usage = usage;
     g->create_flags = flags;
@@ -2407,6 +2419,7 @@ bool resid_pressure_pacing() {
 constexpr uint32_t kPromoteCooldownMs = 30000;
 
 bool tex_promote_for_test(Texture* t, Frame& f) { return tex_promote(t, f); }
+bool tex_demote_for_test(Texture* t, Frame& f) { return t && t->gpu && !t->gpu->failed && tex_demote(t, t->gpu, f) > 0; }
 
 void tex_mark_seen(Texture* t) {
     if (t && t->gpu && !t->gpu->failed) t->gpu->seen_ms.store(resid_ms(), std::memory_order_relaxed);
@@ -2716,8 +2729,35 @@ void tex_residency_tick(Frame& f) {
     // demotions: over residency_percent of the OS budget, the textures no draw used for residency_idle_s, the longest unused first, until
     // the use is 5 points under it (at most 512 MiB a look); over 92%, ten seconds unused is enough
     uint64_t budget = 0;
-    const int pct = resid_pressure(&budget);
+    int pct = resid_pressure(&budget);
     if (pct < 0 || !budget) return;
+    // Unified memory ([gfx] residency_sysram, auto on there; fefw-recomp #128 and #212, metrist38): an integrated GPU's textures live in
+    // system RAM, so the host's RAM use counts too, from max(residency_percent, 92)%, and the OS's video memory figure with it. Lower, it
+    // fired all the time on a 16 GB handheld, which sits at 85-89% with video memory at half its budget. Only demotion looks at it; restores
+    // stay paced by video memory alone. -1 on other GPUs.
+    // Cool-down (ours, not in #212): the RAM figure counts every process, so demoting textures may not bring it under the line, and over
+    // it every look would be urgent (10 s idle, up to 512 MiB). A look that RAM started is followed by the next one RAM may start 30 s
+    // later, or 5 minutes later when RAM did not fall since the one before; it starts afresh once RAM is under the line.
+    const int sys_pct = nxrt::gfx::video_sysram_usage_percent();
+    const int sys_line = std::min(100, std::max(cfg.percent, 92));
+    static uint32_t sys_last_ms = 0, sys_wait_ms = 0;
+    static int sys_last_pct = -1;
+    bool sys_over = sys_pct >= sys_line;
+    if (!sys_over) sys_last_ms = 0, sys_last_pct = -1;
+    else if (sys_last_ms && now - sys_last_ms < sys_wait_ms) sys_over = false;   // cooling down
+    if (sys_over) pct = std::max(pct, nxrt::gfx::video_usage_percent());
+    const bool sys_drives = sys_over && sys_pct > pct;
+    if (sys_drives) {
+        sys_wait_ms = (sys_last_pct >= 0 && sys_pct >= sys_last_pct) ? 300000u : 30000u;
+        sys_last_ms = now ? now : 1;
+        sys_last_pct = sys_pct;
+        static bool noted = false;
+        if (!noted) {
+            noted = true;
+            NXLOG_I(kTag, "residency: system RAM at %d%% (video memory %d%% of its budget): demoting ([gfx] residency_sysram)", sys_pct, pct);
+        }
+        pct = sys_pct;
+    }
     // [gfx] residency_trim_idle_s (auto: 300 with memory limits scaled to the PC, else 0 = off): below residency_percent, textures no draw used
     // for this long are demoted too, at most 128 MiB and 64 textures every 5 s. The game keeps the files (and textures) of the areas it
     // visited in its cache; on the laptop 1.4-1.6 GB of our images were unused after a few minutes. Without it they stay until video memory
@@ -2744,7 +2784,13 @@ void tex_residency_tick(Frame& f) {
     const bool cooldown = resid_pressure_pacing() && pct < 96;
     std::unordered_set<const Texture*> reg;
     pool_registered_textures(reg);
+    // A texture whose GPU transcode is still queued or in flight keeps its levels: the transcode's regions and copies were planned for
+    // them, and a demoted image (same TexGpu, fewer levels, a new drop) would take them on the wrong mips or out of bounds.
+    std::unordered_set<const Texture*> transcoding;
+    astc_gpu_pending_textures(transcoding);
     std::vector<std::pair<uint32_t, Texture*>> cand;
+    int held = 0;                   // textures this look would have demoted but kept for a pending transcode
+    static uint64_t held_total = 0;
     for (const Texture* ct : reg) {
         Texture* t = const_cast<Texture*>(ct);
         const TexGpu* g = t->gpu;
@@ -2752,6 +2798,7 @@ void tex_residency_tick(Frame& f) {
         if (cooldown && g->promoted_ms && now - g->promoted_ms < kPromoteCooldownMs) continue;   // made whole again a moment ago
         const uint32_t age = now - g->seen_ms.load(std::memory_order_relaxed);
         if (age < idle_ms || age > 0x80000000u) continue;
+        if (!transcoding.empty() && transcoding.count(ct)) { ++held; continue; }   // idle enough, but its transcode has not landed
         cand.emplace_back(age, t);
     }
     std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -2768,11 +2815,17 @@ void tex_residency_tick(Frame& f) {
         g_gauge_demoted_mb.add(static_cast<int64_t>(saved >> 20));
         g_gauge_demotions.add(1);
     }
+    held_total += static_cast<uint64_t>(held);
     static int logged = 0;
-    if (n && (logged++ < 40 || logged % 50 == 0))
+    static uint32_t held_logged_ms = 0;   // a look that only kept textures logs at most every 10 s (it can repeat every present over the line)
+    const bool held_only = !n && held && (held_logged_ms == 0 || now - held_logged_ms >= 10000u);
+    if (held_only) held_logged_ms = now ? now : 1;
+    if ((n && (logged++ < 40 || logged % 50 == 0)) || held_only)
         NXLOG_I(kTag, "residency: video memory at %d%% of the %.2f GiB budget: %d textures unused for %u s and more demoted (%.0f MB given back; %zu demoted "
-                      "in all, %d of %zu candidates)%s", pct, static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0), n, idle_ms / 1000,
-                static_cast<double>(freed) / (1024.0 * 1024.0), g_demoted.size(), n, cand.size(), urgent ? " [urgent]" : (trim ? " [trim: residency_trim_idle_s]" : ""));
+                      "in all, %d of %zu candidates; %d kept for a pending transcode, %llu times in all)%s", pct,
+                static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0), n, idle_ms / 1000, static_cast<double>(freed) / (1024.0 * 1024.0),
+                g_demoted.size(), n, cand.size(), held, static_cast<unsigned long long>(held_total),
+                sys_drives ? " [system RAM: residency_sysram]" : urgent ? " [urgent]" : (trim ? " [trim: residency_trim_idle_s]" : ""));
 }
 
 // Once per present: the demoted textures a draw used again (everything once the marks are incomplete) are made whole, the most recently
@@ -3416,12 +3469,23 @@ void tex_ensure_current(Texture* t, Frame& f) {
 
 bool tex_copy_buffer_regions(Texture* t, Frame& f, VkBuffer buf, const std::vector<VkBufferImageCopy>& regions) {
     TexGpu* g = t && t->gpu && !t->gpu->failed ? t->gpu : nullptr;
-    if (!g || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || regions.empty()) return false;
+    if (!g || !g->img.image || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || regions.empty()) return false;
+    // regions outside the image (planned for another shape of it) are refused rather than copied out of bounds (fefw-recomp #250, metrist38)
+    for (const VkBufferImageCopy& r : regions) {
+        if (r.imageSubresource.mipLevel >= g->levels || r.imageSubresource.baseArrayLayer + r.imageSubresource.layerCount > g->layers) return false;
+        const VkExtent3D e = level_extent(g->base, r.imageSubresource.mipLevel);
+        if (r.imageOffset.x < 0 || r.imageOffset.y < 0 || r.imageOffset.z < 0 ||
+            static_cast<uint32_t>(r.imageOffset.x) + r.imageExtent.width > e.width ||
+            static_cast<uint32_t>(r.imageOffset.y) + r.imageExtent.height > e.height ||
+            static_cast<uint32_t>(r.imageOffset.z) + r.imageExtent.depth > std::max(1u, e.depth))
+            return false;
+    }
     copy_regions_to_image(f, *g, buf, regions);
     return true;
 }
 
 const void* tex_gpu_identity(Texture* t) { return t && t->gpu && !t->gpu->failed ? t->gpu : nullptr; }
+uint64_t tex_gpu_image_id(Texture* t) { return t && t->gpu && !t->gpu->failed && t->gpu->img.image ? t->gpu->image_id : 0; }
 
 void tex_transition(Texture* t, Frame& f, VkImageLayout layout) {
     TexGpu* g = tex_or_null(t);
@@ -3468,6 +3532,11 @@ VkFormat tex_vk_format(Texture* t) {
     return g ? g->format : VK_FORMAT_UNDEFINED;
 }
 
+bool tex_hdr_promoted(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && g->promoted;
+}
+
 VkImageAspectFlags tex_aspect(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g ? g->aspect : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3476,6 +3545,7 @@ VkImageAspectFlags tex_aspect(Texture* t) {
 VkExtent3D tex_extent(Texture* t, uint32_t level) { return level_extent(shape_of(*t).base, level); }
 
 uint32_t tex_levels(Texture* t) { return t->levels; }
+uint32_t tex_image_levels(Texture* t) { return (t && t->gpu && !t->gpu->failed) ? t->gpu->levels : 0; }
 
 uint32_t tex_layers(Texture* t) { return t->layers; }
 
@@ -3633,6 +3703,11 @@ VkFormat tex_attachment_format(Texture* t, VkFormat view_format) {
 bool tex_has_storage(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+}
+
+VkImageUsageFlags tex_usage(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g ? g->usage : 0;
 }
 
 VkFormat tex_storage_format(Texture* t, VkFormat requested) {

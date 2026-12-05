@@ -112,7 +112,9 @@ the seven keys below. If you change one of them yourself, the menus show **Custo
 | `[fefw] frame_fixes_skip` | empty | Groups to leave alone: `dt`, `shader`, `physics`, `cloth`, `quake`, `anim`, `map`, `ui`, `text` | You're narrowing down a problem for a report |
 | `[fefw] cloth_gravity` | `match` | How gravity and wind on capes and hair are scaled at 60 and 120 fps. `match` keeps hair and capes hanging where they hang at 30 fps. `accel` is the rule up to 0.3.1, where a high ponytail or braid stood up (#160) | Set `accel` only to compare |
 | `[fefw] smooth_step` | on with fps60 / fps120 | Spreads the game's catch-up time over frames | Leave it |
+| `[fefw] portrait_smooth` | `0` | Talk portraits move every frame at 60 and 120 fps instead of in 30 Hz steps (head and body; blinks and mouth shapes are image swaps and look the same). Needs Set up after updating; read at start | You play at 60 or 120 and want smoother talk portraits |
 | `[fefw] cursor_real_time` | `1` | The map cursor keeps its speed when the game runs below its target | Leave it |
+| `[fefw] real_step` | `move` | Units walking, the map camera and other map movement keep their speed when the game runs below its target (e.g. 80 fps with `fps120`), instead of slowing down. `ui` (fades, timers) and `demo` (cutscenes, combat effects) can be added as a comma list, or `all`. Needs Set up after updating | `off` only to compare; add `ui,demo` to try those too |
 | `[nvn] dynres`, `dynres_target`, `dynres_min` | `false`, `0`, `0.7` | Dynamic resolution: lowers the render size in 10 % steps when the frame rate drops below the target. Needs an output size other than Console. F1 > Display | Slower GPUs that hold the target most of the time but dip in busy areas |
 | `[latency] mode` (`controls.ini`) | `off` | NVIDIA Reflex or AMD Anti-Lag 2 | You want lower input delay. Needs a restart |
 
@@ -128,6 +130,9 @@ the seven keys below. If you change one of them yourself, the menus show **Custo
 | `[dlss] frame_gen` (`Crest.ini`) | `0` | Frame generation: `dlss` (RTX 40+) or `fsr3` | You have a 120 Hz+ display and the files |
 | `[hdr] mode` | `auto` | `off`; `auto` (the game's SDR picture made into HDR when Windows has HDR on); `on`; `native`, the game's own HDR picture as on a Switch 2 with an HDR TV | You have an HDR display: `native`. The game's own Brightness options then work |
 | `[hdr] peak_nits` / `paper_white_nits` | `0` / `0` | `0` takes your display's peak and Windows' SDR brightness | Your display reports wrong levels. With `native` the game may need a restart to see a change |
+| `[hdr] gt_tonemap` | `0` | `1`: the game's own tone curve, its highlights rolled off up to your display's peak instead of stopping at paper white. Only with `mode = on` or `auto` | Highlights look flat or clipped in `on`/`auto` |
+| `[hdr] sdr_gamma` | `srgb` | `2.2`: the SDR range on a 2.2 power curve (deeper shadows, like a Switch on a TV) instead of sRGB. Only with `mode = on` or `auto` | Dark scenes look washed out in `on`/`auto` |
+| `[hdr] ui_nits` | `0` | Menu, text and HUD brightness in nits (40 to 500), apart from the 3D scene; `0` keeps them at paper white. Only with `mode = on` or `auto` | Menus are too bright or too dim in `on`/`auto` |
 
 ## Loading and texture streaming (`[nvn]`, `Crest.ini`)
 
@@ -250,6 +255,8 @@ when `Crest.ini` doesn't set the same key.
 | `[fefw] native_options` | `true` | Recomp Options is a screen in the game's own style. `false` opens the F1 menu instead | You prefer the F1 menu |
 | `[fefw] system_menu_quit` | `true` | **Quit Game** under **+ > System**, after the game's own yes / no prompt (cursor on No) | `false` to hide it |
 | `[fefw] save_slots` / `save_slot` | `true` / `000` | Several save slots, picked on the title screen | `false` for the game's single save |
+| `[fefw] save_notes` | `true` | In **+ > Save**, Y on a slot gives it a name or note (shown on the row) | `false` to turn it off |
+| `[fefw] new_game_global` | `false` | With save slots, New Game starts an empty slot: each slot is a playthrough of its own. `true` copies the Global file of the slot in use into the new slot, as up to 0.3.4 | Leave it: `true` brings back the Part 2 bug of #292 |
 | `[fefw] mod_menu` | `true` | **DLC / Mods** on the title screen | `false` for the game's own DLC entry |
 | `[fefw] prompt_glyphs` | `1` | Button glyphs in the game's text follow your controller (PlayStation, Xbox, keyboard) | `0` for the Switch glyphs |
 | `[fefw] pager_dpad` | `small` | A D-pad for the tutorial's page-turn glyphs with a PlayStation or Xbox pad | Taste |

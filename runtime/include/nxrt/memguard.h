@@ -21,6 +21,7 @@ struct MemGuardOptions {
 inline uint64_t memguard_commit_bytes(uint64_t private_usage, uint64_t pagefile_usage) { return private_usage ? private_usage : pagefile_usage; }
 // Linux reports RSS + swap. For the limit, Linux keeps RSS minus the discount unless linux_guard_rss_swap is on.
 uint64_t memguard_footprint();       // bytes of private commit of this process (0 if the query fails)
+int memguard_sysram_usage_percent(); // the host's physical RAM in use, 0..100 (all processes); -1 if the query fails (fefw-recomp #128)
 // Private commit includes the video memory a process has allocated (WDDM keeps a commit charge for it). The guard is about host memory, so it
 // subtracts what this function returns (the GPU's dedicated usage of this process; the Vulkan device sets it). Null: no subtraction.
 // Without it a game at 4K, with 5 GB of textures and render targets in video memory, ran into the 8 GB limit with only 3 GB of host memory.

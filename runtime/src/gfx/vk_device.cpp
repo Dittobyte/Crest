@@ -352,45 +352,73 @@ uint64_t gpu_bytes_for_guard() {      // the device's dedicated memory in use by
 
 bool g_budget_exact = false;           // VK_EXT_memory_budget is on: heap usage and budget are the driver's figures
 int g_video_heap = -1;                 // the largest device-local heap (guarded by g_guard_mu, as the allocator pointer)
+// The heaps the video memory figures sum: the largest device-local heap, plus on an integrated GPU with a small BIOS carveout its shared
+// system RAM heap (vk_video_budget_heap_mask; fefw-recomp #304, metrist38). Guarded by g_guard_mu.
+uint32_t g_video_heap_mask = 0;
+// Unified memory: an integrated GPU, or one with no device-local heap of its own (vk_guard_discount_heap < 0), whose video memory is system
+// RAM (fefw-recomp #128's test). Guarded by g_guard_mu.
+bool g_video_unified = false;
+
+struct BudgetSum {
+    uint64_t usage = 0, budget = 0, heap_size = 0, block_bytes = 0, alloc_bytes = 0;
+};
+BudgetSum sum_video_budget(VmaAllocator a, uint32_t mask) {
+    BudgetSum s;
+    if (!a || !mask) return s;
+    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
+    vmaGetHeapBudgets(a, b);
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(a, &mp);
+    const uint32_t n = mp ? std::min<uint32_t>(mp->memoryHeapCount, VK_MAX_MEMORY_HEAPS) : 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(mask & (1u << i))) continue;
+        s.usage += b[i].usage;
+        s.budget += b[i].budget;
+        s.heap_size += mp->memoryHeaps[i].size;
+        s.block_bytes += b[i].statistics.blockBytes;
+        s.alloc_bytes += b[i].statistics.allocationBytes;
+    }
+    return s;
+}
+
 void video_for_guard(nxrt::MemGuardVideo* out) {
     std::lock_guard<std::mutex> lk(g_guard_mu);
-    if (!g_guard_vma || g_video_heap < 0) return;
-    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-    vmaGetHeapBudgets(g_guard_vma, b);
-    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
-    vmaGetMemoryProperties(g_guard_vma, &mp);
-    out->usage = b[g_video_heap].usage;
-    out->budget = b[g_video_heap].budget;
-    out->heap = mp ? mp->memoryHeaps[g_video_heap].size : 0;
+    if (!g_guard_vma || !g_video_heap_mask) return;
+    const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+    out->usage = s.usage;
+    out->budget = s.budget;
+    out->heap = s.heap_size;
     out->driver_bytes = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::vk_gauge_memory_bytes().get()));
     out->exact = g_budget_exact;
-    out->alloc_taken = b[g_video_heap].statistics.blockBytes;
-    out->alloc_used = b[g_video_heap].statistics.allocationBytes;
+    out->alloc_taken = s.block_bytes;
+    out->alloc_used = s.alloc_bytes;
 }
 
 void register_vma_gauges(VmaAllocator a, VkPhysicalDeviceType type) {
     const uint32_t heap = device_local_heap(a);
+    uint32_t mask = 1u << heap;
     {
         const VkPhysicalDeviceMemoryProperties* mp = nullptr;
         vmaGetMemoryProperties(a, &mp);
+        if (mp) mask = vk_video_budget_heap_mask(*mp, type, heap);
         std::lock_guard<std::mutex> lk(g_guard_mu);
         g_guard_heap = mp ? vk_guard_discount_heap(*mp, type) : -1;
         g_guard_vma = a;
         g_video_heap = static_cast<int>(heap);
+        g_video_heap_mask = mask;
+        g_video_unified = type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || g_guard_heap < 0;
+    }
+    if (mask != (1u << heap)) {
+        const BudgetSum s = sum_video_budget(a, mask);
+        NXLOG_I(kTag, "video memory budget: integrated GPU with a small carveout: its device-local and shared heaps are counted together "
+                      "(heaps 0x%x, %.2f GiB, budget %.2f GiB; fefw-recomp #304)",
+                mask, static_cast<double>(s.heap_size) / 1073741824.0, static_cast<double>(s.budget) / 1073741824.0);
     }
     nxrt::memguard_set_discount(&gpu_bytes_for_guard);
     nxrt::memguard_set_video(&video_for_guard);
     auto cache = std::make_shared<VmaStatsCache>();
-    nxrt::gauge_register("vma.device_usage_mb", [a, heap] {
-        VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-        vmaGetHeapBudgets(a, b);
-        return static_cast<int64_t>(b[heap].usage >> 20);
-    });
-    nxrt::gauge_register("vma.device_budget_mb", [a, heap] {
-        VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-        vmaGetHeapBudgets(a, b);
-        return static_cast<int64_t>(b[heap].budget >> 20);
-    });
+    nxrt::gauge_register("vma.device_usage_mb", [a, mask] { return static_cast<int64_t>(sum_video_budget(a, mask).usage >> 20); });
+    nxrt::gauge_register("vma.device_budget_mb", [a, mask] { return static_cast<int64_t>(sum_video_budget(a, mask).budget >> 20); });
     nxrt::gauge_register("vma.alloc_count", [a, cache] { return static_cast<int64_t>(vma_totals(a, *cache).total.statistics.allocationCount); });
     nxrt::gauge_register("vma.alloc_mb", [a, cache] { return static_cast<int64_t>(vma_totals(a, *cache).total.statistics.allocationBytes >> 20); });
     nxrt::gauge_register("vma.block_count", [a, cache] { return static_cast<int64_t>(vma_totals(a, *cache).total.statistics.blockCount); });
@@ -404,6 +432,8 @@ void unregister_vma_gauges() {
         std::lock_guard<std::mutex> lk(g_guard_mu);   // waits for a guard read in flight; later reads see a null allocator
         g_guard_vma = nullptr;
         g_video_heap = -1;
+        g_video_heap_mask = 0;
+        g_video_unified = false;
         g_guard_heap = -1;
     }
     const char* const names[] = {"vma.device_usage_mb", "vma.device_budget_mb", "vma.alloc_count", "vma.alloc_mb", "vma.block_count", "vma.block_mb"};
@@ -430,6 +460,27 @@ int vk_guard_discount_heap(const VkPhysicalDeviceMemoryProperties& mp, VkPhysica
         }
     }
     return best;
+}
+
+// The heaps the video memory budget and use are summed over: the device-local heap `heap` (the largest), and on an integrated GPU whose
+// device-local heap is a small BIOS carveout (under 1 GiB, as the 256 or 512 MiB of AMD APUs under Windows) its larger shared system RAM
+// heap too. The carveout alone read 400% and more and held texture restores for good. Technique from fefw-recomp #304 (metrist38).
+// Discrete GPUs, and integrated GPUs with a device-local heap of 1 GiB or more, keep the one heap.
+uint32_t vk_video_budget_heap_mask(const VkPhysicalDeviceMemoryProperties& mp, VkPhysicalDeviceType type, uint32_t heap) {
+    const uint32_t n = std::min<uint32_t>(mp.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+    if (heap >= n) return n ? 1u : 0u;
+    const uint32_t one = 1u << heap;
+    if (type != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || !(mp.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) return one;
+    const VkDeviceSize dl_size = mp.memoryHeaps[heap].size;
+    if (dl_size >= (1ull << 30)) return one;
+    int shared = -1;
+    VkDeviceSize shared_size = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        if (!(mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[i].size > shared_size) {
+            shared = static_cast<int>(i);
+            shared_size = mp.memoryHeaps[i].size;
+        }
+    return (shared >= 0 && shared_size > dl_size) ? (one | (1u << shared)) : one;
 }
 
 uint64_t vk_guard_gpu_bytes() { return gpu_bytes_for_guard(); }
@@ -462,10 +513,8 @@ const GpuQuirks& gpu_quirks() { return g_quirks; }
 
 uint64_t video_budget_bytes() {
     std::lock_guard<std::mutex> lk(g_guard_mu);
-    if (!g_guard_vma || g_video_heap < 0) return 0;
-    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-    vmaGetHeapBudgets(g_guard_vma, b);
-    return static_cast<uint64_t>(b[g_video_heap].budget);
+    if (!g_guard_vma || !g_video_heap_mask) return 0;
+    return sum_video_budget(g_guard_vma, g_video_heap_mask).budget;
 }
 
 bool video_memory_pressure() {
@@ -479,11 +528,10 @@ bool video_memory_pressure() {
     uint64_t usage = 0, budget = 0;
     {
         std::lock_guard<std::mutex> lk(g_guard_mu);
-        if (!g_guard_vma || g_video_heap < 0) return false;
-        VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-        vmaGetHeapBudgets(g_guard_vma, b);
-        usage = b[g_video_heap].usage;
-        budget = b[g_video_heap].budget;
+        if (!g_guard_vma || !g_video_heap_mask) return false;
+        const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+        usage = s.usage;
+        budget = s.budget;
     }
     static const int64_t pct = std::clamp<int64_t>(config_get_int("gfx", "pressure_detail_percent", 90), 1, 100);
     const bool t = budget != 0 && usage * 100 > budget * static_cast<uint64_t>(pct);
@@ -506,10 +554,9 @@ int video_usage_percent() {
     int pct = -1;
     {
         std::lock_guard<std::mutex> lk(g_guard_mu);
-        if (g_guard_vma && g_video_heap >= 0) {
-            VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-            vmaGetHeapBudgets(g_guard_vma, b);
-            if (b[g_video_heap].budget) pct = static_cast<int>(b[g_video_heap].usage * 100 / b[g_video_heap].budget);
+        if (g_guard_vma && g_video_heap_mask) {
+            const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+            if (s.budget) pct = static_cast<int>(s.usage * 100 / s.budget);
         }
     }
     last.store(pct, std::memory_order_relaxed);
@@ -527,15 +574,33 @@ int video_live_percent() {
     int pct = -1;
     {
         std::lock_guard<std::mutex> lk(g_guard_mu);
-        if (g_guard_vma && g_video_heap >= 0) {
-            VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-            vmaGetHeapBudgets(g_guard_vma, b);
-            const VmaBudget& h = b[g_video_heap];
-            const uint64_t free_in_blocks = h.statistics.blockBytes > h.statistics.allocationBytes ? h.statistics.blockBytes - h.statistics.allocationBytes : 0;
-            const uint64_t live = h.usage > free_in_blocks ? h.usage - free_in_blocks : 0;
-            if (h.budget) pct = static_cast<int>(live * 100 / h.budget);
+        if (g_guard_vma && g_video_heap_mask) {
+            const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+            const uint64_t free_in_blocks = s.block_bytes > s.alloc_bytes ? s.block_bytes - s.alloc_bytes : 0;
+            const uint64_t live = s.usage > free_in_blocks ? s.usage - free_in_blocks : 0;
+            if (s.budget) pct = static_cast<int>(live * 100 / s.budget);
         }
     }
+    last.store(pct, std::memory_order_relaxed);
+    return pct;
+}
+
+// [gfx] residency_sysram (auto: on with unified memory): on a GPU whose video memory is system RAM (g_video_unified), the host's physical
+// RAM use in percent (sampled at most every 250 ms); -1 on other GPUs, with the key off, or when not known. Technique from fefw-recomp #128
+// (metrist38).
+int video_sysram_usage_percent() {
+    static std::atomic<int64_t> next_ms{0};
+    static std::atomic<int> last{-1};
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t due = next_ms.load(std::memory_order_relaxed);
+    if (now < due || !next_ms.compare_exchange_strong(due, now + 250, std::memory_order_relaxed)) return last.load(std::memory_order_relaxed);
+    bool unified = false;
+    {
+        std::lock_guard<std::mutex> lk(g_guard_mu);
+        unified = g_guard_vma && g_video_heap_mask && g_video_unified;
+    }
+    static const bool on = quirk_key("residency_sysram", true);
+    const int pct = (unified && on) ? nxrt::memguard_sysram_usage_percent() : -1;
     last.store(pct, std::memory_order_relaxed);
     return pct;
 }
@@ -1050,14 +1115,32 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         std::transform(ac.begin(), ac.end(), ac.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (ac.empty()) ac = "off";    // set but empty (an ini line with no value, or the A/B harness clearing the variable): the default
         const bool want = ac == "on" || ac == "true" || ac == "1" || (ac == "auto" && props_.vendorID != 0x8086);
-        if (want && queue_family_ < nfam) {
+        // [gfx] async_family (default graphics): `compute` puts that queue in a compute-only family instead (NVIDIA's and AMD's async
+        // compute engines; AMD's Windows driver has one queue in its graphics family, so it has no other way to get one). Buffers made by
+        // create_buffer are then shared by both families (VK_SHARING_MODE_CONCURRENT), so the async passes' blocks, scratch, output and
+        // read-back need no ownership transfers; images stay with the graphics family (the copies into them run on the frame's queue).
+        std::string af = config_get_str("gfx", "async_family", "graphics");
+        std::transform(af.begin(), af.end(), af.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool want_compute = af == "compute";
+        if (!af.empty() && af != "graphics" && !want_compute) NXLOG_W(kTag, "[gfx] async_family '%s' is not graphics or compute: using graphics", af.c_str());
+        if (want && want_compute) {
+            for (uint32_t i = 0; i < nfam; ++i) {
+                const VkQueueFlags fl = fams[i].queueFlags;
+                if ((fl & VK_QUEUE_COMPUTE_BIT) && !(fl & VK_QUEUE_GRAPHICS_BIT) && fams[i].queueCount > 0 && fams[i].timestampValidBits > 0) {
+                    async_family_ = i;
+                    break;
+                }
+            }
+            if (async_family_ == UINT32_MAX)
+                NXLOG_I(kTag, "async compute: [gfx] async_family = compute, but no compute-only family with timestamps: off");
+        } else if (want && queue_family_ < nfam) {
             if (fams[queue_family_].queueCount > 1 + fg_queues) async_index = 1 + fg_queues;
             else NXLOG_I(kTag, "async compute: off (the graphics family has %u queue(s), none to spare)", fams[queue_family_].queueCount);
         }
         // one line whatever the outcome (a laptop run with auto logged nothing here: which part said no)
         NXLOG_I(kTag, "async compute: [gfx] async_compute = '%s', vendor 0x%04x, family %u of %u, %u queue(s) in it, %u for frame generation -> %s",
                 ac.c_str(), props_.vendorID, queue_family_, nfam, queue_family_ < nfam ? fams[queue_family_].queueCount : 0u, fg_queues,
-                async_index ? "on" : !want ? "off (setting or vendor)" : "off (no queue to spare or no family)");
+                async_index || async_family_ != UINT32_MAX ? "on" : !want ? "off (setting or vendor)" : "off (no queue to spare or no family)");
     } else {
         NXLOG_I(kTag, "async compute: off (headless)");
     }
@@ -1069,6 +1152,13 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     qci.queueFamilyIndex = queue_family_;
     qci.queueCount = 1 + fg_queues + (async_index ? 1 : 0);
     qci.pQueuePriorities = qprio;
+    VkDeviceQueueCreateInfo qcis[2] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    const float async_prio = 0.5f;
+    if (async_family_ != UINT32_MAX) {   // [gfx] async_family = compute: one queue of that family, at the same lower priority
+        qcis[1].queueFamilyIndex = async_family_;
+        qcis[1].queueCount = 1;
+        qcis[1].pQueuePriorities = &async_prio;
+    }
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en};
     // Video memory (VK_EXT_memory_budget is enabled above, with the priority and pageable extensions).
     // AMD's driver refuses an allocation that takes this process past the size of a heap (VK_ERROR_OUT_OF_DEVICE_MEMORY) where other
@@ -1082,8 +1172,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         overalloc.pNext = dci.pNext;
         dci.pNext = &overalloc;
     }
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = async_family_ != UINT32_MAX ? 2 : 1;
+    dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.data();
     r = vkCreateDevice(physical_, &dci, nullptr, &device_);
@@ -1125,6 +1215,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     if (async_index) {
         vkGetDeviceQueue(device_, queue_family_, async_index, &async_queue_);
         NXLOG_I(kTag, "async compute: queue %u of family %u ([gfx] async_compute)", async_index, queue_family_);
+    } else if (async_family_ != UINT32_MAX) {
+        vkGetDeviceQueue(device_, async_family_, 0, &async_queue_);
+        NXLOG_I(kTag, "async compute: queue 0 of compute-only family %u ([gfx] async_family = compute); buffers are shared by families %u and %u",
+                async_family_, queue_family_, async_family_);
     }
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
 
@@ -1794,6 +1888,12 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     bi.size = size;
     bi.usage = usage;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    const uint32_t families[2] = {queue_family_, async_family_};
+    if (async_family_ != UINT32_MAX) {   // [gfx] async_family = compute: the async queue's family uses these buffers too
+        bi.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bi.queueFamilyIndexCount = 2;
+        bi.pQueueFamilyIndices = families;
+    }
     VmaAllocationCreateInfo ai = {};
     ai.usage = VMA_MEMORY_USAGE_AUTO;
     ai.priority = 1.0f;   // VK_EXT_memory_priority, a dedicated allocation: buffers are what draws read (pool copies among them), and small next to the images

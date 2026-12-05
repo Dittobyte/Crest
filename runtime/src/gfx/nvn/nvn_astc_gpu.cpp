@@ -26,6 +26,7 @@
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
+#include "nxrt/host_device.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "astc2bc7.h"
@@ -95,7 +96,7 @@ VkDeviceSize region_bc(const Region& r, Kind k) { return k == Kind::Rgba ? 0 : d
 struct Work {
     Ref<Texture> t;
     uint32_t gen = 0;                 // Texture::prep_gen the blocks were read at
-    const void* image = nullptr;      // tex_gpu_identity at the time
+    uint64_t image = 0;               // tex_gpu_image_id at the time (fefw-recomp #250)
     PreparedTexture prep;             // the gpu_astc result (its data is empty when a job staged it)
     gfx::Buffer staged;               // the job's upload buffer with the blocks, or null
     Job j;                            // kind, footprint and every region (Region::src: offsets in the blocks)
@@ -127,7 +128,7 @@ struct AsyncCtx {
     // what the landing needs
     Ref<Texture> t;
     uint32_t gen = 0;
-    const void* image = nullptr;
+    uint64_t image = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool last = false;
     int slot = -1;
@@ -159,6 +160,7 @@ struct State {
     int cache = 2;                    // [gfx] astc_gpu_cache: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
     int read = 2;                     // [gfx] astc_gpu_cache_read: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
     std::atomic<int> speed{0};        // 0 not measured yet, 1 faster than kCacheRate, 2 slower (rate_now after 6 samples; read by any thread)
+    bool speed_pinned = false;        // an integrated GPU: speed stays 2 (set at init, before any pass)
     // [gfx] astc_gpu_handoff_ms (auto only): a GPU whose last passes stay slower than this many ms per M texel (AstcRateWindow) hands ASTC
     // back to the CPU path for the rest of the session (#126: a GTX 970 ran at ~43 ms per M texel, single passes up to 214 ms, and the
     // Dagsion load held the GPU for 2 s: Windows' GPU timeout, VK_ERROR_DEVICE_LOST). Desktop GPUs of the last years run at 1 to 2.5.
@@ -263,7 +265,10 @@ std::vector<Chunk> plan_chunks(const Job& j) {
 VkDeviceSize round_up(VkDeviceSize v, VkDeviceSize a) { return (v + a - 1) / a * a; }
 
 // Makes sc hold the largest chunk. False: the buffer could not be made (sc is then empty).
-bool scratch_fit(Scratch& sc, const std::vector<Chunk>& chunks, const std::function<void(gfx::Buffer)>& retire) {
+// remade (optional): set when the scratch is a new buffer, whose descriptor sets must be written again. Comparing VkBuffer handles cannot
+// tell: a buffer destroyed at once (the async contexts' scratch) can hand its handle value straight to the new one.
+bool scratch_fit(Scratch& sc, const std::vector<Chunk>& chunks, const std::function<void(gfx::Buffer)>& retire, bool* remade = nullptr) {
+    if (remade) *remade = false;
     VkDeviceSize in = 0, out = 0, bc = 0;
     for (const Chunk& c : chunks) {
         in = std::max(in, c.in);
@@ -288,6 +293,7 @@ bool scratch_fit(Scratch& sc, const std::vector<Chunk>& chunks, const std::funct
     sc.cap_in = in;
     sc.cap_out = out;
     sc.cap_bc = bc;
+    if (remade) *remade = true;
     return true;
 }
 
@@ -885,10 +891,12 @@ void init_locked() {
         s.st.store(2);
         return;
     }
-    // auto leaves integrated GPUs on the CPU path: on an AMD Radeon iGPU a new area's transcodes (with [gfx] astc_bc = bc1, its default
-    // there) held frames for 1 to 2 s each, up to Windows' 2 s GPU timeout, and one run ended in VK_ERROR_DEVICE_LOST. [gfx] astc_gpu = on
-    // still uses the GPU there.
-    if (m == "auto" && device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+    // auto leaves integrated GPUs on the CPU path under Windows: on an AMD Radeon iGPU a new area's transcodes (with [gfx] astc_bc = bc1, its
+    // default there) held frames for 1 to 2 s each, up to Windows' 2 s GPU timeout, and one run ended in VK_ERROR_DEVICE_LOST. [gfx] astc_gpu =
+    // on still uses the GPU there. An AMD integrated GPU under Wine/Proton (Steam Deck, ROG Ally on Linux: RADV, no WDDM timeout) uses the GPU:
+    // fefw-recomp #129 (metrist38) measured 0.5-1.4 ms per million texels there, astc_gpu_handoff_ms and astc_gpu_cap_ms still guarding.
+    if (m == "auto" && device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+        !(nxrt::host_is_wine() && device().properties().vendorID == 0x1002)) {
         NXLOG_I(kTag, "ASTC textures are transcoded on the CPU on this integrated GPU ([gfx] astc_gpu = auto; on uses the GPU)");
         s.st.store(2);
         return;
@@ -919,7 +927,20 @@ void init_locked() {
     s.load_s = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_load_s", 3.0), 0.0, 60.0);
     s.slow = std::clamp(nxrt::config_get_double("nvn", "astc_gpu_slow", 1.0), 1.0, 1000.0);
     s.is_auto = m == "auto";
-    s.handoff_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_handoff_ms", 10.0), 0.0, 1000.0);
+    // 60 on an integrated GPU under Wine/Proton: the Steam Deck threshold of fefw-recomp #322 (metrist38), measured there (BC7 13 to 18 ms
+    // per M texel, and no WDDM 2 s timeout for a slow pass to hit); 10 elsewhere, as before. Their 25 elsewhere came with their per-format
+    // hand-off (a slow BC7 no longer sends a fast BC1 to the CPU too), which this runtime does not have, so it is not taken.
+    const bool igpu = device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    s.handoff_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_handoff_ms", (igpu && nxrt::host_is_wine()) ? 60.0 : 10.0), 0.0, 1000.0);
+    // An integrated GPU stays in the cached class (results written to and read from [nvn] bc7_cache): its transcodes take the frame's own
+    // GPU time, and none is fast enough on BC7 for the cache to lose (the Steam Deck's BC7 is 13 to 18 ms per M texel, the line 2.5).
+    // fefw-recomp #303 (metrist38) starts it there and moves it by each format's median; this runtime times all formats in one window,
+    // where fast BC1 passes would move it out within seconds, so it is pinned. Their Z1 Extreme: 2,565 GPU transcodes -> 132 with a warm
+    // cache, stand-ins on screen 10.4 s -> 0.2 s on average.
+    if (igpu) {
+        s.speed.store(2, std::memory_order_relaxed);
+        s.speed_pinned = true;
+    }
     s.cap_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_cap_ms", 250.0), 0.0, 10000.0);
     const auto t0 = std::chrono::steady_clock::now();
     std::string why;
@@ -1141,8 +1162,9 @@ bool build_work(Texture* t, PreparedTexture& prep, gfx::Buffer& staged, Work& w)
     w.j.bh = prep.src_block_h;
     w.j.srgb = prep.src_srgb;
     if (!kind_ok || w.j.bw < 4 || w.j.bh < 4 || w.j.bw > 12 || w.j.bh > 12 || prep.level.empty() || !prep.layers) return false;
-    const uint32_t drop = tex_level_drop(t), levels = tex_levels(t);
-    if (tex_layers(t) != prep.layers || tex_vk_format(t) != prep.format) return false;
+    // the image's own level count (tex_levels less the dropped top levels; fefw-recomp #330, metrist38)
+    const uint32_t drop = tex_level_drop(t), levels = tex_image_levels(t);
+    if (!levels || tex_layers(t) != prep.layers || tex_vk_format(t) != prep.format) return false;
     // a band is about 2 ms of GPU time at the measured rate, and whole rows of both block sizes (ASTC rows of bh texels, BC rows of 4)
     const uint64_t band_texels = static_cast<uint64_t>(std::clamp(rate_now() * 2.0, 65536.0, 4194304.0));
     uint32_t step = w.j.bh;
@@ -1189,7 +1211,7 @@ bool build_work(Texture* t, PreparedTexture& prep, gfx::Buffer& staged, Work& w)
     w.store = cache && w.j.kind != Kind::Rgba && !prep.gpu_cache_file.empty() && drop == 0 && levels >= prep.level.size();
     w.t = Ref<Texture>::share(t);
     w.gen = t->prep_gen.load(std::memory_order_acquire);
-    w.image = tex_gpu_identity(t);
+    w.image = tex_gpu_image_id(t);
     w.prep = std::move(prep);
     w.staged = staged;
     staged = gfx::Buffer{};
@@ -1255,12 +1277,12 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     if (end == w.next) return Pass::More;
     const bool last = end == w.j.rg.size();
     const std::vector<Chunk> chunks = plan_chunks(j);
-    const gfx::Buffer before = s.sc.buf;
-    if (!scratch_fit(s.sc, chunks, [](gfx::Buffer old) { defer_destroy_vk([old]() mutable { device().destroy_buffer(old); }); })) {
+    bool remade = false;
+    if (!scratch_fit(s.sc, chunks, [](gfx::Buffer old) { defer_destroy_vk([old]() mutable { device().destroy_buffer(old); }); }, &remade)) {
         update_work();
         return Pass::Failed;
     }
-    if (s.sc.buf.buffer != before.buffer) ++s.sc_gen;
+    if (remade) ++s.sc_gen;
     update_work();
     if (s.set_serial != f.serial || s.set_gen != s.sc_gen || !s.set_dec || !s.set_enc) {   // sets of this submission's pool, over the current scratch
         s.set_dec = f.alloc_set(s.dsl);
@@ -1385,7 +1407,7 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
                             s2.rate = 0.8 * s2.rate + 0.2 * (static_cast<double>(texels) / ms);
                             ++s2.rate_samples;
                             s2.peak = std::max(s2.peak, static_cast<double>(texels) / ms);
-                            if (s2.rate_samples >= 6) s2.speed.store(s2.peak / s2.slow < kCacheRate ? 2 : 1, std::memory_order_relaxed);
+                            if (s2.rate_samples >= 6 && !s2.speed_pinned) s2.speed.store(s2.peak / s2.slow < kCacheRate ? 2 : 1, std::memory_order_relaxed);
                             s2.win.add(static_cast<double>(texels) / ms);
                             // the limit against the raw rates: [nvn] astc_gpu_slow makes every pass that many times slower
                             if (s2.is_auto && s2.handoff_ms > 0.0 && !s2.handoff.load() &&
@@ -1435,7 +1457,7 @@ bool ctx_make(AsyncCtx& c) {
     const VkDevice d = vkdev();
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
-    pci.queueFamilyIndex = device().queue_family();
+    pci.queueFamilyIndex = device().async_queue_family();
     if (vkCreateCommandPool(d, &pci, nullptr, &c.pool) != VK_SUCCESS) return false;
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = c.pool;
@@ -1519,9 +1541,12 @@ Pass run_work_async(Work& w, Frame& f) {
     if (end == w.next) return Pass::More;
     const bool last = end == w.j.rg.size();
     const std::vector<Chunk> chunks = plan_chunks(j);
-    const gfx::Buffer before = c.sc.buf;
-    if (!scratch_fit(c.sc, chunks, [](gfx::Buffer old) { device().destroy_buffer(old); })) return Pass::Failed;   // (a free context's scratch is idle)
-    if (c.sc.buf.buffer != before.buffer || !c.sets_ok) {
+    // A new scratch always gets its sets written again. The old one is destroyed at once, so the new buffer can come back with the same
+    // handle value: a handle comparison then kept the sets of the old buffer and its old offsets (cap_in / cap_out) while the copies used the
+    // new ones. That fits the wrong-colour textures seen with async_compute on (Dec 2026: 1 run in 4 or 5, nothing in the log).
+    bool remade = false;
+    if (!scratch_fit(c.sc, chunks, [](gfx::Buffer old) { device().destroy_buffer(old); }, &remade)) return Pass::Failed;   // (a free context's scratch is idle)
+    if (remade || !c.sets_ok) {
         write_sets(c.sc, c.dec, c.enc);
         c.sets_ok = true;
     }
@@ -1690,7 +1715,7 @@ void async_land(Frame& f) {
     for (AsyncCtx* cp : ready) {
         AsyncCtx& c = *cp;
         Texture* t = c.t.get();
-        const bool live = t && !t->destroyed.load() && t->prep_gen.load(std::memory_order_acquire) == c.gen && tex_gpu_identity(t) == c.image &&
+        const bool live = t && !t->destroyed.load() && t->prep_gen.load(std::memory_order_acquire) == c.gen && tex_gpu_image_id(t) == c.image &&
                           tex_vk_format(t) == c.format;
         bool copied = false;
         if (live) {
@@ -1805,6 +1830,14 @@ bool astc_gpu_skip_entries() {
 
 bool astc_gpu_work() { return S().work.load(std::memory_order_relaxed) != 0; }
 
+void astc_gpu_pending_textures(std::unordered_set<const Texture*>& out) {
+    State& s = S();
+    for (const Work& w : s.q)
+        if (w.t) out.insert(w.t.get());
+    for (const AsyncCtx& c : s.actx)
+        if (c.st == AsyncCtx::Launched && c.t) out.insert(c.t.get());
+}
+
 AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer& staged) {
     State& s = S();
     if (!t || !prep.gpu_astc || s.st.load(std::memory_order_acquire) != 1 || s.handoff.load(std::memory_order_acquire)) return AstcGpu::Failed;
@@ -1845,7 +1878,7 @@ void astc_gpu_pump(Frame& f) {
     while (!s.q.empty()) {
         Work& w = s.q.front();
         Texture* t = w.t.get();
-        const bool live = !t->destroyed.load() && t->prep_gen.load(std::memory_order_acquire) == w.gen && w.image && tex_gpu_identity(t) == w.image && tex_vk_format(t) == w.prep.format;
+        const bool live = !t->destroyed.load() && t->prep_gen.load(std::memory_order_acquire) == w.gen && w.image && tex_gpu_image_id(t) == w.image && tex_vk_format(t) == w.prep.format;
         if (!live) {                       // finalized, written again (the new content comes the usual way) or its image was made again
             drop_work(w);
             s.q.pop_front();

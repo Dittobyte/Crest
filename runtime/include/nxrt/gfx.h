@@ -184,6 +184,10 @@ void set_device_lost_extra(std::string (*fn)());
 bool video_memory_pressure();       // [gfx] pressure_detail is on and the usage is over 90% of that budget (sampled at most every 250 ms)
 int video_usage_percent();          // this process' use of that budget in percent, on every GPU (sampled at most every 250 ms; -1: not known)
 int video_live_percent();           // the same less the room free inside VMA's blocks (reused by the next allocations): [gfx] residency
+// Unified memory only (an integrated GPU, or one with no device-local heap of its own; [gfx] residency_sysram, auto on there): the host's
+// physical RAM in use in percent, as its textures live there (sampled at most every 250 ms); -1 on other GPUs or when not known
+// (fefw-recomp #128, metrist38).
+int video_sysram_usage_percent();
 
 struct DeviceLimitsExt {
     uint64_t min_imported_host_alignment = 0;   // VK_EXT_external_memory_host (0: not available)
@@ -211,9 +215,13 @@ public:
     uint32_t queue_family() const { return queue_family_; }
     std::mutex& queue_mutex() { return queue_mutex_; }              // hold while calling vkQueueSubmit / vkQueuePresentKHR
     // [gfx] async_compute: a second queue of the graphics family for background GPU work (the ASTC transcodes); null when off or the
-    // family has no queue to spare. Same family, so no ownership transfers are needed between it and queue().
+    // family has no queue to spare. Same family, so no ownership transfers are needed between it and queue(); with [gfx] async_family =
+    // compute it is a compute-only family's queue instead, and buffers are made shared by both families.
     VkQueue async_queue() const { return async_queue_; }
     std::mutex& async_queue_mutex() { return async_queue_mutex_; }  // hold while calling vkQueueSubmit2 on async_queue()
+    // the family of async_queue(): queue_family(), or a compute-only family with [gfx] async_family = compute (buffers from create_buffer
+    // are then shared by both families)
+    uint32_t async_queue_family() const { return async_family_ != UINT32_MAX ? async_family_ : queue_family_; }
     VmaAllocator allocator() const { return vma_; }
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
@@ -304,6 +312,7 @@ private:
     std::mutex queue_mutex_;
     VkQueue async_queue_ = VK_NULL_HANDLE;
     std::mutex async_queue_mutex_;
+    uint32_t async_family_ = UINT32_MAX;   // [gfx] async_family = compute: the compute-only family of async_queue_ (else UINT32_MAX)
     VmaAllocator vma_ = nullptr;
     VkPhysicalDeviceProperties props_ = {};
     DeviceFeatures features_;

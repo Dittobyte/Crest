@@ -319,9 +319,11 @@ extern bool g_tex_write_quiet;                    // set while a memoised dispat
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);
+bool tex_hdr_promoted(Texture* t);   // an 8-bit sRGB render target kept as RGBA16F for the HDR scene (hdr_promote_target)
 VkImageAspectFlags tex_aspect(Texture* t);
 VkExtent3D tex_extent(Texture* t, uint32_t level = 0);
 uint32_t tex_levels(Texture* t);
+uint32_t tex_image_levels(Texture* t);   // the Vulkan image's levels (tex_levels less tex_level_drop once made; 0: no image; fefw-recomp #330)
 uint32_t tex_level_drop(Texture* t);   // NVN levels the image leaves out at the top ([gfx] texture_detail; 0 for nearly every texture)
 uint32_t tex_layers(Texture* t);
 bool tex_is_depth(Texture* t);
@@ -335,6 +337,7 @@ bool tex_first_upload_deferrable(Texture* t);
 // memory (written by the CPU, never by the GPU) whose image no command has used yet: no image, or one still in the undefined layout
 // (every use transitions it first). Not a sparse texture of a virtual pool.
 bool tex_early_upload_ok(Texture* t);
+bool tex_demote_for_test(Texture* t, Frame& f);    // shrinks t in place (tex_demote), bypassing residency's choice (tests)
 bool tex_promote_for_test(Texture* t, Frame& f);   // the residency restore's new image (tex_promote), without a demotion before it
 // The image holds a stand-in of the texture's current content and the texture is waiting for its upload (its job's result is there, or the
 // render thread will keep the stand-in): the swap may wait a frame (the pool upload budget). Render thread.
@@ -354,6 +357,7 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format);
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);
+VkImageUsageFlags tex_usage(Texture* t);   // the image's usage flags (0: no image)
 VkFormat tex_storage_format(Texture* t, VkFormat requested);   // the view format a storage binding uses: the UNORM partner of an sRGB image
 // The layout a texture is sampled in: SHADER_READ_ONLY_OPTIMAL, or DEPTH_STENCIL_READ_ONLY_OPTIMAL for depth and stencil formats (so
 // the same layout serves a depth texture that is also the read-only depth attachment of the pass).
@@ -417,6 +421,9 @@ void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists);
 void replay_end_submit(Frame& f);
 void replay_abort_submit();     // after a recording threw (its command buffer is discarded)
 void replay_request_trace();      // trace the next whole presented frame (any thread)
+// Render thread, at each present before the output pass: ends the frame's [hdr] ui_nits bookkeeping (extras::hdr_set_ui_white_frame) and
+// reads the settings for the next frame. again: the last frame shown once more (nothing changes).
+void replay_frame_presented(bool again);
 void replay_set_shading_rate(const char* spec);   // [nvn] shading_rate rules from a menu (any thread); "off" or empty: none
 void replay_shutdown();           // destroys pipelines and layouts (render thread, device idle)
 
