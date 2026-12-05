@@ -604,7 +604,7 @@ bool links_rows(const Row* r) {
 // update (slot 18, 0x1718f40) runs for every row of the page, on screen or not, so a redraw from it, or one over all the menu's rows
 // (the old redraw_all and Restore Defaults loops), wrote rows further down into the top rows' boxes: after a scroll and a preset step the
 // Graphics page's top rows showed the values of the rows 15 below them (Upscaler's "DLSS" on Graphics Preset, DLSS Model's "E" on Output
-// Size; Kai, Dec 3). So a row draws again only when top <= k < top + N (row_on_screen; offsets read from the lifted code, Dec 3).
+// Size; a tester, Dec 3). So a row draws again only when top <= k < top + N (row_on_screen; offsets read from the lifted code, Dec 3).
 uint64_t g_update_orig = 0;              // the game's slot 18 (also the pick list's, list_update)
 std::chrono::steady_clock::time_point g_rows_until, g_rows_gen_at;
 uint32_t g_rows_gen = 0, g_row_seen[kRowCount] = {};
@@ -1070,7 +1070,7 @@ void menu_init(::Ctx* c) {
     }
 }
 // [fefw] help_wrap (default on). The help box at the bottom is one line of about 95 letters wide and the text is centred, so a longer
-// help line ran past both of its sides (Kai's screenshot, Dec 3). With this on, a help text is broken at the last space before
+// help line ran past both of its sides (a tester's screenshot, Dec 3). With this on, a help text is broken at the last space before
 // kHelpWrap letters (a letter is a UTF-8 code point, so a button glyph counts once), keeping the line breaks it already has. A word
 // longer than a line is left whole. The box holds three lines (the Save list's help is three).
 constexpr int kHelpWrap = 80;

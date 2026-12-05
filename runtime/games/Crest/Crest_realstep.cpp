@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Fire Emblem: Fortune's Weave: [fefw] real_step (#155, off by default). Offsets are in main of update 131072 (build DB93B012...); the sites
+// Fire Emblem: Fortune's Weave: [fefw] real_step (#155, default `move`). Offsets are in main of update 131072 (build DB93B012...); the sites
 // are in recomp/games/fefw/main.sites.
 //
 // Many of the game's systems step by "60 / target frame rate" per frame (graphics +0x1dc, Crest_play.cpp), often times 1/59.94 for
@@ -15,7 +15,7 @@
 // (0xf3a958: it turns the step into a frame rate, [fefw] frame_fixes handles it), the cutscene quake block (0x11eb084: held to 30 Hz ticks by
 // frame_fixes), CharacterBuilder's hold-frame counts (0x11e6324, 0x11e686c: frames, scaled by frame_fixes) and a frame count at 0x17885e8.
 //
-// [fefw] real_step = off (default) | all | a comma list of groups: move (the battle and world map: unit move / follow / translate, the cursor's
+// [fefw] real_step = move (default) | off | all | a comma list of groups: move (the battle and world map: unit move / follow / translate, the cursor's
 // other sites, the map camera, interpolators), ui (telops, fades, talk and wait timers, progress screens), demo (cutscene characters, combat
 // skill effects). Read at start; the sites are hooked only for the groups asked for.
 #include "Crest_game.h"

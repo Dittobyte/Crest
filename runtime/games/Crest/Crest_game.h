@@ -50,7 +50,7 @@ struct ClockInfo {
 ClockInfo clock_info();
 void set_clock_log(int period_s);   // live
 
-// Crest_realstep.cpp: [fefw] real_step (off by default), the time manager's real step for 60 / target at the game's per-frame sites
+// Crest_realstep.cpp: [fefw] real_step (default `move`), the time manager's real step for 60 / target at the game's per-frame sites
 void realstep_install(uint64_t base);
 void realstep_remove();
 

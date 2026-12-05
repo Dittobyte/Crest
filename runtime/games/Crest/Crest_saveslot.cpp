@@ -537,7 +537,7 @@ void apply_pending() {
         undo();
         return;
     }
-    // A note names one save (Kai, Dec 3): the slot in use keeps its note, the new copy starts without one (the old one of the slot saved
+    // A note names one save (a tester, Dec 3): the slot in use keeps its note, the new copy starts without one (the old one of the slot saved
     // over stays in its .bak folder). The hero's name (hero.txt) goes along: it is the same playthrough.
     stdfs::remove(dst / kNoteFile, ec);
     ec.clear();
@@ -665,8 +665,8 @@ void path_hook(const std::string& host_root, std::string* path, bool write) {
     // a pick, and only until the game writes anything (a save starts with Global, then checks whether Auto exists: that check must see
     // the slot in use), the box's read goes to a copy of the picked slot's Auto carrying the slot in use's id (prompt_copy). The copy is
     // only read: the box reads the header into its own stack, and a save is written from the game's memory. Only the first such read
-    // after a pick goes there (one read per pick in Kai's Dec 3 runs), and the Continue prompt's Yes and No drop it before the game's own
-    // answer runs, so no later read of Auto, such as the load after Yes, gets the copy. Kai's runs (Dec 3) showed the right box on both tabs.
+    // after a pick goes there (one read per pick in the Dec 3 runs), and the Continue prompt's Yes and No drop it before the game's own
+    // answer runs, so no later read of Auto, such as the load after Yes, gets the copy. The Dec 3 runs showed the right box on both tabs.
     static const bool save_files = config_get_bool("fefw", "save_prompt_files", true);
     if (write && (g_prompt_armed || g_prompt_made)) prompt_drop();
     if (save_files && g_prompt_armed && !write && *path == "/000/Auto") {
@@ -988,7 +988,7 @@ void row_help(int i, char* out, size_t n) {
         saved = has_save(slot);
         if (saved) describe(slot, &when), note = read_note(slot);
     }
-    // One line each (Kai, Dec 3): the slot's note and date, what A does, and what it costs.
+    // One line each (a tester, Dec 3): the slot's note and date, what A does, and what it costs.
     std::string at = when.empty() ? std::string() : "Saved " + when + ".";
     if (saved && g_notes) at = (note.empty() ? std::string() : "\"" + utf8_cut(note, 40) + "\"  ") + at + "  \xEE\x83\xA3 Note";
     if (!at.empty()) at += "\n";
