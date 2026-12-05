@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The machine the runtime runs on (include/nxrt/host_device.h). Based on the Steam Deck detection in tinfoil-chewer's Linux fork
-// (tinfoil-chewer/pokopia-recomp-linux 8b150a4), widened to the Legion Go S and to Windows handhelds.
+// (tinfoil-chewer/pokopia-recomp-linux 8b150a4), widened to the Legion Go family (Go, Go S, Go 2) and to Windows handhelds.
 #include "nxrt/host_device.h"
 
 #include "nxrt/config.h"
@@ -53,8 +53,9 @@ bool detect(std::string* why) {
     const DWORD n = GetEnvironmentVariableA("SteamDeck", env, sizeof env);
     if (n > 0 && n < sizeof env && lower_trimmed(std::string(env, n)) == "1") return *why = "Steam's SteamDeck=1", true;
     const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family");
-    // Steam Deck LCD / OLED. The Go S's product names are SKU codes (83N6, ...), its family names the model: "Legion Go S 8APU1".
-    if (product == "jupiter" || product == "galileo" || family.rfind("legion go s", 0) == 0) return *why = "board " + product + " / " + family, true;
+    // Steam Deck LCD / OLED. Lenovo's product names are SKU codes (83N6, 83N1, ...); the family names the model: "Legion Go 8APU1",
+    // "Legion Go S 8APU1", "Legion Go 8AHP2" (Go 2, read on the device). Lenovo's laptops are "Legion 5 ...", "Legion Pro 7 ...".
+    if (product == "jupiter" || product == "galileo" || family.rfind("legion go", 0) == 0) return *why = "board " + product + " / " + family, true;
     *why = "not a known handheld (board '" + product + "' / '" + family + "')";
     return false;
 }
