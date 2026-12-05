@@ -9,13 +9,15 @@
 //!   <0..1> <text>` lines, the setup's log lines as they are, and on failure the reason as the last line, since that line is what
 //!   the player reads first;
 //! - with `--json`, one JSON object per line and nothing else (see `lines_of`), ending with exactly one `done` or `error` object.
+//!   A line `cancel` on stdin then stops it, with everything it started (the build's own processes are in a process group of their
+//!   own on Linux, so ending prepare alone would leave them running); the finished steps are kept for the next run.
 //!
 //! `--jobs N` sets the build processes (0 or missing: this launcher's own Settings, else one fewer than the CPU threads).
 //! Without --prepare the launcher starts as it always has.
 
 use super::{cpu, dump, jobs_of, nup, nup_dir, paths, settings, setup, Config};
 use crate::cli::{launcher_options, value};
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +39,8 @@ enum Kind {
     Cpu,
     /// the build failed or stopped; setup.log in the game folder has the details
     Setup,
+    /// the host asked it to stop (`cancel` on stdin)
+    Cancelled,
 }
 
 impl Kind {
@@ -45,6 +49,7 @@ impl Kind {
             Kind::Input => "input",
             Kind::Cpu => "cpu",
             Kind::Setup => "setup",
+            Kind::Cancelled => "cancelled",
         }
     }
 }
@@ -69,7 +74,8 @@ const NO_REASON: &str = "Set up did not finish. See setup.log in the game's fold
 /// the step printed, and the player reads the last one first.
 /// JSON (`--json`), one object per line:
 /// `{"state":"progress","pct":<0..100, one decimal>,"message":<text>}`, `{"state":"log","message":<line>}`,
-/// `{"state":"done","message":<text>}`, `{"state":"error","kind":"input"|"cpu"|"setup","message":<reason, may hold newlines>}`.
+/// `{"state":"done","message":<text>}`,
+/// `{"state":"error","kind":"input"|"cpu"|"setup"|"cancelled","message":<reason, may hold newlines>}`.
 fn lines_of(fmt: Format, ev: &Event) -> Vec<String> {
     match fmt {
         Format::Plain => match ev {
@@ -172,7 +178,7 @@ fn is_nup(path: &Path) -> bool {
 
 /// A .nup is unpacked as the Setup page's .nup button does (main.rs import_nup), into the same folder, and that folder is the dump.
 /// A finished unpack of the same package is reused.
-fn unpack(out: Out, cfg: &Config, nup_file: &Path, share: f64) -> Result<PathBuf, String> {
+fn unpack(out: Out, cfg: &Config, nup_file: &Path, share: f64, cancel: &dyn Fn() -> bool) -> Result<PathBuf, String> {
     let dir = nup_dir(cfg)?;
     let mut shown = -1.0f64;
     let mut on_file = |done: u64, total: u64, _file: &str| {
@@ -185,8 +191,28 @@ fn unpack(out: Out, cfg: &Config, nup_file: &Path, share: f64) -> Result<PathBuf
             out.progress(f, "Unpacking your .nup package");
         }
     };
-    nup::extract(nup_file, &dir, &mut on_file, &|| false)
+    nup::extract(nup_file, &dir, &mut on_file, cancel)
 }
+
+/// `--json`: a line `cancel` on stdin stops the run as the Setup page's Pause does (setup::Shared's cancel flag, then the process
+/// tree). The end of stdin means nothing: a host may well start prepare with no stdin at all.
+fn watch_stdin(shared: Arc<setup::Shared>) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            match line {
+                Ok(l) if l.trim() == "cancel" => {
+                    shared.cancel.store(true, Ordering::SeqCst);
+                    setup::kill_tree(shared.pid.load(Ordering::SeqCst));
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+}
+
+const CANCELLED: &str = "Set up was cancelled. The next Set up keeps the steps that finished.";
 
 /// The headless setup. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
@@ -197,6 +223,11 @@ pub fn run(args: &[String]) -> i32 {
     if let Some(why) = cpu::check() {
         return out.fail(Kind::Cpu, &why);
     }
+    let shared = Arc::new(setup::Shared::default());
+    if out.0 == Format::Json {
+        watch_stdin(shared.clone());
+    }
+    let cancelled = || shared.cancel.load(Ordering::SeqCst);
     let mut cfg = Config { dump_dir: game.clone(), ..Default::default() };
     launcher_options(&mut cfg);
     if let Some(jobs) = value(args, "--jobs").and_then(|j| j.parse::<u32>().ok()).filter(|&j| j > 0) {
@@ -206,8 +237,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut start = 0.0f64;
     let given = PathBuf::from(&game);
     if is_nup(&given) {
-        match unpack(out, &cfg, &given, 0.1) {
+        match unpack(out, &cfg, &given, 0.1, &cancelled) {
             Ok(dir) => cfg.dump_dir = dump::fwd(&dir),
+            Err(_) if cancelled() => return out.fail(Kind::Cancelled, CANCELLED),
             Err(e) => return out.fail(Kind::Input, &e),
         }
         start = 0.1;
@@ -225,9 +257,7 @@ pub fn run(args: &[String]) -> i32 {
         return out.done("Already built");
     }
 
-    let shared = Arc::new(setup::Shared::default());
     *shared.progress.lock().unwrap() = setup::Progress { state: "running".into(), ..Default::default() };
-    shared.cancel.store(false, Ordering::SeqCst);
     // the bar moves one share per step still to do, and within a step by its own count where it has one
     let todo = setup::steps(&p, None).iter().filter(|s| s.state != "done").count().max(1) as f64;
     // (the step being run, how many steps have started, the last fraction printed, the last text printed)
@@ -263,6 +293,10 @@ pub fn run(args: &[String]) -> i32 {
         last.lock().unwrap().2 = Instant::now();
     };
     let end = setup::run(&shared, &p, jobs_of(&cfg), &emit, &emit_log);
+    // a step whose processes were ended may report an error rather than the pause: the host asked, so it is the cancel
+    if end.state != "done" && cancelled() {
+        return out.fail(Kind::Cancelled, CANCELLED);
+    }
     if end.state == "cancelled" {
         // in the window this is a pause the player chose; here nothing asked for it
         return out.fail(Kind::Setup, "Set up stopped before it finished. See setup.log in the game's folder.");
