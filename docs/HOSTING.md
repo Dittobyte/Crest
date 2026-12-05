@@ -49,6 +49,8 @@ with `kind: cancelled`. Don't stop it by ending `Crest-launcher.exe` alone. The 
 are in a process group of their own, and on Windows only a kill of the whole process tree reaches them. Closing stdin, or starting
 prepare with no stdin, does not cancel it.
 
+stderr is not part of the contract: it may carry diagnostics. Read it and discard it (or log it), so a full pipe never blocks the run.
+
 Without `--json` the output is RecompLauncher's format:
 
 - `progress <0..1> <text>` lines;
@@ -60,7 +62,8 @@ Without `--json` the output is RecompLauncher's format:
     Crest-launcher.exe --status --game=<dump>
 
 This prints one JSON object and exits 0 when the game is ready to play, and 3 when it isn't. It builds, unpacks and downloads
-nothing, so a host can call it whenever it draws the game's page to choose between Play and Set up.
+nothing. In the release package it runs `fefw_build.py --check` with the bundled Python, so it takes a moment: call it when the
+game's page opens and after an update or a change of mods, and keep the answer in between.
 
 ```json
 {
@@ -128,8 +131,8 @@ when the file doesn't have it. Keys are written `section.key`: `fefw.output` is 
 
 | `type` | Shown as | Reading and writing |
 |---|---|---|
-| `select` | A list of `options`. An option may carry a `group` heading. | Each option has a `set` with every key it writes. The selected option is the first whose `set` matches the file (missing keys take `defaults`). Compare case-insensitively, and numbers as numbers (`0.50` is `0.5`). When none matches, show the file's value as it is, or "Custom". Single-key selects also have `key`, and `value` on each option. `stored: false` (the graphics preset) has no key of its own: it shows which option its fields hold. |
-| `toggle` | On or off, labelled `on_label` and `off_label`. | `key` holds `on` or `off` (`1` and `0` unless the field says other words). It reads as off when it is the `off` word, `0`, `false` or `no`. |
+| `select` | A list of `options`. An option may carry a `group` heading. | Each option has a `set` with every key it writes. The selected option is the first whose `set` matches the file (missing keys take `defaults`). Compare case-insensitively, numbers as numbers (`0.50` is `0.5`), and `1`, `true`, `yes` and `on` as the same (the frame rate's and the preset's switches). For the frame rate, 120 wins when both `fps60` and `fps120` are on. When none matches, show the file's value as it is, or "Custom". Single-key selects also have `key`, and `value` on each option. `stored: false` (the graphics preset) has no key of its own: it shows which option its fields hold. |
+| `toggle` | On or off, labelled `on_label` and `off_label`. | `key` holds `on` or `off` (`1` and `0` unless the field says other words). With its own `off` word (such as `off` for Ultrawide), it reads as off for that word, `0`, `false` or `no`, and as on for anything else. With `1` and `0`, it reads as on only for `1`, `true`, `yes` or `on`. |
 | `size` | Width x height. | `keys` (width, height); integers from `min` to `max`. |
 | `autonum` | An Auto switch (`auto_label`) and a number with a `unit`. | `key` holds `auto`, or an integer from `min` to `max`. Offer `number_default` when Auto is turned off. |
 | `range` | A slider in percent (`unit`). | `key` holds a fraction from `min` to `max` (`1.0` is 100%), written with two decimals. |
@@ -192,8 +195,8 @@ it in place the way Crest-launcher's own updater does (`launcher/src-tauri/src/u
 - Everything else in the folder is the player's and stays as it is: `Crest.exe` (or `Crest`), `Crest.ini`, `controls.ini`,
   `save/`, `shader_cache/`, `build/`, `mods/`, `nup_dump/` and the logs.
 
-Afterwards `--status` says whether the new release needs `--prepare`. Most releases do, and their prepare reuses everything that
-didn't change.
+Afterwards `--status` says whether the new release needs `--prepare`. When it does, prepare reuses what the release did not change
+(the unpacked `.nup`, the build's object cache, translated shaders the translator did not change).
 
 ## Steam
 
