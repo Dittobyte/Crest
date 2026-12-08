@@ -1,6 +1,7 @@
 /*
  * Settings schema. Every key is described in runtime/docs/CONFIG.md.
- *   file: "game" (Crest.ini), "controls" (controls.ini, written by the game on its first start) or "config" (the launcher's own options)
+ *   file: "game" (Crest.ini), "controls" (controls.ini, written by the game on its first start) or "config" (the launcher's own options);
+ *   a field may give its own `file`, which wins over its section's
  * Types: select, toggle, size, autonum, range (0 to `max`, default 1, shown as a percentage), path, text, number, language. A toggle with `on` / `off` writes those words
  * instead of 1 / 0 (`off`, 0, false or no read as off, anything else as on).
  * Text is a key into src/locales: `label` and `hint` are always translated, and an option name that contains a dot is a key
@@ -66,6 +67,10 @@ export const SECTIONS = [
       { id: 'texture_detail', type: 'select', label: 'settings.textureDetail.label', sec: 'gfx', key: 'texture_detail', def: 'auto',
         options: [['auto', 'settings.textureDetail.auto'], ['full', 'settings.textureDetail.full'], ['half', 'settings.textureDetail.half']],
         hint: 'settings.textureDetail.hint' },
+      // [display] anisotropy of controls.ini (runtime/src/gfx/nvn/nvn_gpu_texture.cpp tuned_sampler): a minimum on every filtered texture; the
+      // F1 menu and Recomp Options change it while the game runs
+      { id: 'anisotropy', type: 'select', file: 'controls', label: 'settings.anisotropy.label', sec: 'display', key: 'anisotropy', def: '0',
+        options: [['0', 'settings.anisotropy.game'], ['2', '2x'], ['4', '4x'], ['8', '8x'], ['16', '16x']], hint: 'settings.anisotropy.hint' },
       // [gfx] astc_bc (runtime/src/gfx/nvn/nvn_texdata.h): opaque ASTC textures as BC1, half the video memory of BC7
       { id: 'astc_bc', type: 'select', label: 'settings.astcBc.label', sec: 'gfx', key: 'astc_bc', def: 'auto',
         options: [['auto', 'settings.astcBc.auto'], ['off', 'settings.astcBc.off'], ['bc1', 'settings.astcBc.bc1']],

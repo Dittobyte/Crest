@@ -98,7 +98,7 @@ export async function render(el, ctx) {
     preset: () => [],
   };
 
-  const all = SECTIONS.flatMap((s) => s.fields.map((f) => ({ ...f, file: s.file })));
+  const all = SECTIONS.flatMap((s) => s.fields.map((f) => ({ file: s.file, ...f })));   // a field may name a file of its own
   const model = {};
   const orig = {};
   for (const f of all) {
@@ -230,7 +230,7 @@ export async function render(el, ctx) {
         </div>
         ${status.state === 'running' ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(t('settings.gameRunning'))}</div></div>` : ''}
         ${!data.controls_exists ? `<div class="banner info">${icon('info')}<div>${esc(t('settings.noControlsBefore'))}<code>${esc(data.game_dir)}</code>${esc(t('settings.noControlsAfter'))}</div></div>` : ''}
-        <div class="fields">${fields.map((f) => fieldHtml({ ...f, file: sec.file, hint: f.id === 'runner' && mode !== 'custom' ? 'settings.runner.modeHint' : f.hint })).join('')}</div>
+        <div class="fields">${fields.map((f) => fieldHtml({ file: sec.file, ...f, hint: f.id === 'runner' && mode !== 'custom' ? 'settings.runner.modeHint' : f.hint })).join('')}</div>
       </div>`;
     refreshIcons();
     bind();
