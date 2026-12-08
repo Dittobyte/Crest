@@ -7,6 +7,10 @@
 </p>
 
 <p align="center">
+  <i>This is a fork of <a href="https://github.com/xinthefreefallxai/ObeliskChamber">ObeliskChamber</a> with some personal changes.</i>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/version-0.3.4-d9ac3f?labelColor=14161c" alt="Version 0.3.4">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078d6?logo=windows&logoColor=white&labelColor=14161c" alt="Platform: Windows 10/11">
   <img src="https://img.shields.io/badge/platform-Linux%20(Proton)-e95420?logo=linux&logoColor=white&labelColor=14161c" alt="Platform: Linux through Proton">
