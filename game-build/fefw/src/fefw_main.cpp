@@ -54,6 +54,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/runlog.h"
 #include "nxrt/memguard.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
@@ -382,6 +383,7 @@ DWORD WINAPI deadline_thread(LPVOID p) {
     for (std::string line; std::getline(report, line);)
         if (!line.empty()) NXLOG_I("boot-summary", "%s", line.c_str());
 #endif
+    nxrt::runlog_end("max_seconds", 124, true);
     nxrt::profile_flush();     // profile-guided builds: a timed run ([boot] max_seconds) keeps its counters
     nxrt::log_flush();
     TerminateProcess(GetCurrentProcess(), 124);
