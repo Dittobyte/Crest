@@ -342,4 +342,5 @@ void nxos_set_error_from_errno(int err);
 // zero on success. The C++ caller in services/album.cpp uses it for local timestamps.
 #if defined(__cplusplus)
 inline int localtime_s(struct tm* out, const time_t* t) { return localtime_r(t, out) ? 0 : -1; }
+inline int gmtime_s(struct tm* out, const time_t* t) { return gmtime_r(t, out) ? 0 : -1; }   // diag/runlog.cpp
 #endif

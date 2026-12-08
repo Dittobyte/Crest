@@ -198,4 +198,31 @@ LANGID GetUserDefaultUILanguage(void) {
 LANGID GetUserDefaultLangID(void) { return GetUserDefaultUILanguage(); }
 LANGID GetSystemDefaultUILanguage(void) { return GetUserDefaultUILanguage(); }
 
+
+LPSTR GetCommandLineA(void) {
+    static std::string line = [] {
+        std::string s;
+        if (std::FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+            char b[4096];
+            size_t n;
+            while ((n = std::fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+            std::fclose(f);
+        }
+        while (!s.empty() && s.back() == '\0') s.pop_back();
+        for (char& c : s)
+            if (c == '\0') c = ' ';
+        return s;
+    }();
+    return line.data();
+}
+
+DWORD GetCurrentDirectoryA(DWORD cap, LPSTR out) {
+    char b[4096];
+    if (!getcwd(b, sizeof b)) return 0;
+    const size_t n = std::strlen(b);
+    if (!out || cap < n + 1) return static_cast<DWORD>(n + 1);   // too small: the size needed, with the terminator
+    std::memcpy(out, b, n + 1);
+    return static_cast<DWORD>(n);
+}
+
 #endif  // !_WIN32

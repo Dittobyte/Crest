@@ -13,6 +13,18 @@ void DebugBreak(void);
 BOOL QueryThreadCycleTime(HANDLE thread, PULONGLONG cycles);
 BOOL GetProcessTimes(HANDLE proc, LPFILETIME created, LPFILETIME exited, LPFILETIME kernel_t, LPFILETIME user_t);
 BOOL GetThreadTimes(HANDLE thread, LPFILETIME created, LPFILETIME exited, LPFILETIME kernel_t, LPFILETIME user_t);
+// All CPUs' idle, kernel and user time since boot from /proc/stat; kernel includes idle, as on Windows (diag/runlog.cpp).
+BOOL GetSystemTimes(LPFILETIME idle_t, LPFILETIME kernel_t, LPFILETIME user_t);
+
+// For RtlGetVersion through GetProcAddress (diag/runlog.cpp); there is no ntdll here, so the caller keeps its zeroed struct.
+typedef struct _OSVERSIONINFOW {
+    DWORD dwOSVersionInfoSize;
+    DWORD dwMajorVersion;
+    DWORD dwMinorVersion;
+    DWORD dwBuildNumber;
+    DWORD dwPlatformId;
+    WCHAR szCSDVersion[128];
+} OSVERSIONINFOW, *POSVERSIONINFOW, *LPOSVERSIONINFOW;
 
 typedef struct _PROCESS_MEMORY_COUNTERS {
     DWORD cb;

@@ -14,6 +14,8 @@ BOOL CreateProcessW(LPCWSTR app, LPWSTR cmdline, void* pa, void* ta, BOOL inheri
                     STARTUPINFOW* si, PROCESS_INFORMATION* pi);
 BOOL GetComputerNameA(LPSTR out, LPDWORD cap);
 BOOL GetUserNameA(LPSTR out, LPDWORD cap);
+LPSTR GetCommandLineA(void);                    // /proc/self/cmdline, arguments joined by spaces
+DWORD GetCurrentDirectoryA(DWORD cap, LPSTR out);
 
 
 // ---- console and UI (minimal: the game opens a console for logs, shows message boxes) -----------------------------

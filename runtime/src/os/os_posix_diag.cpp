@@ -320,4 +320,21 @@ DWORD SetThreadIdealProcessorEx(HANDLE, const PROCESSOR_NUMBER* ideal, PDWORD pr
     return current;
 }
 
+
+BOOL GetSystemTimes(LPFILETIME idle_t, LPFILETIME kernel_t, LPFILETIME user_t) {
+    std::FILE* f = std::fopen("/proc/stat", "r");
+    if (!f) return FALSE;
+    unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    const int n = std::fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
+    std::fclose(f);
+    if (n < 4) return FALSE;
+    const long hz = sysconf(_SC_CLK_TCK);
+    const uint64_t per_tick = 10000000ull / static_cast<uint64_t>(hz > 0 ? hz : 100);   // FILETIME counts 100 ns
+    const uint64_t idle_all = (idle + iowait) * per_tick;
+    if (idle_t) set_filetime(idle_t, idle_all);
+    if (kernel_t) set_filetime(kernel_t, idle_all + (sys + irq + softirq + steal) * per_tick);
+    if (user_t) set_filetime(user_t, (user + nice) * per_tick);
+    return TRUE;
+}
+
 #endif  // !_WIN32

@@ -242,4 +242,15 @@ BOOL CancelWaitableTimer(HANDLE h) {
     return TRUE;
 }
 
+
+DWORD GetTimeZoneInformation(LPTIME_ZONE_INFORMATION tz) {
+    if (!tz) return TIME_ZONE_ID_INVALID;
+    *tz = TIME_ZONE_INFORMATION{};
+    const time_t now = time(nullptr);
+    struct tm local{};
+    if (!localtime_r(&now, &local)) return TIME_ZONE_ID_INVALID;
+    tz->Bias = static_cast<LONG>(-local.tm_gmtoff / 60);   // tm_gmtoff already holds daylight saving
+    return TIME_ZONE_ID_UNKNOWN;
+}
+
 #endif  // !_WIN32

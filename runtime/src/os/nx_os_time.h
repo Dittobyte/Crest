@@ -22,3 +22,20 @@ BOOL LocalFileTimeToFileTime(const FILETIME* ft, LPFILETIME utc);
 ULONGLONG GetSystemTimeAsUnixTime(void);
 DWORD timeBeginPeriod(UINT ms);
 DWORD timeEndPeriod(UINT ms);
+
+// The local zone's offset (diag/runlog.cpp). Bias is the current offset from UTC in minutes (UTC = local + Bias) and the call
+// returns TIME_ZONE_ID_UNKNOWN, so a caller that adds DaylightBias/StandardBias by the return value adds nothing.
+typedef struct _TIME_ZONE_INFORMATION {
+    LONG Bias;
+    WCHAR StandardName[32];
+    SYSTEMTIME StandardDate;
+    LONG StandardBias;
+    WCHAR DaylightName[32];
+    SYSTEMTIME DaylightDate;
+    LONG DaylightBias;
+} TIME_ZONE_INFORMATION, *PTIME_ZONE_INFORMATION, *LPTIME_ZONE_INFORMATION;
+#define TIME_ZONE_ID_INVALID ((DWORD)0xFFFFFFFF)
+#define TIME_ZONE_ID_UNKNOWN 0
+#define TIME_ZONE_ID_STANDARD 1
+#define TIME_ZONE_ID_DAYLIGHT 2
+DWORD GetTimeZoneInformation(LPTIME_ZONE_INFORMATION tz);
