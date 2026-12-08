@@ -31,6 +31,7 @@
 #include "nxrt/log.h"
 #include "nxrt/write_watch.h"
 #include "nxrt/memory.h"
+#include "nxrt/runlog.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 #if !defined(_WIN32)
@@ -360,6 +361,8 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
 
     // The last 30 s of frame times: what the game was doing before it went wrong.
     out += frame_times_summary(30.0);
+    // [diag] event_ring: the run record's last events (loads, hitches, scenes, saves, errors) before the crash
+    out += runlog_ring_text();
     return out;
 }
 
@@ -416,6 +419,9 @@ void emit(const std::string& report, const LinuxCrashConfig& config) {
 #else
     if (config.on_report) config.on_report(text.c_str(), config.user);
 #endif
+    // the run record's exit summary (only if its file is free: another thread may hold it)
+    const size_t nl = report.find('\n');
+    runlog_end("crash", static_cast<int>(g_exit_code), false, report.substr(0, nl == std::string::npos ? report.size() : nl));
 }
 
 #if defined(_WIN32)

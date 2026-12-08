@@ -23,11 +23,13 @@
 #endif
 
 #include "nxrt/boot_timeline.h"
+#include "nxrt/runlog.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memguard.h"
 #include "nxrt/gfx.h"
+#include "nxrt/gpu_capture.h"
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
 #include "nxrt/memory.h"
@@ -632,6 +634,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool headless = desc.headless >= 0 ? desc.headless != 0 : config_get_bool("gfx", "headless", false);
     std::string gpu_want = !desc.gpu.empty() ? desc.gpu : config_get_str("gfx", "gpu", "");
 
+    nxrt::gpu_capture::preinit();       // [gfx] renderdoc: renderdoc.dll must be in the process before the loader makes the instance
     disable_overwolf_vulkan_layers();   // Overwolf's installed Vulkan layers collide with the driver hooks Streamline and NGX install
     set_nvidia_shader_cache_size();     // [gfx] nv_shader_cache_gb: before the driver is loaded
     // DLSS / DLAA: Streamline must see the instance, device and swapchain calls, so the loader functions come from sl.interposer.dll
@@ -661,6 +664,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         return false;
     };
 
+    nxrt::gpu_capture::layer_check(has_layer("VK_LAYER_RENDERDOC_Capture"));   // [gfx] renderdoc: no layer, no captures
     std::vector<const char*> inst_layers, inst_exts;
     if (want_validation) {
         if (has_layer(kValidationLayer)) {
@@ -1330,6 +1334,21 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vkCreateFence(device_, &fci, nullptr, &impl_->once_fence) == VK_SUCCESS) vk_gauge_fences().add(1);
 
+    {   // the run record (runlog.h): which GPU and driver this run used, as the driver names them ("NVIDIA" / "621.47")
+        VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        vkGetPhysicalDeviceProperties2(physical_, &p2);
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(physical_, &mp);
+        uint64_t vram = 0;
+        for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+            if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) vram = std::max<uint64_t>(vram, mp.memoryHeaps[i].size);
+        runlog_gpu(props_.deviceName, props_.vendorID, props_.deviceID, drv.driverName, drv.driverInfo, props_.driverVersion, props_.apiVersion, vram);
+        // validation messages as gauges: the run record's exit summary and the soak lines carry them ([gfx] validation)
+        Impl* im = impl_;
+        gauge_register("vk.validation_errors", [im] { return static_cast<int64_t>(im->errors.load()); });
+        gauge_register("vk.validation_warnings", [im] { return static_cast<int64_t>(im->warnings.load()); });
+    }
     boot_mark("vulkan device");
     NXLOG_I(kTag, "device ready: %s, queue family %u, validation %s, %s", props_.deviceName, queue_family_, validation_ ? "on" : "off",
             headless ? "headless" : "window surface");
@@ -1342,6 +1361,8 @@ Device::~Device() {
         if (impl_->once_fence) { vkDestroyFence(device_, impl_->once_fence, nullptr); vk_gauge_fences().sub(1); }
         if (impl_->once_pool) { vkDestroyCommandPool(device_, impl_->once_pool, nullptr); vk_gauge_command_pools().sub(1); }
     }
+    gauge_unregister("vk.validation_errors");
+    gauge_unregister("vk.validation_warnings");
     unregister_vma_gauges();   // before the allocator goes: the gauges read it (the registry lock makes this wait for a running read)
     extras::framegen_shutdown(this);
     extras::xess_shutdown();   // the XeSS context holds device memory
@@ -2021,10 +2042,11 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
     return ok;
 }
 
-void Device::wait_idle() {
+VkResult Device::wait_idle() {
     std::lock_guard<std::mutex> ql(queue_mutex_);
     const VkResult r = vkDeviceWaitIdle(device_);
     if (r != VK_SUCCESS) diag_vk_note(static_cast<int>(r), "vkDeviceWaitIdle", __FILE__, __LINE__);
+    return r;
 }
 
 Device::MemoryStats Device::memory_stats() {

@@ -24,6 +24,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/runlog.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
@@ -97,7 +98,8 @@ void collect_threads(std::vector<ThreadDump>& out) {
         uint64_t frames[kMaxFrames];
         size_t n = 0;
         const bool got = GetThreadContext(h, &tc) != 0;
-        if (got) n = detail::capture_stack(&tc, frames, kMaxFrames);
+        bool walk_faulted = false;   // a frame the walk could not read: the dump keeps the frames before it
+        if (got) n = detail::capture_stack_guarded(h, &tc, frames, kMaxFrames, &walk_faulted);
         bool have_guest = false;
         uint64_t glr = 0, gsp = 0, gfp = 0;
         if (got && d.rec.ctx) {
@@ -108,6 +110,8 @@ void collect_threads(std::vector<ThreadDump>& out) {
             have_guest = true;
         }
         ResumeThread(h);  // resumed before anything else touches the thread's data
+        // logged only now: the suspended thread may have held the log's lock
+        if (walk_faulted) NXLOG_W("watchdog", "stack walk of thread %s faulted after %zu frames: its stack is cut short", d.rec.name.c_str(), n);
         if (!got) {
             d.status = Status::NoContext;
             continue;
@@ -326,6 +330,11 @@ void run_loop(Control* c) {
             std::string header;
             appendf(header, "FREEZE: no frame tick for %.1f s (frame count %llu)", idle_s,
                     static_cast<unsigned long long>(frames));
+            {   // into the run record first, so the ring printed in the dump ends with it
+                char ev[96];
+                std::snprintf(ev, sizeof ev, "\"idle_s\":%.1f,\"frames\":%llu", idle_s, static_cast<unsigned long long>(frames));
+                runlog_event("freeze", ev);
+            }
             std::string text = emit_dump(c->report_path, header);
             // [diag] freeze_resample_s: a second dump after that many seconds, so a stalled thread (same place) can be told from a busy one
             const double resample = config_get_double("diag", "freeze_resample_s", 0.0);
@@ -393,9 +402,25 @@ std::atomic<void (*)()> g_frame_listener{nullptr};
 void diag_set_frame_listener(void (*fn)()) { g_frame_listener.store(fn); }
 void diag_progress() { g_progress.fetch_add(1, std::memory_order_relaxed); }
 void diag_frame_tick_nolisten() { g_frames.fetch_add(1, std::memory_order_relaxed); }
+// [test] freeze_after_s = N (a test aid, tools/test/suites/faults.json): the thread that ticks frames stops for good N seconds after
+// the first tick, so the watchdog, the freeze report and a scripted run's exit code 5 can be checked on purpose. 0 (default): off.
+static void test_freeze_check() {
+    static const double after = config_get_double("test", "freeze_after_s", 0.0);
+    if (after <= 0) return;
+    static const ULONGLONG t0 = GetTickCount64();
+    if (static_cast<double>(GetTickCount64() - t0) < after * 1000.0) return;
+    static std::atomic<bool> once{false};
+    if (once.exchange(true)) return;
+    NXLOG_W("watchdog", "[test] freeze_after_s = %.0f: this thread stops now", after);
+    log_flush();
+    for (;;) Sleep(60000);
+}
+
 void diag_frame_tick() {
+    test_freeze_check();
     g_frames.fetch_add(1, std::memory_order_relaxed);
     soak_note_frame();
+    runlog_note_frame();   // [diag] frame_csv
     if (auto fn = g_frame_listener.load(std::memory_order_acquire)) fn();
 }
 

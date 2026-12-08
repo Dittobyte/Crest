@@ -27,6 +27,7 @@
 #include "nx_os_crest.h"
 #endif
 
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -54,6 +55,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/runlog.h"
 #include "nxrt/memguard.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
@@ -382,6 +384,7 @@ DWORD WINAPI deadline_thread(LPVOID p) {
     for (std::string line; std::getline(report, line);)
         if (!line.empty()) NXLOG_I("boot-summary", "%s", line.c_str());
 #endif
+    nxrt::runlog_end("max_seconds", 124, true);
     nxrt::profile_flush();     // profile-guided builds: a timed run ([boot] max_seconds) keeps its counters
     nxrt::log_flush();
     TerminateProcess(GetCurrentProcess(), 124);
@@ -711,6 +714,16 @@ int fefw_run(int argc, char** argv) {
     NXLOG_I("boot", "Crest.exe build: %s", fefw_cpu::build_name(g_cpu_needs));
     nxrt::cpu::set_game_build(fefw_cpu::build_name(g_cpu_needs));   // the F1 menu's Debug page shows it
     NXLOG_I("boot", "CPU: %s", nxrt::cpu::summary_line().c_str());
+    {   // the native replacements' environment switches (fefw_hle.cpp reads them itself and announces only on stderr), so a run's log
+        // shows which were set
+        static const char* const kHleSwitches[] = {"FEFW_HLE_CULL", "FEFW_HLE_CULL_SCREEN", "FEFW_HLE_CULL_LOOPS", "FEFW_HLE_OBJECT_PASSES",
+                                                   "FEFW_HLE_PHYSX_RAYCAST", "FEFW_HLE_PHYSX_SWEEP", "FEFW_HLE_G3D_BONES", "FEFW_HLE_SMALL_ALLOC",
+                                                   "FEFW_HLE_SMALL_ALLOC_MB", "FEFW_HLE_ZSTD"};
+        std::string set;
+        for (const char* name : kHleSwitches)
+            if (const char* v = std::getenv(name)) set += std::string(set.empty() ? "" : " ") + name + "=" + v;
+        NXLOG_I("boot", "native replacement switches set: %s", set.empty() ? "none (defaults)" : set.c_str());
+    }
     NXLOG_I("boot", "power: %s", nxrt::cpu::power_line().c_str());
     NXLOG_I("boot", "%s (update %s): exefs '%s', main '%s', romfs '%s'", nxrt::game::info().title, nxrt::game::info().version, exefs.c_str(),
             main_nso.c_str(), romfs.c_str());
@@ -735,7 +748,20 @@ int fefw_run(int argc, char** argv) {
                 wd.height = disp.height;
                 if (!nxrt::platform::create_window(wd)) die("cannot create the game window (Vulkan 1.3 driver needed; the reason is in the log)");
             }
-            if (nxrt::config_get_bool("boot", "gpu_thread", false)) {
+            bool gpu_thread = nxrt::config_get_bool("boot", "gpu_thread", false);
+            if (gpu_thread && !headless && (disp.window_mode != "windowed" || disp.monitor > 0)) {
+                // [fefw] output = window takes the game's output size from the window at play start. With gpu_thread the switch to
+                // borderless or exclusive and the move to another display only happen once the device exists (play::attach_graphics),
+                // so that size would be the windowed one: keep the old order there.
+                std::string out = nxrt::config_get_str("fefw", "output", "console");
+                for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (out == "window") {
+                    gpu_thread = false;
+                    NXLOG_I("boot", "gpu_thread: off for this start ([fefw] output = window with a %s window%s: the output size needs the placed window)",
+                            disp.window_mode.c_str(), disp.monitor > 0 ? " on another display" : "");
+                }
+            }
+            if (gpu_thread) {
                 GpuBoot& b = g_gpu_boot;
                 b.headless = headless;
                 b.disp = disp;
