@@ -5,6 +5,7 @@
 #if !defined(_WIN32)
 #include "nx_os_crest.h"
 #include <string_view>
+#include <unistd.h>  // environ
 #endif
 
 #include <windows.h>
@@ -523,15 +524,23 @@ std::vector<ConfigEntry> config_given() {
         }
     }
     // the environment: every NXRT_ variable, by its name (section and key cannot be told apart from it: both may hold '_')
+#if defined(_WIN32)
     if (LPCH env = GetEnvironmentStringsA()) {
         for (const char* p = env; *p; p += std::strlen(p) + 1) {
             const std::string v = p;
+#else
+    if (char** env = environ) {
+        for (char** pp = env; *pp; ++pp) {
+            const std::string v = *pp;
+#endif
             if (v.compare(0, 5, "NXRT_") != 0) continue;
             const size_t eq = v.find('=');
             if (eq == std::string::npos || eq + 1 >= v.size()) continue;   // empty counts as not set
             out.push_back(ConfigEntry{"env", v.substr(0, eq), v.substr(eq + 1), "env"});
         }
+#if defined(_WIN32)
         FreeEnvironmentStringsA(env);
+#endif
     }
     const std::string prof = profile_name();
     for (const ProfileValue& p : kProfiles) {

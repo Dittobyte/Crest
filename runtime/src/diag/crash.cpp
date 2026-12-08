@@ -421,7 +421,12 @@ void emit(const std::string& report, const LinuxCrashConfig& config) {
 #endif
     // the run record's exit summary (only if its file is free: another thread may hold it)
     const size_t nl = report.find('\n');
-    runlog_end("crash", static_cast<int>(g_exit_code), false, report.substr(0, nl == std::string::npos ? report.size() : nl));
+#if defined(_WIN32)
+    const uint32_t exit_code = g_exit_code;
+#else
+    const uint32_t exit_code = config.exit_code;
+#endif
+    runlog_end("crash", static_cast<int>(exit_code), false, report.substr(0, nl == std::string::npos ? report.size() : nl));
 }
 
 #if defined(_WIN32)
