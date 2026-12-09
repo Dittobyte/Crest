@@ -928,8 +928,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## tools/test
 
 - `run_suite.ps1` (20) Runs tools/test/testrun.py with the repository's Python (tools\.venv when it exists, else py -3 / python), passing every argument on.
-- `test_testlib.py` (337) Unit tests of the test runner's own pieces that need no game: the A/B statistics and the route and reference screenshot checks.
-- `testrun.py` (562) One command for the game's test suites, A/B runs and the overnight queue (docs/TESTING.md).
+- `test_testlib.py` (388) Unit tests of the test runner's own pieces that need no game: the A/B statistics and the route and reference screenshot checks.
+- `testrun.py` (567) One command for the game's test suites, A/B runs and the overnight queue (docs/TESTING.md).
 
 ## tools/test/routes
 
@@ -942,8 +942,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `builds.py` (77) A cache of built game folders by commit, so an A/B of two builds never rebuilds the release or run folder (Kai, Dec 2).
 - `checks.py` (393) The checks a case can ask for (its "expect" block, docs/TESTING.md).
 - `history.py` (83) work/tests/history.jsonl: one line per case run, so a run can be read against the last good run of the same case on the same PC.
-- `launch.py` (88) Starts the game for one run and waits for it, with everything a run needs set through the environment.
-- `machine.py` (74) The PC's own settings for test runs: work/tests/machine.json (not in the repo;
+- `launch.py` (221) Starts the game for one run and waits for it, with everything a run needs set through the environment.
+- `launch.py` (221) Starts the game for one run and waits for it, with everything a run needs set through the environment.
+- `launch.py` (221) Starts the game for one run and waits for it, with everything a run needs set through the environment.
+- `machine.py` (75) The PC's own settings for test runs: work/tests/machine.json (not in the repo;
 - `preflight.py` (95) The check before each run: refuse to start a run whose numbers would be doubtful, instead of finding out hours later.
 - `queue.py` (67) An overnight queue: work/tests/queue/*.json, run in name order, each moved to done/ (or failed/) with its report's folder noted.
 - `report.py` (73) The report of one suite run or A/B: report.md to read, summary.json for tools, both in the run's output folder.
