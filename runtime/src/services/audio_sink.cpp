@@ -94,6 +94,8 @@ std::shared_ptr<AudioSink> sink() {
             } else {
                 chosen->close();
             }
+            // [audio] spatial = on (off by default): Windows spatial audio, with the XAudio2 sink as its fallback.
+            if (chosen && config_get_bool("audio", "spatial", false)) chosen = make_spatial_sink(chosen);
 #else
             chosen = make_sdl3_sink();
             if (!chosen) {

@@ -112,7 +112,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `__init__.py` (0)
 - `__main__.py` (65) python -m nxrecomp <command> ...   (see README.md) lift   <input> <outdir> [--game NAME] [--kind nso/nx_elf/static_elf] [--base 0x..] [--name N] [--jobs J] [--shards S] [--patch...
-- `config.py` (84) The per-game configuration seam. Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass under recomp/games/<name>/config.py (and is sele...
+- `config.py` (89) The per-game configuration seam. Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass under recomp/games/<name>/config.py (and is sele...
 - `eh.py` (455) Unwind data of a module: .eh_frame CIEs and FDEs, the CFA programs run to rows, and the C++ LSDA (call sites, landing pads, action and type tables).
 - `ehtables.py` (73) Emit the NxEh unwind tables (nxrecomp/ctx.h) of a module: CFI rows and saved-register lists of every FDE, plus the C++ LSDA call sites, action records and type tables.
 - `funcs.py` (185) The list of every function of a loaded module (a Switch NSO, or a static AArch64 ELF), with start and end offsets, the evidence for each boundary, and the names the module's own...
@@ -120,7 +120,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `jumptables.py` (287) Jump-table resolution for `br xN`. recomp/THIRD_PARTY.md): the backward search for the `add anchor, entry << shift` that computes the target, the table read, and the bound from ...
 - `nso.py` (104) Switch NSO reading (LZ4 segments) and NSO->ELF conversion;
 - `opt.py` (577) Function-level optimisation of the lifter's C++ (program.lift_function output): guest registers and NZCV in locals.
-- `program.py` (916) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
+- `program.py` (917) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
 
 ## recomp/nxrecomp/lift
 
@@ -149,14 +149,16 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## runtime/include/nxrt
 
 - `abi.h` (30) The generated-code ABI as the runtime sees it.
-- `audio_sink.h` (162) Host audio output for the audio services (S3c).
+- `audio_sink.h` (166) Host audio output for the audio services (S3c).
+- `audio_sink.h` (166) Host audio output for the audio services (S3c).
+- `audio_sink.h` (166) Host audio output for the audio services (S3c).
 - `boot_gpu.h` (15) [boot] gpu_thread (C1, a shorter start): the graphics device, the renderer and the NVN back end are made on their own thread while the main thread loads and links the game's mod...
 - `boot_timeline.h` (13) Start-up timeline (M4): the moments of a start, in seconds since the log began, gathered into one log line at the first presented frame, with the longest step named.
 - `config.h` (70) Configuration: an ini file plus environment-variable switches.
 - `cpu_info.h` (59) The host processor for the F1 menu's Debug page and the log: what it is (read once) and how busy the game keeps it (sampled).
 - `cpu_limit.h` (19) "Potato mode" for performance tests (M5, Road to 0.4.0): [sched] cpu_limit = N holds the whole process to N physical cores, so a fast PC runs the game the way a small one would.
 - `diag.h` (144) Diagnostics: crash report ("HOST EXCEPTION"), thread registry, recent-file ring, freeze watchdog.
-- `dispatch.h` (58) Indirect-call dispatch: guest address -> lifted function (hash table), and HLE thunks (placeholder guest addresses for host functions: imports, run-time handed-out function poin...
+- `dispatch.h` (61) Indirect-call dispatch: guest address -> lifted function (hash table), and HLE thunks (placeholder guest addresses for host functions: imports, run-time handed-out function poin...
 - `eh.h` (160) C++ exception support for lifted code: the unwinder (the runtime IS _Unwind_RaiseException / _Unwind_Resume), Itanium-ABI typeinfo matching (__do_catch semantics) and the catch ...
 - `experimental.h` (54) Experimental features: off-by-default switches offered to players in the launcher's Settings > Experimental tab and the F1 menu's Experimental tab.
 - `extras.h` (205) Display extras (S14): HDR output, upscaling, frame generation and low-latency modes.
@@ -164,7 +166,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `frame_limiter.h` (102) Frame limiter for the low-latency design: begin_frame() waits for the frame's scheduled start BEFORE the caller samples input, so input is read as late as possible and the displ...
 - `ftrace.h` (47) Frame trace: a tiny zone recorder for frame-time work.
 - `game.h` (93) The game boundary (docs/GAME_BOUNDARY.md): everything one title supplies to the game-independent base.
-- `gauge.h` (159) Gauges for long-session monitoring (S34).
+- `gauge.h` (160) Gauges for long-session monitoring (S34).
 - `gfx.h` (450) Vulkan 1.3 device layer of the graphics shell (S4b).
 - `gfx_tuning.h` (23) Display tuning that the NVN back end reads on the render thread (S10): texture filtering overrides.
 - `gpu_capture.h` (35) [gfx] renderdoc: one-frame GPU captures through RenderDoc's in-application API (src/gfx/gpu_capture.cpp).
@@ -243,7 +245,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `fault_watch.cpp` (237) [diag] fault_watch: where the process' page faults land and which code takes them (declared in nxrt/gauge.h).
 - `fn_record.cpp` (333) Call recorder for the lifter's whole-function tests (recomp/oracle/fncheck, [diag] fn_record;
 - `ftrace.cpp` (300) Frame trace recorder (include/nxrt/ftrace.h).
-- `gauge.cpp` (1052) Gauges and the soak sampler (declared in nxrt/gauge.h).
+- `gauge.cpp` (1053) Gauges and the soak sampler (declared in nxrt/gauge.h).
 - `gpu_diag.cpp` (271) GPU failure diagnostics (declared in nxrt/diag.h), from metrist38's fefw-recomp #100: - the first unexpected Vulkan result, and apart from it the first VK_ERROR_DEVICE_LOST, so ...
 - `ini_merge.cpp` (245) Writing a player's ini back without losing what they wrote (nxrt/config.h ini_merge;
 - `log.cpp` (475)
@@ -359,7 +361,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_abi.cpp` (45)
 - `nvn_abi.h` (232) Typed entry points for the NVN back end (S4d).
 - `nvn_astc_alpha.cpp` (347) ASTC alpha scan for [gfx] astc_bc = bc1 (nvn_texdata.h): can any texel of a raw ASTC storage decode to an alpha other than 255? parts the scan needs are kept (block mode, colour...
-- `nvn_astc_gpu.cpp` (1974) GPU ASTC transcode. See nvn_astc_gpu.h for the design.
+- `nvn_astc_gpu.cpp` (1990) GPU ASTC transcode. See nvn_astc_gpu.h for the design.
 - `nvn_astc_gpu.h` (139) [gfx] astc_gpu: ASTC textures the GPU cannot sample are decoded and encoded on the GPU instead of by the CPU transcoder (#122, #128, #133: a new area kept six to eight cores bus...
 - `nvn_bc1.cpp` (89) BC1 encoding for [gfx] astc_bc = bc1 (nvn_texdata.h): opaque ASTC textures are stored as BC1 (4 bits a texel) instead of BC7 (8 bits).
 - `nvn_checkpoints.cpp` (348) [gfx] gpu_checkpoints (default off): NVIDIA's diagnostic checkpoints (VK_NV_device_diagnostic_checkpoints) for device losses.
@@ -380,7 +382,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_framegen.h` (35) The HUD-less colour of frame generation (FSR 3 and DLSS-G;
 - `nvn_framegen_select.h` (123) The rule that picks the HUD-less capture target of frame generation (nvn_framegen.cpp): what makes a colour target a candidate, and which of the frame's candidates the capture k...
 - `nvn_gpl.cpp` (1402) Pipelines linked from separately compiled parts (S24, VK_EXT_graphics_pipeline_library).
-- `nvn_gpu.cpp` (2129) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
+- `nvn_gpu.cpp` (2130) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
 - `nvn_gpu.h` (74) The boundary between the NVN entry points (host side, api_*.cpp) and the GPU back end (render thread, nvn_gpu*.cpp, nvn_replay.cpp).
 - `nvn_gpu_internal.h` (464) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
 - `nvn_gpu_pool.cpp` (2502) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
@@ -597,9 +599,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_out.cpp` (745) audout:u and audin:u (S3c): the output and capture devices an application opens for PCM streams.
 - `audio_paced.cpp` (129) The paced sink: a simulated output device.
 - `audio_sdl3.cpp` (243) After Recompia (Dittobyte/Recompia, runtime/src/services/audio_sdl3.cpp at cc422cb3).
-- `audio_sink.cpp` (272) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
+- `audio_sink.cpp` (274) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
+- `audio_sink.cpp` (274) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
+- `audio_sink.cpp` (274) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
+- `audio_spatial.cpp` (441) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
 - `audio_wav.cpp` (295) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
-- `audio_xaudio2.cpp` (496) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
+- `audio_xaudio2.cpp` (532) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (562) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
 - `fs.cpp` (1044) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1165) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;

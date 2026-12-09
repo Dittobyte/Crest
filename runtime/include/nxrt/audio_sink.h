@@ -72,6 +72,10 @@ std::shared_ptr<AudioSink> sink();
 std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable
 #if !defined(_WIN32)
 std::shared_ptr<AudioSink> make_sdl3_sink();          // src/services/audio_sdl3.cpp; nullptr without the graphics shell
+#else
+// [audio] spatial = on: plays through the Windows spatial audio API (Windows Sonic, Dolby Atmos, DTS), the game's channels as static
+// bed objects; when spatial audio isn't available it plays through `fallback` (the XAudio2 sink). src/services/audio_spatial.cpp.
+std::shared_ptr<AudioSink> make_spatial_sink(std::shared_ptr<AudioSink> fallback);
 #endif
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it
 // ran dry and the lowest and highest queue level. No output. [audio] sink = paced ([audio] paced_ppm sets the skew); what the tests and
