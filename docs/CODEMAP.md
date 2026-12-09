@@ -49,9 +49,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `i18n.js` (98)
 - `main.js` (167)
 - `menu.js` (443) Game-menu behaviour for the launcher: a cursor that follows the focus, the arrow keys and a controller to move it, confirm and back, tabs on Q / E (L / R on a pad), the help box...
-- `rusttext.js` (172)
-- `rusttext.js` (172)
-- `rusttext.js` (172)
+- `rusttext.js` (168)
 - `settings-schema.js` (194) Settings schema. Every key is described in runtime/docs/CONFIG.md.
 - `update.js` (29)
 - `util.js` (44)
@@ -71,24 +69,18 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `host_settings.rs` (36) `Crest-launcher.exe --describe-settings`: prints the settings of Crest.ini and controls.ini a launcher that hosts Crest can offer, as one JSON document (the format is in docs/HO...
 - `ini.rs` (281) A careful line editor for the runtime's ini files (Crest.ini, controls.ini).
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1425) Launcher for the fefw recomp (Crest.exe).
-- `main.rs` (1425) Launcher for the fefw recomp (Crest.exe).
-- `main.rs` (1425) Launcher for the fefw recomp (Crest.exe).
+- `main.rs` (1418) Launcher for the fefw recomp (Crest.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1567) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
 - `mods.rs` (844) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (288) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pad.rs` (157) From Recompia (same author, GPL-3.0-or-later): launcher/src-tauri/src/pad.rs.
 - `pipelines.rs` (395) The pipeline build before play (S1). `Crest.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder) into th...
-- `play.rs` (533) Starts the game in the run folder, watches it, and reports how it ended.
-- `play.rs` (533) Starts the game in the run folder, watches it, and reports how it ended.
-- `play.rs` (533) Starts the game in the run folder, watches it, and reports how it ended.
+- `play.rs` (528) Starts the game in the run folder, watches it, and reports how it ended.
 - `prepare.rs` (357) `Crest-launcher.exe --prepare --game <dump folder or .nup> [--json] [--jobs N]`: Set up without a window, for a launcher that hosts Crest (the Dittobyte launcher, RecompLauncher...
 - `saves.rs` (584) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
 - `settings.rs` (489) Reads and edits the runtime's ini files in the run folder: Crest.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its first start).
-- `setup.rs` (1506) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
-- `setup.rs` (1506) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
-- `setup.rs` (1506) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `setup.rs` (1483) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
 - `status.rs` (174) `Crest-launcher.exe --status --game <dump folder or .nup>`: whether the game in the folder is set up and current for this release, and where its files are, for a launcher that h...
 - `std_handles.rs` (53) The standard handles of the launcher's window-less modes (cli.rs).
 - `steam.rs` (574) Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's Game Mode.
@@ -104,9 +96,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `about.js` (161)
 - `mods.js` (773)
 - `play.js` (212)
-- `settings.js` (720)
-- `settings.js` (720)
-- `settings.js` (720)
+- `settings.js` (553)
 - `setup.js` (340)
 
 ## recomp/include/nxrecomp
@@ -1127,8 +1117,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## tools/test
 
 - `run_suite.ps1` (20) Runs tools/test/testrun.py with the repository's Python (tools\.venv when it exists, else py -3 / python), passing every argument on.
-- `test_testlib.py` (517) Unit tests of the test runner's own pieces that need no game: the A/B statistics and the route and reference screenshot checks.
-- `testrun.py` (663) One command for the game's test suites, A/B runs and the overnight queue (docs/TESTING.md).
+- `test_testlib.py` (526) Unit tests of the test runner's own pieces that need no game: the A/B statistics and the route and reference screenshot checks.
+- `testrun.py` (668) One command for the game's test suites, A/B runs and the overnight queue (docs/TESTING.md).
 
 ## tools/test/routes
 
@@ -1137,12 +1127,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## tools/test/testlib
 
 - `__init__.py` (2) The test runner's parts (docs/TESTING.md).
-- `abstats.py` (256) A against B from run records: per-scene medians and ranges, the merge rule's verdict (CLAUDE.md section 1), and early stopping.
+- `abstats.py` (265) A against B from run records: per-scene medians and ranges, the merge rule's verdict (CLAUDE.md section 1), and early stopping.
 - `builds.py` (77) A cache of built game folders by commit, so an A/B of two builds never rebuilds the release or run folder (Kai, Dec 2).
 - `checks.py` (411) The checks a case can ask for (its "expect" block, docs/TESTING.md).
 - `history.py` (83) work/tests/history.jsonl: one line per case run, so a run can be read against the last good run of the same case on the same PC.
 - `launch.py` (221) Starts the game for one run and waits for it, with everything a run needs set through the environment.
-- `machine.py` (75) The PC's own settings for test runs: work/tests/machine.json (not in the repo;
+- `machine.py` (82) The PC's own settings for test runs: work/tests/machine.json (not in the repo;
 - `preflight.py` (95) The check before each run: refuse to start a run whose numbers would be doubtful, instead of finding out hours later.
 - `queue.py` (67) An overnight queue: work/tests/queue/*.json, run in name order, each moved to done/ (or failed/) with its report's folder noted.
 - `report.py` (73) The report of one suite run or A/B: report.md to read, summary.json for tools, both in the run's output folder.
