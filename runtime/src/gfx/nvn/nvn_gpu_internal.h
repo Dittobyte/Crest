@@ -38,6 +38,7 @@ bool paced_play(uint64_t grace);
 int resid_pressure_percent();
 void flush_caches();              // writes the pipeline cache to disk now (the key file is appended as pipelines are created)
 gfx::Device& device();
+bool device_ready();   // false until the GPU back end has a device (device() would read through a null pointer): unit tests, early calls
 VkDevice vkdev();
 
 struct Counters {
