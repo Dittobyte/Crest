@@ -379,6 +379,12 @@ struct CheckKey {
 /// The last check's inputs, its answer and its reason (fefw_build.py prints `{"current": .., "reason": ..}`).
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool, String)>> = Mutex::new(None);
 
+/// Drops the remembered build check. An update installed from inside the launcher (update.rs) changes the tools while it runs, and
+/// the key above does not see that: without this, Play would start the old Crest.exe against the new fefw_rt.dll.
+pub fn forget_build_check() {
+    *BUILD_CHECK.lock().unwrap() = None;
+}
+
 fn package_build_ok(p: &Paths) -> bool {
     package_build_check(p).0
 }
