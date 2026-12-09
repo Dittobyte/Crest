@@ -56,7 +56,7 @@ const optName = (label) => (String(label).includes('.') ? t(label) : label);
 export async function render(el, ctx) {
   const [cfg, status, setup] = await Promise.all([api('get_config'), api('game_status'), IS_LINUX ? api('setup_status') : null]);
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
-  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '', mods_browse: cfg.mods_browse ? '1' : '0', mods_registry: cfg.mods_registry || '' } };
+  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', build_pipelines: cfg.build_pipelines ? '1' : '0', game_art: cfg.game_art ? '1' : '0', runner: cfg.runner || '', mods_browse: cfg.mods_browse ? '1' : '0', mods_registry: cfg.mods_registry || '', save_backups: cfg.no_save_backups ? '0' : '1' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
   const keyOf = (f, k) => (f.file === 'config' ? k : `${f.sec}.${k}`);
   const get = (f, k, def) => files[f.file][keyOf(f, k)] ?? def;
@@ -449,7 +449,9 @@ export async function render(el, ctx) {
     }
     for (const f of dirtyFields()) {
       for (const [sec, key, value] of WRITE[f.type](f, model[f.id])) {
-        if (f.file === 'config') {
+        if (f.file === 'config' && key === 'save_backups') {
+          cfgNew.no_save_backups = value !== '1'; // stored inverted, so a launcher.json without it makes backups
+        } else if (f.file === 'config') {
           cfgNew[key] = key === 'minimize_on_play' || key === 'game_art' || key === 'build_pipelines' || key === 'mods_browse' ? value === '1' : key === 'jobs' ? parseInt(value, 10) || 0 : key === 'runner' || key === 'mods_registry' ? String(value).trim() : fwd(value);
         } else {
           edits.push({ file: f.file, section: sec, key, value });
