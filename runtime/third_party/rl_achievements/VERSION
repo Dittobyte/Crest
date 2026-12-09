@@ -1,0 +1,2 @@
+elripalda/RecompAchievements @ 89f4c47bbf52bdb0e786273b970b51e8d3a5c075 (sdk/ only, 2026-12-09)
+Crest patch in src/rl_achievements.c: nonblocking socket connects, reject pipes that cannot be made nonblocking, and bound incoming reads per frame.
