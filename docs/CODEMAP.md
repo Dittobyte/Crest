@@ -42,13 +42,16 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## launcher/src
 
+- `bugreport.js` (12)
 - `experimental.js` (34) Experimental features: the off-by-default switches of runtime/docs/experimental.json, imported at build time, so the launcher's Settings > Experimental tab, the Play page's chip...
 - `gameart.js` (349) The launcher drawn with the game's own menu art, read from the player's own game files when the launcher starts (Settings, Launcher, "Use the game's assets").
 - `host.js` (6) The WebKitGTK launcher on Linux (the Windows one is WebView2).
 - `i18n.js` (98)
 - `main.js` (167)
 - `menu.js` (443) Game-menu behaviour for the launcher: a cursor that follows the focus, the arrow keys and a controller to move it, confirm and back, tabs on Q / E (L / R on a pad), the help box...
-- `rusttext.js` (147)
+- `rusttext.js` (172)
+- `rusttext.js` (172)
+- `rusttext.js` (172)
 - `settings-schema.js` (194) Settings schema. Every key is described in runtime/docs/CONFIG.md.
 - `update.js` (29)
 - `util.js` (44)
@@ -61,40 +64,50 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `cli.rs` (108) The launcher's modes without a window, for a launcher that hosts Crest (the contract is docs/HOSTING.md).
 - `cpu.rs` (167) The CPU features the compiled game needs, and which build of the game code Set up makes for this processor.
+- `diag.rs` (264) Bug report: one .zip the player attaches to a GitHub issue, made on their request (About page, the Play page's report card) and saved in `<run folder>/bug-reports/`.
+- `diskspace.rs` (72) Free disk space and whether a folder can be written, for the Setup and Play pages' warnings: Set up needs about 30 GB free the first time (README), and a launcher unpacked into ...
 - `dump.rs` (257) Checks the player's own decrypted dump. Read-only: nothing here writes to the dump.
 - `host.rs` (50)
 - `host_settings.rs` (36) `Crest-launcher.exe --describe-settings`: prints the settings of Crest.ini and controls.ini a launcher that hosts Crest can offer, as one JSON document (the format is in docs/HO...
 - `ini.rs` (281) A careful line editor for the runtime's ini files (Crest.ini, controls.ini).
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1155) Launcher for the fefw recomp (Crest.exe).
+- `main.rs` (1425) Launcher for the fefw recomp (Crest.exe).
+- `main.rs` (1425) Launcher for the fefw recomp (Crest.exe).
+- `main.rs` (1425) Launcher for the fefw recomp (Crest.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1567) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
 - `mods.rs` (844) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (288) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pad.rs` (157) From Recompia (same author, GPL-3.0-or-later): launcher/src-tauri/src/pad.rs.
 - `pipelines.rs` (395) The pipeline build before play (S1). `Crest.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder) into th...
-- `play.rs` (520) Starts the game in the run folder, watches it, and reports how it ended.
+- `play.rs` (533) Starts the game in the run folder, watches it, and reports how it ended.
+- `play.rs` (533) Starts the game in the run folder, watches it, and reports how it ended.
+- `play.rs` (533) Starts the game in the run folder, watches it, and reports how it ended.
 - `prepare.rs` (357) `Crest-launcher.exe --prepare --game <dump folder or .nup> [--json] [--jobs N]`: Set up without a window, for a launcher that hosts Crest (the Dittobyte launcher, RecompLauncher...
-- `saves.rs` (569) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
-- `settings.rs` (442) Reads and edits the runtime's ini files in the run folder: Crest.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its first start).
-- `setup.rs` (1419) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `saves.rs` (584) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
+- `settings.rs` (489) Reads and edits the runtime's ini files in the run folder: Crest.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its first start).
+- `setup.rs` (1506) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `setup.rs` (1506) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `setup.rs` (1506) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
 - `status.rs` (174) `Crest-launcher.exe --status --game <dump folder or .nup>`: whether the game in the folder is set up and current for this release, and where its files are, for a launcher that h...
 - `std_handles.rs` (53) The standard handles of the launcher's window-less modes (cli.rs).
 - `steam.rs` (574) Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's Game Mode.
-- `update.rs` (615) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform (the -win64.zip, or the -linux-x64.tar.gz) w...
+- `update.rs` (793) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform (the -win64.zip, or the -linux-x64.tar.gz) w...
 
 ## launcher/src/locales
 
-- `en.js` (670) English: the source text. Every key here is the fallback for the other packs.
-- `zh.js` (665) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
+- `en.js` (695) English: the source text. Every key here is the fallback for the other packs.
+- `zh.js` (690) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
 
 ## launcher/src/pages
 
-- `about.js` (153)
+- `about.js` (161)
 - `mods.js` (773)
-- `play.js` (206)
-- `settings.js` (553)
-- `setup.js` (321)
+- `play.js` (212)
+- `settings.js` (720)
+- `settings.js` (720)
+- `settings.js` (720)
+- `setup.js` (340)
 
 ## recomp/include/nxrecomp
 

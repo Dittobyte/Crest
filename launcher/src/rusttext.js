@@ -23,7 +23,26 @@ export function stepTitle(x) {
 export function stepDetail(x) {
   if (!x.detail) return '';
   const m = /^new hook sites from (.+): Set up lifts the game with them$/.exec(x.detail);
-  return m ? t('setup.stepDetail.modSites', { mods: m[1] }) : x.detail;
+  if (m) return t('setup.stepDetail.modSites', { mods: m[1] });
+  return buildReason(x.detail);
+}
+
+/* Why Crest.exe has to be built again: the reasons game-build/release/fefw_build.py check() gives. Others as they are. */
+const BUILD_REASONS = {
+  'Crest.exe is not built yet': 'setup.reason.notBuilt',
+  'Crest.exe has no finished build record': 'setup.reason.noRecord',
+  'Crest.exe was built by an older release': 'setup.reason.olderRelease',
+  'the exefs patches in mods changed (Set up applies them)': 'setup.reason.patches',
+  'the hook sites of mods changed (Set up lifts the game with them)': 'setup.reason.sites',
+  'build_options.json changed (Set up builds with it)': 'setup.reason.options',
+  'Crest.exe was built for processors with FMA3; this one needs the compatible build': 'setup.reason.needCompat',
+  'Crest.exe is the compatible build; this processor runs the faster FMA3 build': 'setup.reason.canFma',
+  'this release changes the shader translator (shaders are translated again)': 'setup.reason.translator',
+};
+export function buildReason(text) {
+  if (BUILD_REASONS[text]) return t(BUILD_REASONS[text]);
+  const m = /^this release changes (.+)$/.exec(text);
+  return m ? t('setup.reason.release', { what: m[1] }) : text;
 }
 
 /** One entry of a dump check list ("exefs/main is decrypted", "supported version (...)"). */
@@ -65,6 +84,8 @@ export function statusText(s) {
   if (x) return t('play.startFailed', { error: x[1] });
   x = /^Lost track of Crest\.exe: (.+)$/.exec(m);
   if (x) return t('play.lostTrack', { error: x[1] });
+  if (m.startsWith('Crest.exe could not start: a file it needs (fefw_rt.dll')) return t('play.dllMissing');
+  if (m.startsWith('Crest.exe could not start: it and fefw_rt.dll are from different versions')) return t('play.dllMismatch');
   x = /^Crest\.exe exited with code (-?\d+) \(0x([0-9A-Fa-f]+)\)\.$/.exec(m);
   if (x) return t('play.exitedCode', { code: x[1], hex: x[2].toUpperCase() });
   x = /^The game stopped inside the code mod (.+) \((.+)\)\. Switch its exefs part off on the Mods page and play again; if the game then runs, the mod may not work with this version\.$/.exec(m);

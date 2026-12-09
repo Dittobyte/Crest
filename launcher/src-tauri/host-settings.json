@@ -417,6 +417,16 @@
               }
             },
             {
+              "value": "0.98",
+              "label": {
+                "en": "98%",
+                "zh": "98%"
+              },
+              "set": {
+                "fefw.render_ratio": "0.98"
+              }
+            },
+            {
               "value": "1.0",
               "label": {
                 "key": "settings.renderRatio.full",
@@ -438,8 +448,8 @@
           },
           "help": {
             "key": "settings.srTier.hint",
-            "en": "The DLSS quality tier, the same list as Render scale in the F1 menu. Writes the same render_ratio key as Render scale and stays in step with it: DLAA=100%, Ultra Quality=75%, 85%=85%, Quality=67%, Balanced=59%, Performance=50%, Ultra Performance=33%.",
-            "zh": "DLSS 画质档，与 F1 菜单里的「渲染比例」同一套档位，写同一个 render_ratio 键，两边始终同步：DLAA=100%、超质量=75%、85%=85%、质量=67%、平衡=59%、性能=50%、超级性能=33%。"
+            "en": "The DLSS quality tier, the same list as Render scale in the F1 menu. Writes the same render_ratio key as Render scale and stays in step with it: DLAA=100%, Near native=98%, Ultra Quality=75%, 85%=85%, Quality=67%, Balanced=59%, Performance=50%, Ultra Performance=33%.",
+            "zh": "DLSS 画质档，与 F1 菜单里的「渲染比例」同一套档位，写同一个 render_ratio 键，两边始终同步：DLAA=100%、接近原生=98%、超质量=75%、85%=85%、质量=67%、平衡=59%、性能=50%、超级性能=33%。"
           },
           "hidden_with_native_runner": true,
           "type": "select",
@@ -523,6 +533,17 @@
               },
               "set": {
                 "fefw.render_ratio": "0.85"
+              }
+            },
+            {
+              "value": "0.98",
+              "label": {
+                "key": "settings.srTier.nearNative",
+                "en": "Near native (98%)",
+                "zh": "接近原生（98%）"
+              },
+              "set": {
+                "fefw.render_ratio": "0.98"
               }
             },
             {

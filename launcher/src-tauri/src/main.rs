@@ -5,6 +5,8 @@
 
 mod cli;
 mod cpu;
+mod diag;
+mod diskspace;
 mod dump;
 mod host;
 mod host_settings;
@@ -34,6 +36,8 @@ use std::sync::Arc;
 use tauri::Emitter;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
+
+const EXE_GONE: &str = "Crest.exe was built but is no longer there. An antivirus may have removed it (it is built on this PC, so it is not signed): restore it from the antivirus's quarantine and allow the game's folder, or open Setup and press Set up to build it again.";
 
 /// The launcher's own options, in the user's app config folder.
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -209,6 +213,13 @@ struct Overview {
     game_dir: String,
     exe: String,
     exe_exists: bool,
+    /// The run folder (where Set up builds the game and the game writes its files) cannot be written: Program Files or another
+    /// protected folder.
+    not_writable: bool,
+    /// Free space on the run folder's drive, in bytes (None: cannot tell).
+    free_bytes: Option<u64>,
+    /// A finished build whose Crest.exe is gone: most often an antivirus quarantined it (EXE_GONE).
+    exe_gone: bool,
 }
 
 #[tauri::command]
@@ -268,22 +279,45 @@ fn read_game_layout(app: AppHandle, name: String) -> Result<tauri::ipc::Response
     Err(format!("{name} is not in the chosen game files"))
 }
 
+/// Async, so the disk checks (a sleeping external or network drive) never hold the window.
 #[tauri::command]
-fn get_overview(app: AppHandle) -> Overview {
-    let cfg = load_config(&app);
+async fn get_overview(app: AppHandle) -> Overview {
+    tauri::async_runtime::spawn_blocking(move || overview(&app)).await.unwrap_or_else(|_| overview_none(""))
+}
+
+fn overview_none(repo_dir: &str) -> Overview {
+    Overview {
+        repo_dir: repo_dir.to_string(),
+        repo_ok: false,
+        game_dir: String::new(),
+        exe: String::new(),
+        exe_exists: false,
+        not_writable: false,
+        free_bytes: None,
+        exe_gone: false,
+    }
+}
+
+fn overview(app: &AppHandle) -> Overview {
+    let cfg = load_config(app);
     match repo_of(&cfg) {
         Some(repo) => {
             let native = host::native_game(&cfg.runner);
             let exe = if package_tools().is_some() { game_dir_of(&cfg, &repo).join(host::game_exe_name(native)) } else { setup::exe_path(&repo, native) };
+            let game_dir = game_dir_of(&cfg, &repo);
+            let done = game_dir.join("build").join(if native { "done-linux.json" } else { "done.json" });
             Overview {
                 repo_dir: dump::fwd(&repo),
                 repo_ok: true,
-                game_dir: dump::fwd(&game_dir_of(&cfg, &repo)),
+                game_dir: dump::fwd(&game_dir),
                 exe_exists: exe.is_file(),
                 exe: dump::fwd(&exe),
+                not_writable: !diskspace::writable(&game_dir),
+                free_bytes: diskspace::free_bytes(&game_dir),
+                exe_gone: package_tools().is_some() && !exe.is_file() && done.is_file(),
             }
         }
-        None => Overview { repo_dir: cfg.repo_dir.clone(), repo_ok: false, game_dir: String::new(), exe: String::new(), exe_exists: false },
+        None => overview_none(&cfg.repo_dir),
     }
 }
 
@@ -586,6 +620,10 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
     let cfg = load_config(&app);
     let p = paths(&cfg)?;
     if !setup::complete(&p) {
+        // a finished build whose exe is gone: most often an antivirus quarantined it (it is built on this PC and not signed)
+        if p.package.is_some() && p.in_game(&["build", "done.json"]).is_file() && !p.exe().is_file() {
+            return Err(EXE_GONE.into());
+        }
         return Err("Setup is not finished: open Setup and press Set up.".into());
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
@@ -598,6 +636,22 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
         }
     }
     play::start(&app, &p.exe(), &p.game_dir, &exe_dir(), cfg.minimize_on_play, &cfg.runner)
+}
+
+/// The Setup page's "Rebuild the game code": the next Set up builds the game again (setup::forget_build).
+#[tauri::command]
+fn rebuild_game_code(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> {
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Setup is already running.".into());
+    }
+    if game_running(&app) {
+        return Err("The game is running: close it first, then rebuild.".into());
+    }
+    if updating(&app) {
+        return Err("An update is being installed: wait for it first.".into());
+    }
+    let cfg = load_config(&app);
+    setup::forget_build(&paths(&cfg)?)
 }
 
 /// Runs the game with --build-pipelines (pipelines.rs); a finished build remembers the drivers it ran with.
@@ -729,6 +783,103 @@ fn open_mods_dir(app: AppHandle) -> Result<(), String> {
     let dir = game_dir_of(&cfg, &need_repo(&cfg)?).join("mods");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     play::open_with_shell(&dir)
+}
+
+// ---- bug report (diag.rs) ----
+
+/// Makes the bug-report zip in <run folder>/bug-reports/ and shows it in the file manager. Nothing is sent anywhere.
+#[tauri::command]
+async fn make_bug_report(app: AppHandle) -> Result<diag::Report, String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let setup_log = if package_tools().is_some() { game_dir.join("setup.log") } else { repo.join("work").join("setup.log") };
+    let launcher_json = config_path(&app).ok();
+    // where the report goes when the run folder cannot be written: the launcher's own settings folder, else the temp folder
+    let fallback = launcher_json.as_ref().and_then(|j| j.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
+    let paths = paths(&cfg).ok();
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let mut parts: Vec<diag::Part> = Vec::new();
+        let mut add = |name: &str, path: PathBuf| parts.push(diag::Part { name: name.into(), path });
+        for f in play::REPORT_FILES {
+            add(f, game_dir.join(f));
+        }
+        add("Crest.ini", settings::game_ini(&game_dir));
+        add("controls.ini", game_dir.join(settings::CONTROLS_INI));
+        add("Crest_mods.json", game_dir.join("Crest_mods.json"));
+        add(settings::GPU_FILE, game_dir.join(settings::GPU_FILE));
+        add("setup.log", setup_log);
+        if let Some(j) = launcher_json {
+            add("launcher.json", j);
+        }
+        diag::make(&game_dir, &parts, &report_info(&game_dir, paths.as_ref()), &fallback)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if let Some(dir) = Path::new(&report.path).parent() {
+        let _ = play::open_with_shell(dir);
+    }
+    Ok(report)
+}
+
+/// info.txt of a bug report: versions, system, CPU, GPU, Set up's steps and the mods.
+fn report_info(game_dir: &Path, p: Option<&setup::Paths>) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let _ = writeln!(s, "Crest bug report");
+    let _ = writeln!(s, "launcher {} ({}){}", env!("CARGO_PKG_VERSION"), update::BUILD_ID.unwrap_or("no build id"), if package_tools().is_some() { ", release package" } else { ", checkout" });
+    let _ = writeln!(s, "system {} {}{}", std::env::consts::OS, std::env::consts::ARCH, if under_recomplauncher() { ", under RecompLauncher" } else { "" });
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(o) = std::process::Command::new("cmd.exe").args(["/c", "ver"]).creation_flags(0x0800_0000).output() {
+            let _ = writeln!(s, "windows {}", String::from_utf8_lossy(&o.stdout).trim());
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(t) = fs::read_to_string("/etc/os-release") {
+        if let Some(n) = t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")) {
+            let _ = writeln!(s, "linux {}", n.trim_matches('"'));
+        }
+    }
+    let c = cpu::probe();
+    let _ = writeln!(s, "cpu {} (fma {}, avx {}, sse4.2 {}, popcnt {}, cx16 {}), build variant {}", c.brand.trim(), c.fma, c.avx, c.sse42, c.popcnt, c.cx16, cpu::variant_for(&c).unwrap_or("none"));
+    match settings::gpu_status(&[game_dir]) {
+        Some(g) => {
+            let _ = writeln!(s, "gpu {} ({}), from the last run", g.name, g.vendor);
+        }
+        None => {
+            let _ = writeln!(s, "gpu unknown (no {} yet)", settings::GPU_FILE);
+        }
+    }
+    if let Some(p) = p {
+        let _ = writeln!(s, "\nset up steps:");
+        for st in setup::steps(p, None) {
+            let _ = writeln!(s, "  {} {}{}", st.state, st.id, if st.detail.is_empty() { String::new() } else { format!(": {}", st.detail) });
+        }
+    }
+    let m = mods::list(game_dir);
+    let _ = writeln!(s, "\nmods ({}, priority {}):", m.mods.len(), m.priority);
+    for e in &m.mods {
+        let on = if e.off_by_name { "off" } else { "on " };
+        let _ = writeln!(
+            s,
+            "  {on} {} {}{} romfs {} exefs {} patches {} dlls {} sites {}{}",
+            e.folder,
+            e.version.as_deref().unwrap_or("-"),
+            if e.name != e.folder { format!(" \"{}\"", e.name) } else { String::new() },
+            e.romfs_on,
+            e.exefs_on,
+            e.patches,
+            e.dlls,
+            e.sites,
+            e.gamebanana_id.as_deref().map(|g| format!(" gamebanana {g}")).unwrap_or_default()
+        );
+    }
+    if !m.clashes.is_empty() {
+        let _ = writeln!(s, "clashes: {}", m.clashes.len());
+    }
+    s
 }
 
 // ---- saves (saves.rs) ----
@@ -1146,6 +1297,10 @@ fn main() {
         // (update::cleanup). When that fails, Play and Set up refuse with its message (unfinished_update) and About shows it.
         .setup(|app| {
             if package_tools().is_some() {
+                // a Rebuild whose Set up was ended by closing the launcher: the old build record goes back (setup::settle_rebuild)
+                if let Ok(p) = paths(&load_config(app.handle())) {
+                    setup::settle_rebuild(&p);
+                }
                 if let Err(e) = update::cleanup(&exe_dir()) {
                     let st = app.state::<Arc<update::Shared>>();
                     *st.status.lock().unwrap() = update::Status { state: "error".into(), message: e.clone(), ..Default::default() };
@@ -1172,6 +1327,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             pad::pad_poll,
             get_config,
+            make_bug_report,
+            rebuild_game_code,
             save_config,
             get_overview,
             read_game_layout,

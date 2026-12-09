@@ -65,7 +65,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    fn in_game(&self, rel: &[&str]) -> PathBuf {
+    pub fn in_game(&self, rel: &[&str]) -> PathBuf {
         rel.iter().fold(self.game_dir.clone(), |p, r| p.join(r))
     }
     pub fn python(&self) -> PathBuf {
@@ -397,7 +397,7 @@ pub fn package_build_reason(p: &Paths) -> String {
 
 fn package_build_check(p: &Paths) -> (bool, String) {
     let Some(tools) = &p.package else { return (false, String::new()) };
-    let done = p.in_game(&["build", if p.native { "done-linux.json" } else { "done.json" }]);
+    let done = done_record(p);
     let exe = p.exe();
     let (Ok(dm), true) = (fs::metadata(&done), exe.is_file()) else {
         let name = crate::host::game_exe_name(p.native);
@@ -434,6 +434,55 @@ fn package_build_check(p: &Paths) -> (bool, String) {
     };
     *BUILD_CHECK.lock().unwrap() = Some((key, ok, why.clone()));
     (ok, why)
+}
+
+/// The finished build record of the player's target: build/done.json for Crest.exe, build/done-linux.json for the native game.
+fn done_record(p: &Paths) -> PathBuf {
+    p.in_game(&["build", if p.native { "done-linux.json" } else { "done.json" }])
+}
+
+/// Why the package build is not current ("" when it is): the same first two reasons as fefw_build.py check(), else the last check's.
+fn build_reason(p: &Paths) -> String {
+    let name = crate::host::game_exe_name(p.native);
+    if !p.exe().is_file() {
+        return format!("{name} is not built yet");
+    }
+    if !done_record(p).is_file() {
+        return format!("{name} has no finished build record");
+    }
+    BUILD_CHECK.lock().unwrap().as_ref().filter(|(_, ok, _)| !ok).map(|(_, _, r)| r.clone()).unwrap_or_default()
+}
+
+/// After a Set up that a Rebuild started (forget_build) ends without a new build record, or when the launcher starts after one was
+/// closed: the old record goes back, so a working Crest.exe is playable again (fefw_build.py links to a temporary file
+/// first, so a build that stopped leaves the old exe as it was). A new record makes the old one go.
+pub fn settle_rebuild(p: &Paths) {
+    let done = done_record(p);
+    let prev = done.with_extension("json.prev");
+    if !prev.is_file() {
+        return;
+    }
+    if done.is_file() {
+        let _ = fs::remove_file(&prev);
+    } else if fs::rename(&prev, &done).is_ok() {
+        forget_build_check();
+    }
+}
+
+/// The Setup page's "Rebuild the game code": moves build/done.json aside, so the next Set up lifts and links Crest.exe again
+/// (objects in build/objcache whose inputs did not change are reused, a damaged one is compiled again: fefw_build.py). For a
+/// game file removed by an antivirus or damaged, and for a player who wants a fresh build. Release package only.
+pub fn forget_build(p: &Paths) -> Result<(), String> {
+    if p.package.is_none() {
+        return Err("Rebuild is for the release package. In a checkout, delete the build folder or run the build again.".into());
+    }
+    let done = done_record(p);
+    if done.is_file() {
+        let prev = done.with_extension("json.prev");
+        fs::rename(&done, &prev).map_err(|e| format!("cannot move {} aside: {e}", done.display()))?;
+    }
+    forget_build_check();
+    Ok(())
 }
 
 /// The release package's Python: tools/python/python.exe (the embeddable package) on Windows. On Linux tools/python/bin/python3
@@ -636,7 +685,13 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
             id: if *id == "exe" && p.native { "native_exe".into() } else { id.to_string() },
             title: if *id == "exe" && p.native { "Build Crest".into() } else { title.to_string() },
             state: if running == Some(*id) { "running".into() } else if done(id) { "done".into() } else { "todo".into() },
-            detail: if *id == "lift" && p.package.is_none() { missing_sites_detail(p) } else { String::new() },
+            detail: if *id == "lift" && p.package.is_none() {
+                missing_sites_detail(p)
+            } else if *id == "build" && p.package.is_some() && !done(id) {
+                build_reason(p)
+            } else {
+                String::new()
+            },
         })
         .collect()
 }
@@ -1248,6 +1303,9 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
             Progress { state: "error".into(), message: e, ..Default::default() }
         }
     };
+    if p.package.is_some() {
+        settle_rebuild(p);
+    }
     *shared.progress.lock().unwrap() = end.clone();
     end
 }
