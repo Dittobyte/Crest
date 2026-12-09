@@ -9,7 +9,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `fefw_build_pipelines.h` (74) `Crest.exe --build-pipelines` (S1): the lines it prints and the status file it keeps, for the launcher (launcher/src-tauri/src/ pipelines.rs reads the file) and for a person at ...
 - `fefw_cpu.h` (118) The CPU features the game needs, checked before any game code runs (fefw_main.cpp check_cpu_or_exit, first thing).
 - `fefw_fma.c` (247) fma and fmaf for the compatible build of fefw.exe (processors without FMA3: tools/build/fefw_build.py, variant "compat").
-- `fefw_hle.cpp` (1336) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
+- `fefw_hle.cpp` (1341) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
 - `fefw_main.cpp` (891) Crest.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process.
 - `fefw_pgo_posix.cpp` (19) Linked into the instrumented Linux player.
 - `fefw_rt_api.h` (36) The one call between fefw.exe (linked on the player's PC: the lifted game libraries + fefw_stub.cpp) and fefw_rt.dll (the runtime, shipped prebuilt with no game code).
@@ -29,7 +29,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `build_fefw.ps1` (42) Configure + build Crest.exe into game-build\fefw\build\<config> (runtime sources are compiled in;
 - `build_fefw.sh` (25)
-- `make-release-linux.sh` (182)
+- `make-release-linux.sh` (185)
 - `make-release.ps1` (238) Packs the player zip: no game code or data in it.
 
 ## launcher
@@ -47,8 +47,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `i18n.js` (98)
 - `main.js` (167)
 - `menu.js` (443) Game-menu behaviour for the launcher: a cursor that follows the focus, the arrow keys and a controller to move it, confirm and back, tabs on Q / E (L / R on a pad), the help box...
-- `rusttext.js` (145)
-- `settings-schema.js` (192) Settings schema. Every key is described in runtime/docs/CONFIG.md.
+- `rusttext.js` (147)
+- `settings-schema.js` (194) Settings schema. Every key is described in runtime/docs/CONFIG.md.
 - `update.js` (29)
 - `util.js` (44)
 
@@ -65,33 +65,34 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `host_settings.rs` (36) `Crest-launcher.exe --describe-settings`: prints the settings of Crest.ini and controls.ini a launcher that hosts Crest can offer, as one JSON document (the format is in docs/HO...
 - `ini.rs` (248) A careful line editor for the runtime's ini files (Crest.ini, controls.ini).
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1026) Launcher for the fefw recomp (Crest.exe).
+- `main.rs` (1140) Launcher for the fefw recomp (Crest.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1567) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mods.rs` (651) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
+- `mods.rs` (844) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (288) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pad.rs` (157) From Recompia (same author, GPL-3.0-or-later): launcher/src-tauri/src/pad.rs.
 - `pipelines.rs` (395) The pipeline build before play (S1). `Crest.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder) into th...
-- `play.rs` (494) Starts the game in the run folder, watches it, and reports how it ended.
+- `play.rs` (520) Starts the game in the run folder, watches it, and reports how it ended.
 - `prepare.rs` (357) `Crest-launcher.exe --prepare --game <dump folder or .nup> [--json] [--jobs N]`: Set up without a window, for a launcher that hosts Crest (the Dittobyte launcher, RecompLauncher...
+- `saves.rs` (569) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
 - `settings.rs` (384) Reads and edits the runtime's ini files in the run folder: Crest.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its first start).
-- `setup.rs` (1433) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `setup.rs` (1446) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
 - `status.rs` (174) `Crest-launcher.exe --status --game <dump folder or .nup>`: whether the game in the folder is set up and current for this release, and where its files are, for a launcher that h...
 - `std_handles.rs` (53) The standard handles of the launcher's window-less modes (cli.rs).
-- `steam.rs` (552) Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's Game Mode.
+- `steam.rs` (574) Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's Game Mode.
 - `update.rs` (615) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform (the -win64.zip, or the -linux-x64.tar.gz) w...
 
 ## launcher/src/locales
 
-- `en.js` (599) English: the source text. Every key here is the fallback for the other packs.
-- `zh.js` (594) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
+- `en.js` (651) English: the source text. Every key here is the fallback for the other packs.
+- `zh.js` (646) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
 
 ## launcher/src/pages
 
 - `about.js` (153)
-- `mods.js` (679)
-- `play.js` (135)
-- `settings.js` (472)
+- `mods.js` (773)
+- `play.js` (202)
+- `settings.js` (474)
 - `setup.js` (321)
 
 ## recomp/include/nxrecomp
@@ -118,7 +119,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `jumptables.py` (287) Jump-table resolution for `br xN`. recomp/THIRD_PARTY.md): the backward search for the `add anchor, entry << shift` that computes the target, the table read, and the bound from ...
 - `nso.py` (104) Switch NSO reading (LZ4 segments) and NSO->ELF conversion;
 - `opt.py` (512) Function-level optimisation of the lifter's C++ (program.lift_function output): guest registers and NZCV in locals.
-- `program.py` (818) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
+- `program.py` (820) The program level of the lifter: function discovery -> one C++ function per guest function -> sharded sources.
 
 ## recomp/nxrecomp/lift
 
@@ -280,13 +281,15 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `render_status.cpp` (126) The live render state (render_status.h). One mutex around the struct, because there is more than one writer: the DLSS evaluation publishes from the render thread (src/gfx/nvn/ap...
 - `scene.cpp` (354) The test scene (declarations in include/nxrt/scene.h): a clear colour and two textured quads, the texture going through the block-linear tiling library of tools/tiling (tegra_ti...
 - `scene_runner.cpp` (184) The frame loop of the graphics shell (scene.h: run_scene).
+- `submit_timeline.cpp` (195) [prof] submit_timeline: see submit_timeline.h.
+- `submit_timeline.h` (44) [prof] submit_timeline (measurement only, off by default): a per-submission timeline of a window of presents, written to a CSV file, to find where the GPU is idle at 4K (between...
 - `vblank_lock.cpp` (276) [latency] vblank_lock: see include/nxrt/vblank_lock.h.
 - `video_alloc_stats.h` (157) What the video memory allocator (VMA) holds against what it has handed out.
-- `vk_device.cpp` (2062) Vulkan device layer (declarations in include/nxrt/gfx.h): instance + validation, GPU choice, logical device, VMA, image-format checks, buffers, one-shot submits.
+- `vk_device.cpp` (2082) Vulkan device layer (declarations in include/nxrt/gfx.h): instance + validation, GPU choice, logical device, VMA, image-format checks, buffers, one-shot submits.
 - `vk_gauges.h` (47) Live-object gauges of the Vulkan layer (leak monitor, see nxrt/gauge.h).
 - `vk_layer_filter.cpp` (295) Overwolf installs Vulkan layers (VK_LAYER_OW_*, ow-graphics-vulkan.dll, ow-graphics-hook64.dll) in the registry.
 - `vk_layer_filter.h` (24) Process-local exclusion of Overwolf's Vulkan layers (see vk_layer_filter.cpp).
-- `vk_renderer.cpp` (1304) Renderer (declarations in include/nxrt/gfx.h): swapchain or offscreen image ring, present modes, frames in flight, GPU timestamps, resize and minimise handling, screenshots, ove...
+- `vk_renderer.cpp` (1312) Renderer (declarations in include/nxrt/gfx.h): swapchain or offscreen image ring, present modes, frames in flight, GPU timestamps, resize and minimise handling, screenshots, ove...
 - `vma_impl.cpp` (9) The one translation unit that holds the VulkanMemoryAllocator implementation (MIT, pinned in cmake/gfx_deps.cmake).
 
 ## runtime/src/gfx/extras
@@ -374,9 +377,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_framegen.h` (35) The HUD-less colour of frame generation (FSR 3 and DLSS-G;
 - `nvn_framegen_select.h` (123) The rule that picks the HUD-less capture target of frame generation (nvn_framegen.cpp): what makes a colour target a candidate, and which of the frame's candidates the capture k...
 - `nvn_gpl.cpp` (1402) Pipelines linked from separately compiled parts (S24, VK_EXT_graphics_pipeline_library).
-- `nvn_gpu.cpp` (2011) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
+- `nvn_gpu.cpp` (2129) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
 - `nvn_gpu.h` (74) The boundary between the NVN entry points (host side, api_*.cpp) and the GPU back end (render thread, nvn_gpu*.cpp, nvn_replay.cpp).
-- `nvn_gpu_internal.h` (455) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
+- `nvn_gpu_internal.h` (459) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
 - `nvn_gpu_pool.cpp` (2502) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
 - `nvn_gpu_stub.cpp` (46) GPU boundary without a GPU: for unit tests of the api files (scripts\nvn_unit.ps1 links this file instead of the real back end).
 - `nvn_gpu_texture.cpp` (4758) Texture images of the NVN back end (render thread only).
@@ -388,12 +391,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_objects.cpp` (173) Guest/host object binding and the memory pool registry (GPU address -> pool).
 - `nvn_pipeline.cpp` (2362) Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h).
 - `nvn_pipeline.h` (324) Pipeline layouts and pipelines of the NVN back end (render thread only).
-- `nvn_present.cpp` (249) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
+- `nvn_present.cpp` (254) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
 - `nvn_present_pass.cpp` (251) Present pass (declarations in nvn_present_pass.h): one graphics pipeline with dynamic rendering, a linear and a nearest sampler, and a ring of descriptor sets.
 - `nvn_present_pass.h` (56) Present pass of the NVN-on-Vulkan back end: draws a game's window texture (a VkImageView in SHADER_READ_ONLY_OPTIMAL) onto a destination image (the swapchain image or the headle...
 - `nvn_prewarm.cpp` (1279) Pipeline prewarm (S10). A graphics pipeline is created the first time a draw needs its combination of shaders and baked state, and on the real GPU that costs from a few to a few...
 - `nvn_register.cpp` (52)
-- `nvn_replay.cpp` (6781) The command list interpreter of the NVN back end (render thread).
+- `nvn_replay.cpp` (6791) The command list interpreter of the NVN back end (render thread).
 - `nvn_residency.cpp` (237) Texture residency: the pool feedback marks (nvn_residency.h).
 - `nvn_residency.h` (79) Texture residency ([gfx] residency, #133, #116, #123, #137): which textures the shaders still sample, and the video memory of the ones they stopped sampling given back while thi...
 - `nvn_shaders.cpp` (1961) Also: the reflection of Wonder's runtime/src/nvn/nvn_spirv_reflect.cpp is in this file too (one source file builds it).
@@ -466,9 +469,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `handles.cpp` (98) Kernel handle table (include/nxrt/kernel.h).
 - `host_place.cpp` (182) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
 - `kernel_internal.h` (43) Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
-- `kernel_sync.cpp` (640) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
+- `kernel_sync.cpp` (792) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
 - `occupancy.cpp` (329) [kernel] occupancy = <seconds> (diagnostic, off by default;
-- `sched.cpp` (532) Console core model. The application cores of the console (3 on Switch 1, 6 on Switch 2) are as many host processors;
+- `sched.cpp` (591) Console core model. The application cores of the console (3 on Switch 1, 6 on Switch 2) are as many host processors;
 - `starvation_guard.cpp` (481) Aging for guest threads that the host scheduler leaves ready but never runs (S20, debug note 422).
 - `svc.cpp` (271) SVC table and dispatcher (see include/nxrt/svc.h).
 - `svc_info.cpp` (283) Info SVCs (include/nxrt/svc.h): GetInfo 0x29, GetSystemInfo 0x6F, GetResourceLimitLimitValue 0x30, GetResourceLimitCurrentValue 0x31, GetResourceLimitPeakValue 0x37, GetProcessI...
@@ -603,7 +606,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `logfault.cpp` (474) Log and fatal services (S3c): lm (ILogService / ILogger), fatal:u (fatal service) and fatal:p (private fatal service).
 - `misc.cpp` (1011) Small Horizon services of the title's Service Access Control list (S3c): csrng, ldr:ro, mm:u, hwopus, aoc:u, caps:u, caps:su, mii:u, irs, nfc:user, nfc:mf:u, nfp:user, ectx:aw, ...
 - `mod_interfaces.cpp` (106) Named interface tables for NxModApi version 6: contract in nxrt/mod_interfaces.h, rules in docs/MOD_INTERFACES.md.
-- `mods_dll.cpp` (767) Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when play mode starts;
+- `mods_dll.cpp` (903) Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when play mode starts;
 - `network.cpp` (1312) Offline network services (S3c): nifm, bsd, bsdcfg, ssl, nim:eca, friend, prepo, pctl, bcat, ldn, nsd, sfdnsres, ntc, ngct, ngc, notif.
 - `pl.cpp` (324) nn::pl:u and pl:s (S3c): the six shared system fonts in the 0x1100000-byte shared memory.
 - `power.cpp` (255) Power services (S3c): apm (IManager), apm:am (IManager, 8.0+), apm:p (IManagerPrivileged, 1.0-7.0.1), apm:sys (ISystemManager), psm (IPsmServer) with its IPsmSession, and the ap...
@@ -844,6 +847,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `prof_hitch.py` (167) Per slow frame stacks from the sampling profiler in slow-frame mode (`[prof] hitch_ms`), joined with the hitch lines of the log.
 - `record_to_route.py` (154) Turns a recording of your own play into a route script with host-time waits (docs/PERF_ROUTES.md, "Record your own route").
 - `shot_diff.py` (149) Compares the screenshots of an A/B run (tools/perf/ab_run.ps1) picture by picture.
+- `submit_timeline.py` (275)
 - `sync_route.py` (103) Makes a recorded route (record_to_route.py) start its gameplay when the save has finished loading, not at a fixed time from launch.
 
 ## tools/shaders
