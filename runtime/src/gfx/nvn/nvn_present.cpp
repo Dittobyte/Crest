@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 
+#include "nxrt/achievements.h"
 #include "nxrt/boot_timeline.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -243,6 +244,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     const uint64_t call_ns = FrameLimiter::now_ns() - call_start;
     extras::framegen_present_end();
     if (merged) present_batch_done(pre);
+    if (!again) ach::frame();
     if (!again) frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate, call_ns, extras::framegen_take_sleep_ns());
 }
 

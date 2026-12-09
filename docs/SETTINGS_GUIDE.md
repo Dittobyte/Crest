@@ -58,6 +58,27 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 Being tested (off by default, for mods that behave differently here than on Eden): `[fs] mod_name_case = exact`,
 `[mods] exefs_order = eden` and `[memory] unmapped_eden = true`. CONFIG.md explains each one.
 
+## RecompLauncher achievements
+
+Achievements are off by default. To enable them, supply a `crest-achievement-rules/1` JSON file for your game build and add this
+section to `Crest.ini` before starting from RecompLauncher. Crest does not ship a rules file.
+
+```ini
+[achievements]
+enable = 1
+rules = achievements.json
+interval_ms = 1000
+settle_ms = 10000
+```
+
+`rules` is relative to the run folder unless it is an absolute path. If the file is missing or invalid, Crest logs why and keeps
+achievements off. `interval_ms` controls how often Crest checks the rules. For `settle_ms` after startup or reading a save, new
+matches are reported as already earned rather than live. Running a developer test script or using its memory write tool marks
+the session Casual.
+
+For testing without RecompLauncher, start Crest with `RL_ACH_TEST` set to a launcher-format achievement list, or to `1` to
+log events without a list. The SDK writes `rl_achievements_test.log` in the run folder.
+
 ## Graphics presets
 
 A preset is not a key of its own. Picking one (launcher **Picture** tab, F1 **Graphics**, or Recomp Options **Graphics**) writes

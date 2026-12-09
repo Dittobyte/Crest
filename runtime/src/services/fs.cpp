@@ -25,6 +25,7 @@
 #include <sstream>
 
 #include "fs_romfs.h"
+#include "nxrt/achievements.h"
 #include "nxrt/boot_timeline.h"
 #include "nxrt/nup.h"
 #include "fs_volume.h"
@@ -257,10 +258,10 @@ struct OpenCount {
     GaugeCounter& c;
 };
 
-std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::string& path) {
+std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::string& path, bool save) {
     auto open = std::make_shared<OpenCount>(g_open_files);
-    return make_iface("nn::fssrv::sf::IFile", [f, path, open](Service& s) {
-        s.add_cmd(0, "Read", [f, open](Request& req, Response& rsp) -> uint32_t {
+    return make_iface("nn::fssrv::sf::IFile", [f, path, open, save](Service& s) {
+        s.add_cmd(0, "Read", [f, open, save](Request& req, Response& rsp) -> uint32_t {
             const int64_t off = req.arg<int64_t>(8);
             const uint64_t size = req.arg<uint64_t>(16);
             const ipc::Buffer out = req.out_buf(0);
@@ -270,6 +271,7 @@ std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::stri
             const uint32_t r = f->read(off, reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), std::min(size, out.size), &got);
             rt.done(got);
             if (r) return r;
+            if (save && got) ach::save_read();
             g_bytes_read.add(static_cast<int64_t>(got));
             rsp.push<uint64_t>(got);
             return 0;
@@ -387,7 +389,7 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
                 NXLOG_D("fs", "OpenFile %s%s (mode %u) -> 0x%x", label.c_str(), p.c_str(), req.arg<uint32_t>(0), r);
                 return r;
             }
-            rsp.push_object(make_file(f, p));
+            rsp.push_object(make_file(f, p, label.starts_with("save:")));
             return 0;
         });
         s.add_cmd(9, "OpenDirectory", [v, label, sr](Request& req, Response& rsp) -> uint32_t {

@@ -693,6 +693,7 @@ int fefw_run(int argc, char** argv) {
     // ini the launcher created had [log] path set, so a run folder with an older or hand-made ini wrote the runtime's nxrt.log.
     opt.log_path = logp ? logp : "Crest.log";
     opt.app_build = FEFW_BUILD_ID;   // the log's first line and the crash reports name the build
+    opt.app_version = FEFW_VERSION;
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
 #if !defined(_WIN32)
     uint64_t stack_bytes = 0;

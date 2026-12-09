@@ -137,6 +137,7 @@ bool module_run_fini(Module* m, ::Ctx* ctx);       // fini_array in reverse orde
 // Lookup across modules.
 Module* module_at(uint64_t addr);
 Module* module_by_name(const char* name);
+uint64_t module_try_base(const char* name);  // 0 if absent or the loader is busy
 std::vector<Module*> modules();
 uint64_t module_find_symbol(const char* sym);      // first module (load order) defining it (global before weak), absolute address or 0
 std::string module_describe(uint64_t addr);        // "name+0xoff (symbol+0x10)" / "hle:name" / hex

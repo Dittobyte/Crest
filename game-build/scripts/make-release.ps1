@@ -156,6 +156,9 @@ Put "$root\LICENSE" 'LICENSE.txt'
 Put "$root\LEGAL.md" 'LEGAL.txt'
 Put "$root\game-build\release\BUNDLED_TOOLS.txt" 'licenses\BUNDLED_TOOLS.txt'
 Put "$root\runtime\THIRD_PARTY_NOTICES.md" 'licenses\THIRD_PARTY_NOTICES.md'
+Put "$root\runtime\third_party\rl_achievements\LICENSE" 'licenses\LICENSE.RecompAchievements.txt'
+Put "$root\runtime\third_party\rl_achievements\third_party\rcheevos\LICENSE" 'licenses\LICENSE.rcheevos.MIT.txt'
+Put "$root\runtime\third_party\rl_achievements\third_party\cjson\LICENSE" 'licenses\LICENSE.cJSON.MIT.txt'
 Put "$root\tools\shaders\licenses\LICENSE.Ryubing.MIT" 'licenses\LICENSE.Ryujinx.MIT.txt'
 
 # --- the language tables fefw_rt.dll reads (locales\<lang>.ini next to the DLL). The launcher copies them into the run folder

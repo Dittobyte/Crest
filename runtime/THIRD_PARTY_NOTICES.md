@@ -9,6 +9,15 @@ The nxrt files below name SuperMarioWonderRecomp as a source in their header com
 Source: https://github.com/richgel999/miniz. Licence: `third_party/miniz/LICENSE` (`licenses/LICENSE.miniz.MIT.txt` in the Linux package).
 Copyright 2013-2014 RAD Game Tools and Valve Software, Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC.
 
+## Recomp Achievements
+
+`third_party/rl_achievements`: the events-only SDK used by `src/achievements` to report to RecompLauncher.
+Source: https://github.com/elripalda/RecompAchievements at `89f4c47bbf52bdb0e786273b970b51e8d3a5c075` (see `VERSION` for the
+local transport patch). Copyright (c) 2026 Ripalda. Section 2 of the Recomp Achievements License 1.0 permits this use under Crest's
+GPL-3.0. The SDK and its license are not used by Crest's launcher.
+The bundled rcheevos and cJSON retain their MIT licenses in `third_party/rcheevos/LICENSE` and `third_party/cjson/LICENSE`
+under the SDK. cJSON also parses the player-supplied rules file. RetroAchievements support is not built.
+
 ## SuperMarioWonderRecomp (MIT)
 
 Source: `refs/SuperMarioWonderRecomp/LICENSE`, reproduced verbatim:

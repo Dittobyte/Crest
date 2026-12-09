@@ -18,6 +18,7 @@ Rules:
 ## Topics
 
 - [Files, folders and the log](#files-folders-and-the-log) (17)
+- [Achievements](#achievements) (4)
 - [Mods and mod compatibility](#mods-and-mod-compatibility) (10)
 - [Fortune's Weave: picture, game options and menus](#fortunes-weave-picture-game-options-and-menus) (24)
 - [Frame rate, pacing and latency](#frame-rate-pacing-and-latency) (28)
@@ -64,6 +65,17 @@ from the Linux root, so a Proton and native run can use the same INI. Other driv
 | `pl` | `font_dir` | Setting | empty | `NXRT_PL_FONT_DIR` | `src/services/pl.cpp` | Folder searched first for `DejaVuSans.ttf` and the shared font dumps. Empty: the search goes on to `fonts\` next to the exe, then `assets\fonts\` under the working directory, then the exe's folder. |
 | `play` | `controls` | Setting | `controls.ini` | `NXRT_PLAY_CONTROLS` | `src/gfx/play/play.cpp` | Settings file of play mode (controls, sensitivity, display); written with the factory settings when missing. |
 | `prompts` | `dir` | Setting | empty | `NXRT_PROMPTS_DIR` | `src/gfx/play/prompts.cpp` | Folder searched first for `prompt_icons.pak`, the button icon pack. Empty: the search goes on to `prompts` beside the executable, then `assets/prompts` under the working directory, then the executable's folder. |
+
+## Achievements
+
+The rules file is supplied by the player. These settings are read at start.
+
+| Section | Key | Kind | Default | Environment variable | Read by | Meaning |
+|---|---|---|---|---|---|---|
+| `achievements` | `enable` | Setting | `0` | `NXRT_ACHIEVEMENTS_ENABLE` | `src/achievements/achievements.cpp` | `1` enables rule-driven reporting to RecompLauncher. |
+| `achievements` | `rules` | Setting | `achievements.json` | `NXRT_ACHIEVEMENTS_RULES` | `src/achievements/achievements.cpp` | A `crest-achievement-rules/1` JSON file, relative to the run folder unless absolute. If the file is missing or invalid, reporting stays off. |
+| `achievements` | `interval_ms` | Setting | `1000` | `NXRT_ACHIEVEMENTS_INTERVAL_MS` | `src/achievements/achievements.cpp` | Minimum time between rule checks, in milliseconds (at least 1). Checks happen on game presents. |
+| `achievements` | `settle_ms` | Setting | `10000` | `NXRT_ACHIEVEMENTS_SETTLE_MS` | `src/achievements/achievements.cpp` | For this many milliseconds after start or a save read, new matches are reported as already earned. `0` disables the window. |
 
 ## Mods and mod compatibility
 

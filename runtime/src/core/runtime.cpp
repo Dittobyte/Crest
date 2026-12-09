@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "nxrt/achievements.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_limit.h"
@@ -84,6 +85,7 @@ bool init(const InitOptions& opt) {
     }
     if (opt.memguard) memguard_start();
     if (opt.watchdog) watchdog_start();
+    if (ok) ach::init(opt.app_version ? opt.app_version : app_build());
     config_log_effective();
     runlog_start();             // run record for tests ([diag] run_events, event_ring, telemetry_s, ...; [dev] profile); a no-op when unset
     fault_watch_start();        // [diag] fault_watch: page faults split by address and code (pf_* hitch counters); off by default

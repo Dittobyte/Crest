@@ -17,6 +17,7 @@
 #if !defined(_WIN32)
 #include "nxrt/fault_guard.h"
 #endif
+#include "nxrt/achievements.h"
 #include "nxrt/game.h"
 #include "nxrt/log.h"
 #include "nxrt/write_watch.h"
@@ -219,6 +220,7 @@ bool poke_memory(const std::string& in_path, std::string* err) {
         }
         uint8_t probe[8];
         if (!ok || bytes.empty() || !detail::read_mem(p, probe, 1)) continue;
+        ach::test_tools_used();
         guarded_copy(p, bytes.data(), bytes.size());
     }
     return true;

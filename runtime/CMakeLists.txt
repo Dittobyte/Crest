@@ -103,6 +103,7 @@ set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/diag/config.cpp" PR
 target_sources(nxrt PRIVATE "${NXRT_CONFIG_KEYS}")
 target_include_directories(nxrt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 include(cmake/media_deps.cmake)   # libvpx for the Switch 2 video decoders (optional)
+include(cmake/rl_achievements.cmake)
 
 if(NXRT_BUILD_TESTS)
     enable_testing()
