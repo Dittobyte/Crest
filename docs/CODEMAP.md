@@ -238,7 +238,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `cpu_info.cpp` (362) The host processor: what it is and how busy the game keeps it (nxrt/cpu_info.h).
 - `crash.cpp` (803) Crash handler (declared in nxrt/diag.h): an unhandled-exception filter that writes the "HOST EXCEPTION" report, plus a vectored handler that catches stack overflow on a fresh he...
 - `fault_watch.cpp` (237) [diag] fault_watch: where the process' page faults land and which code takes them (declared in nxrt/gauge.h).
-- `fn_record.cpp` (288) Call recorder for the lifter's whole-function tests (recomp/oracle/fncheck, [diag] fn_record;
+- `fn_record.cpp` (333) Call recorder for the lifter's whole-function tests (recomp/oracle/fncheck, [diag] fn_record;
 - `ftrace.cpp` (300) Frame trace recorder (include/nxrt/ftrace.h).
 - `gauge.cpp` (1052) Gauges and the soak sampler (declared in nxrt/gauge.h).
 - `gpu_diag.cpp` (271) GPU failure diagnostics (declared in nxrt/diag.h), from metrist38's fefw-recomp #100: - the first unexpected Vulkan result, and apart from it the first VK_ERROR_DEVICE_LOST, so ...
@@ -285,7 +285,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `submit_timeline.h` (44) [prof] submit_timeline (measurement only, off by default): a per-submission timeline of a window of presents, written to a CSV file, to find where the GPU is idle at 4K (between...
 - `vblank_lock.cpp` (276) [latency] vblank_lock: see include/nxrt/vblank_lock.h.
 - `video_alloc_stats.h` (157) What the video memory allocator (VMA) holds against what it has handed out.
-- `vk_device.cpp` (2082) Vulkan device layer (declarations in include/nxrt/gfx.h): instance + validation, GPU choice, logical device, VMA, image-format checks, buffers, one-shot submits.
+- `vk_device.cpp` (2095) Vulkan device layer (declarations in include/nxrt/gfx.h): instance + validation, GPU choice, logical device, VMA, image-format checks, buffers, one-shot submits.
 - `vk_gauges.h` (47) Live-object gauges of the Vulkan layer (leak monitor, see nxrt/gauge.h).
 - `vk_layer_filter.cpp` (295) Overwolf installs Vulkan layers (VK_LAYER_OW_*, ow-graphics-vulkan.dll, ow-graphics-hook64.dll) in the registry.
 - `vk_layer_filter.h` (24) Process-local exclusion of Overwolf's Vulkan layers (see vk_layer_filter.cpp).
