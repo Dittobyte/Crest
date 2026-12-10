@@ -24,6 +24,7 @@ set(NXRT_LINUX_EXCLUDES
     "src/services/audio_xaudio2.cpp"        # XAudio2 sink; Linux: the SDL3 sink (L7)
     "tests/test_svc_xaudio2.cpp"             # tests the Windows XAudio2 implementation directly
     "src/services/audio_devices.cpp"        # WASAPI device list; Linux: SDL3 (L7)
+    "src/services/audio_spatial.cpp"        # Windows spatial audio (ISpatialAudioClient); [audio] spatial is Windows-only
     "src/gfx/extras/win_display.cpp"         # DXGI display query; Linux: SDL3 window HDR properties
     # until a step brings it back
     "src/mem/unmapped.cpp"                  # needs an x86-64 CONTEXT with write-back and single step (L3: stays out, unmapped_access = crash)

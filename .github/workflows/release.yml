@@ -39,8 +39,6 @@ concurrency:
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
-  RYUBING_GIT: https://git.ryujinx.app/ryubing/ryujinx.git
-  RYUBING_COMMIT: a82350bb774f70fcbd41c9987bf67a3775409963   # keep with make-release-linux.sh and launcher/src-tauri/src/setup.rs
   VULKAN_SDK_VERSION: 1.4.363.1                               # Set up's lighting shader step ships its spirv-cross and glslang
 
 jobs:
@@ -156,12 +154,10 @@ jobs:
         shell: pwsh
         run: pwsh -File game-build/scripts/build_fefw.ps1 -Target fefw_rt -BuildDir build/rtdll -CMakeArgs "-DFEFW_RT_DLL=ON -DNXRT_DAV1D_ASM=ON" -Jobs 4
 
-      - name: Ryujinx sources for the shader translator
+      # The shader checker the package's lighting step uses (make-release.ps1 picks it up from the same build folder)
+      - name: nxrt_shader_verify
         shell: pwsh
-        run: |
-          git clone -q --filter=blob:none --no-checkout $env:RYUBING_GIT work\refs\ryubing
-          git -C work\refs\ryubing checkout -q $env:RYUBING_COMMIT
-          pwsh -File tools\shaders\scripts\setup_ryujinx.ps1 -Ryubing work\refs\ryubing
+        run: pwsh -File game-build/scripts/build_fefw.ps1 -Target nxrt_shader_verify -BuildDir build/rtdll -CMakeArgs "-DFEFW_RT_DLL=ON -DNXRT_DAV1D_ASM=ON" -Jobs 4
 
       - name: Package (launcher, translator, toolchain, checks)
         shell: pwsh

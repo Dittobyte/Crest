@@ -10,7 +10,7 @@
 //!            plus the installed mods' exefs/*.sites (lift_sites_file); not done while a mod has a site the build lacks
 //!   textures tools/textures/third_party: astc-encoder and bc7enc sources for the ASTC to BC7 transcoder (fetch_third_party.ps1)
 //!   exe      game-build/fefw/build/release/Crest.exe (game-build/scripts/build_fefw.ps1)
-//!   harness  the shader translator (tools/shaders: Ryujinx sources staged, dotnet build)
+//!   harness  the shader translator (tools/shaders: our translator, derived from Ryujinx's; dotnet build)
 //!   shaders  work/shaders/spirv: shaders found in the romfs and main, translated to SPIR-V
 //!   ini      Crest.ini in the run folder (settings.rs)
 //! Pause kills the running step's process tree; the build tools keep finished work (ninja, the harness's results.tsv).
@@ -65,7 +65,7 @@ pub struct Paths {
 }
 
 impl Paths {
-    fn in_game(&self, rel: &[&str]) -> PathBuf {
+    pub fn in_game(&self, rel: &[&str]) -> PathBuf {
         rel.iter().fold(self.game_dir.clone(), |p, r| p.join(r))
     }
     pub fn python(&self) -> PathBuf {
@@ -379,6 +379,12 @@ struct CheckKey {
 /// The last check's inputs, its answer and its reason (fefw_build.py prints `{"current": .., "reason": ..}`).
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool, String)>> = Mutex::new(None);
 
+/// Drops the remembered build check. An update installed from inside the launcher (update.rs) changes the tools while it runs, and
+/// the key above does not see that: without this, Play would start the old Crest.exe against the new fefw_rt.dll.
+pub fn forget_build_check() {
+    *BUILD_CHECK.lock().unwrap() = None;
+}
+
 fn package_build_ok(p: &Paths) -> bool {
     package_build_check(p).0
 }
@@ -391,7 +397,7 @@ pub fn package_build_reason(p: &Paths) -> String {
 
 fn package_build_check(p: &Paths) -> (bool, String) {
     let Some(tools) = &p.package else { return (false, String::new()) };
-    let done = p.in_game(&["build", if p.native { "done-linux.json" } else { "done.json" }]);
+    let done = done_record(p);
     let exe = p.exe();
     let (Ok(dm), true) = (fs::metadata(&done), exe.is_file()) else {
         let name = crate::host::game_exe_name(p.native);
@@ -428,6 +434,55 @@ fn package_build_check(p: &Paths) -> (bool, String) {
     };
     *BUILD_CHECK.lock().unwrap() = Some((key, ok, why.clone()));
     (ok, why)
+}
+
+/// The finished build record of the player's target: build/done.json for Crest.exe, build/done-linux.json for the native game.
+fn done_record(p: &Paths) -> PathBuf {
+    p.in_game(&["build", if p.native { "done-linux.json" } else { "done.json" }])
+}
+
+/// Why the package build is not current ("" when it is): the same first two reasons as fefw_build.py check(), else the last check's.
+fn build_reason(p: &Paths) -> String {
+    let name = crate::host::game_exe_name(p.native);
+    if !p.exe().is_file() {
+        return format!("{name} is not built yet");
+    }
+    if !done_record(p).is_file() {
+        return format!("{name} has no finished build record");
+    }
+    BUILD_CHECK.lock().unwrap().as_ref().filter(|(_, ok, _)| !ok).map(|(_, _, r)| r.clone()).unwrap_or_default()
+}
+
+/// After a Set up that a Rebuild started (forget_build) ends without a new build record, or when the launcher starts after one was
+/// closed: the old record goes back, so a working Crest.exe is playable again (fefw_build.py links to a temporary file
+/// first, so a build that stopped leaves the old exe as it was). A new record makes the old one go.
+pub fn settle_rebuild(p: &Paths) {
+    let done = done_record(p);
+    let prev = done.with_extension("json.prev");
+    if !prev.is_file() {
+        return;
+    }
+    if done.is_file() {
+        let _ = fs::remove_file(&prev);
+    } else if fs::rename(&prev, &done).is_ok() {
+        forget_build_check();
+    }
+}
+
+/// The Setup page's "Rebuild the game code": moves build/done.json aside, so the next Set up lifts and links Crest.exe again
+/// (objects in build/objcache whose inputs did not change are reused, a damaged one is compiled again: fefw_build.py). For a
+/// game file removed by an antivirus or damaged, and for a player who wants a fresh build. Release package only.
+pub fn forget_build(p: &Paths) -> Result<(), String> {
+    if p.package.is_none() {
+        return Err("Rebuild is for the release package. In a checkout, delete the build folder or run the build again.".into());
+    }
+    let done = done_record(p);
+    if done.is_file() {
+        let prev = done.with_extension("json.prev");
+        fs::rename(&done, &prev).map_err(|e| format!("cannot move {} aside: {e}", done.display()))?;
+    }
+    forget_build_check();
+    Ok(())
 }
 
 /// The release package's Python: tools/python/python.exe (the embeddable package) on Windows. On Linux tools/python/bin/python3
@@ -630,7 +685,13 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
             id: if *id == "exe" && p.native { "native_exe".into() } else { id.to_string() },
             title: if *id == "exe" && p.native { "Build Crest".into() } else { title.to_string() },
             state: if running == Some(*id) { "running".into() } else if done(id) { "done".into() } else { "todo".into() },
-            detail: if *id == "lift" && p.package.is_none() { missing_sites_detail(p) } else { String::new() },
+            detail: if *id == "lift" && p.package.is_none() {
+                missing_sites_detail(p)
+            } else if *id == "build" && p.package.is_some() && !done(id) {
+                build_reason(p)
+            } else {
+                String::new()
+            },
         })
         .collect()
 }
@@ -671,19 +732,29 @@ pub(crate) fn host_env(cmd: &mut Command) {
 
 /// What host_env changes in `vars` (an environment with an AppImage's APPDIR in it): (name, new value), None removes it.
 pub(crate) fn appimage_fixes(vars: &[(String, String)]) -> Vec<(String, Option<String>)> {
-    // only an AppImage's AppRun: on Windows (';' lists) or with an APPDIR some other program set, nothing is touched
-    if !cfg!(target_os = "linux") || !vars.iter().any(|(k, v)| k == "APPIMAGE" && !v.is_empty()) {
+    // only an AppImage's AppRun: on Windows (';' lists) or with an APPDIR some other program set, nothing is touched. RecompLauncher
+    // starts an AppImage's AppRun unpacked, without APPIMAGE (it sets RECOMPLAUNCHER=1): its APPDIR is the game's folder, and the
+    // AppRun's library and Python paths into it are dropped the same way
+    let has = |name: &str, f: &dyn Fn(&str) -> bool| vars.iter().any(|(k, v)| k == name && f(v));
+    let mounted = has("APPIMAGE", &|v| !v.is_empty());
+    let unpacked = !mounted && has("RECOMPLAUNCHER", &|v| v.trim() == "1");
+    if !cfg!(target_os = "linux") || !(mounted || unpacked) {
         return vec![];
     }
     let Some(appdir) = vars.iter().find(|(k, _)| k == "APPDIR").map(|(_, d)| d.trim_end_matches('/').to_string()).filter(|d| d.len() > 1) else {
         return vec![];
     };
+    // unpacked, APPDIR is the game's folder, which RecompLauncher's own variables (RECOMPLAUNCHER_DATA, the setup step's TMPDIR, TEMP
+    // and TMP) and the player's launch options also point into: only the AppRun's entries go, by whole path, and those stay
+    let mine = |p: &str| if unpacked { p == appdir || p.starts_with(&format!("{appdir}/")) } else { p.contains(&appdir) };
     let mut out = vec![];
     for (k, v) in vars {
         if matches!(k.as_str(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "PYTHONHOME" | "PYTHONPATH" | "PYTHONDONTWRITEBYTECODE" | "PERLLIB") {
             out.push((k.clone(), None));
-        } else if v.contains(&appdir) {
-            let kept: Vec<&str> = v.split(':').filter(|p| !p.is_empty() && !p.contains(&appdir)).collect();
+        } else if unpacked && (k.starts_with("RECOMPLAUNCHER") || matches!(k.as_str(), "TMPDIR" | "TEMP" | "TMP")) {
+            continue;
+        } else if v.split(':').any(&mine) {
+            let kept: Vec<&str> = v.split(':').filter(|p| !p.is_empty() && !mine(p)).collect();
             out.push((k.clone(), (!kept.is_empty()).then(|| kept.join(":"))));
         }
     }
@@ -701,8 +772,11 @@ pub(crate) fn quiet(cmd: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // its own process group, so kill_tree ends everything it starts (the lifter's workers, the compilers)
-        cmd.process_group(0);
+        // its own process group, so kill_tree ends everything it starts (the lifter's workers, the compilers). Not under RecompLauncher
+        // (`--prepare`, nothing here cancels): its Cancel ends the setup step's process group, which then takes these along
+        if !std::env::var("RECOMPLAUNCHER").is_ok_and(|v| v.trim() == "1") {
+            cmd.process_group(0);
+        }
     }
 }
 
@@ -911,7 +985,7 @@ pub fn check_tools(package: bool, native: bool) -> Vec<Tool> {
         ("Ninja", find_tool(&["ninja.exe"], &[local_appdata(r"Microsoft\WinGet\Links\ninja.exe")]), "winget install Ninja-build.Ninja"),
         ("uv (Python)", find_tool(&["uv.exe"], &[local_appdata(r"Microsoft\WinGet\Links\uv.exe")]), "winget install astral-sh.uv"),
         (".NET SDK", find_tool(&["dotnet.exe"], &[pf(r"dotnet\dotnet.exe")]), ".NET 10 SDK (winget install Microsoft.DotNet.SDK.10)."),
-        ("Git", find_tool(&["git.exe"], &[pf(r"Git\cmd\git.exe")]), "winget install Git.Git (fetches the shader translator's sources)."),
+        ("Git", find_tool(&["git.exe"], &[pf(r"Git\cmd\git.exe")]), "winget install Git.Git (fetches the texture transcoder's sources)."),
     ];
     items
         .into_iter()
@@ -938,12 +1012,6 @@ fn clang_major(exe: &Path) -> Option<u32> {
     let rest = &text[text.find("clang version ")? + "clang version ".len()..];
     rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
-
-/// The Ryujinx source tree the shader translator is built from (MIT). `RYUBING_DIR`, else `<repo>/work/refs/ryubing`, cloned on
-/// first use from the project's public repository.
-const RYUBING_GIT: &str = "https://git.ryujinx.app/ryubing/ryujinx.git";
-/// The revision tools/shaders' patches were made against (tools/shaders/scripts/setup_ryujinx.ps1).
-const RYUBING_COMMIT: &str = "a82350bb774f70fcbd41c9987bf67a3775409963";
 
 fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result<bool, String> {
     let game = &p.game_dir;
@@ -1140,28 +1208,7 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
         }
     }
     if !p.harness().is_file() || !shaders_ok(p) {
-        let staged = repo.join("tools").join("shaders").join("third_party").join("ryubing");
-        if !staged.is_dir() {
-            let src = std::env::var("RYUBING_DIR").map(PathBuf::from).unwrap_or_else(|_| repo.join("work").join("refs").join("ryubing"));
-            if !src.is_dir() {
-                let git = find_tool(&["git.exe"], &[]).ok_or("Git was not found; it is needed once to fetch the shader translator's sources.")?;
-                let mut c = Command::new(&git);
-                c.args(["clone", "--filter=blob:none", "--no-checkout", RYUBING_GIT]).arg(&src);
-                if !r.run("harness", "Fetching the Ryujinx shader translator sources (MIT)", c, repo)? {
-                    return Ok(false);
-                }
-                let mut c = Command::new(&git);
-                c.arg("-C").arg(&src).args(["checkout", RYUBING_COMMIT]);
-                if !r.run("harness", "Checking out the translator's tested revision", c, repo)? {
-                    return Ok(false);
-                }
-            }
-            let mut c = Command::new(powershell());
-            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools\\shaders\\scripts\\setup_ryujinx.ps1", "-Ryubing"]).arg(&src);
-            if !r.run("harness", "Staging the translator sources", c, repo)? {
-                return Ok(false);
-            }
-        }
+        // The translator's sources are in the repo (tools/shaders/translate/NxShaderTranslator.csproj, derived from Ryubing's, MIT).
         let mut c = Command::new("dotnet");
         c.args(["build", "tools\\shaders\\harness\\SpirvHarness.csproj", "-c", "Release"]);
         if !r.run("harness", "Building the shader translator", c, repo)? {
@@ -1256,6 +1303,9 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
             Progress { state: "error".into(), message: e, ..Default::default() }
         }
     };
+    if p.package.is_some() {
+        settle_rebuild(p);
+    }
     *shared.progress.lock().unwrap() = end.clone();
     end
 }
