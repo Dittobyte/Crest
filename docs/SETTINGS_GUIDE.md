@@ -69,6 +69,7 @@ relative to the run folder. Crest accepts `crest-achievement-rules/2` and `/1`, 
 [achievements]
 enable = 1
 messages = 1
+sound = 1
 share = 1
 service =
 interval_ms = 1000
@@ -77,6 +78,12 @@ settle_ms = 10000
 
 Set `enable = 0` to turn achievements off or `messages = 0` to hide unlock and save progress notices. Crest groups new unlocks
 during the `settle_ms` window after startup or a save read. Titles use the configured UI language when the rules include it.
+
+Rules in `crest-achievement-rules/2` may include an optional top-level `"sound": { "romfs": "/Sound/test.opus", "gain": 0.8 }`.
+Use an absolute, case-sensitive path within RomFS and a Nintendo Opus file (48 kHz mono or stereo, up to 30 seconds).
+`gain` is optional and accepts values from 0 to 2, with a default of 1. The synthesized chime plays if the rules name no sound,
+the sound is unavailable, or libopus is absent. If the background load fails, the first notice triggers one retry for later
+notices. Set `sound = 0` for silent messages.
 
 `service` is empty by default, which makes no service requests. When set to an HTTPS base URL, Crest downloads matching rules in
 the background and caches them for the next start. A session without rules can use a successful download immediately. Native Linux

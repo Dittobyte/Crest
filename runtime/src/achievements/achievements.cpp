@@ -19,7 +19,9 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/services.h"
 #include "nxrt/services_api.h"
+#include "../media/nx_opus_file.h"
 #include "chime.h"
 #include "sharing.h"
 
@@ -146,6 +148,67 @@ private:
     std::jthread thread_;   // joins before the objects the worker uses are destroyed
 };
 
+class UnlockSound {
+public:
+    UnlockSound(std::string path, float gain)
+        : thread_([this, path = std::move(path), gain](std::stop_token stop) { load(stop, path, gain); }) {}
+
+    bool play() {
+        std::unique_lock lock(mu_);
+        if (samples_.empty()) {
+            first_notice_ = true;
+            lock.unlock();
+            wake_.notify_one();
+            return false;
+        }
+        audio::play_ui_sound(samples_, channels_);
+        return true;
+    }
+
+private:
+    bool read(const std::string& path, float gain, std::string& error) {
+        std::vector<uint8_t> file;
+        std::vector<float> samples;
+        uint32_t channels = 0;
+        try {
+            if (!services::read_romfs_file(path, file, media::kNxOpusFileLimit)) {
+                error = "RomFS file missing, unreadable, or larger than 8 MiB";
+                return false;
+            }
+            if (!media::decode_nx_opus(file, samples, channels, error)) return false;
+        } catch (const std::exception&) {
+            error = "could not read or decode the RomFS file";
+            return false;
+        }
+        for (auto& sample : samples) sample *= gain;
+        const double seconds = samples.size() / (48000.0 * channels);
+        {
+            std::lock_guard lock(mu_);
+            samples_ = std::move(samples);
+            channels_ = channels;
+        }
+        NXLOG_I("achievements", "unlock sound from RomFS (%.1f s, %u ch)", seconds, channels);
+        return true;
+    }
+
+    void load(std::stop_token stop, const std::string& path, float gain) {
+        std::string error;
+        if (stop.stop_requested() || read(path, gain, error)) return;
+        std::unique_lock lock(mu_);
+        wake_.wait(lock, stop, [&] { return first_notice_; });
+        lock.unlock();
+        if (!stop.stop_requested() && !read(path, gain, error))
+            NXLOG_W("achievements", "unlock sound unavailable (%s), using the chime", error.c_str());
+    }
+
+    std::mutex mu_;
+    std::condition_variable_any wake_;
+    bool first_notice_ = false;
+    std::vector<float> samples_;
+    uint32_t channels_ = 0;
+    std::jthread thread_;   // stops and joins before the cached sound is destroyed
+};
+
 struct Session {
     fs::path folder;
     Progress progress;
@@ -153,6 +216,8 @@ struct Session {
     uint64_t interval, settle;
     bool messages, share, sound;
     std::vector<float> chime;   // made once at start when [achievements] sound is on
+    std::unique_ptr<UnlockSound> unlock_sound;
+    bool sound_started = false;
     bool cache_source = false;
     bool rl_enabled = has_env("RL_SESSION") || has_env("RL_ACH_TEST");
     bool rl_casual = false, rl_cache_source = false;
@@ -207,6 +272,19 @@ struct Session {
         rules = std::move(loaded);
     }
 
+    void start_unlock_sound() {
+        if (chime.empty() || !rules || rules->sound_path().empty() || std::exchange(sound_started, true)) return;
+#if NXRT_HAVE_LIBOPUS
+        try {
+            unlock_sound = std::make_unique<UnlockSound>(rules->sound_path(), rules->sound_gain());
+        } catch (const std::exception&) {
+            NXLOG_W("achievements", "could not start the RomFS unlock sound worker, using the chime");
+        }
+#else
+        NXLOG_W("achievements", "unlock sound unavailable (built without libopus), using the chime");
+#endif
+    }
+
     void start_rl(std::unique_ptr<Rules> loaded) {
         // Events-only integration with elripalda's Recomp Achievements SDK (see third_party/rl_achievements/VERSION).
         rl_ach_set_info(loaded->game_id(), version.c_str());
@@ -229,7 +307,11 @@ struct Session {
     void main_loaded(const std::string& build_id) {
         build = build_id;
         // A cache from another executable must never be used to sample this one's memory.
-        if (cache_source && rules && !rules->build().empty() && rules->build() != build) rules.reset();
+        if (cache_source && rules && !rules->build().empty() && rules->build() != build) {
+            rules.reset();
+            unlock_sound.reset();
+            sound_started = false;
+        }
         if (rl_cache_source && rl_rules && !rl_rules->build().empty() && rl_rules->build() != build) {
             rl_rules.reset();
             rl_ach_shutdown();
@@ -283,6 +365,8 @@ struct Session {
                 start_local(std::move(downloaded.rules));
             }
         }
+        // Reading can build and cache the RomFS image, so wait for the game's first frame and its final paths and mods.
+        start_unlock_sound();
         if (rl_rules) {
             rl_ach_frame();
             if (!rl_casual && g_test_tools.load(std::memory_order_relaxed)) {
@@ -372,7 +456,7 @@ struct Session {
             }
         } else if (!notices.empty() && notices.front() == text && !notice_at) {
             notice_at = now;
-            if (!chime.empty()) audio::play_ui_sound(chime);   // the chime starts with the message
+            if (!chime.empty() && (!unlock_sound || !unlock_sound->play())) audio::play_ui_sound(chime, 1);
         }
     }
 };

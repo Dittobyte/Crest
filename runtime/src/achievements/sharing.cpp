@@ -156,11 +156,12 @@ DownloadedRules Sharing::fetch() {
     std::string error;
     std::vector<std::string> warnings;
     auto parsed = Rules::parse(response.body, error, warnings);
-    if (!parsed || !parsed->size() || !warnings.empty() || parsed->build() != build_ ||
+    if (!parsed || !parsed->size() || parsed->dropped_rules() || parsed->build() != build_ ||
         std::string_view(parsed->game_id()) != "crest") {
         warn(Rules, "achievement rule download rejected");
         return {};
     }
+    for (const auto& warning : warnings) NXLOG_W("ach", "%s", warning.c_str());
     if (!write_atomic(folder_ / "achievements.json", response.body))
         warn(Cache, "could not write the achievement rule cache");
     return {std::move(parsed), std::move(response.body)};

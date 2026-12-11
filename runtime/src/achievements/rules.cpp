@@ -302,9 +302,28 @@ bool json_has_nul(std::string_view text) {
     return false;
 }
 
+namespace {
+
+bool valid_sound_path(std::string_view path) {
+    if (!path.starts_with('/') || std::ranges::any_of(path, [](unsigned char c) { return c < 32 || c == 127 || c == '\\'; }))
+        return false;
+    for (;;) {
+        path.remove_prefix(1);
+        const auto slash = path.find('/');
+        const auto name = path.substr(0, slash);
+        if (name.empty() || name == "." || name == "..") return false;
+        if (slash == path.npos) return true;
+        path.remove_prefix(slash);
+    }
+}
+
+}  // namespace
+
 struct Rules::Impl {
     std::string game_id = "crest";
-    std::string build, list;
+    std::string build, list, sound_path;
+    float sound_gain = 1.0f;
+    bool dropped_rules = false;
     Registry reg;
     std::vector<Field> fields;
     std::vector<Rule> rules;
@@ -432,6 +451,17 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
     }
     if (build && lower_hex(build, 40)) p.build = build;
     if (list && lower_hex(list, 12)) p.list = list;
+    if (const Json sound = v2 ? member(root.get(), "sound") : nullptr) {
+        const char* path = string(member(sound, "romfs"));
+        const Json gain = member(sound, "gain");
+        const double level = gain ? cJSON_GetNumberValue(gain) : 1.0;
+        if (cJSON_IsObject(sound) && path && valid_sound_path(path) && level >= 0.0 && level <= 2.0) {
+            p.sound_path = path;
+            p.sound_gain = static_cast<float>(level);
+        } else {
+            warnings.emplace_back("ignored sound: expected an absolute RomFS file path and optional gain in [0, 2]");
+        }
+    }
     std::unordered_map<std::string, size_t> field_indices;
     for (Json f = fields->child; f; f = f->next) {
         Field item;
@@ -472,13 +502,17 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
         p.remember_vars(rule.expr);
         p.rules.push_back(std::move(rule));
     }
+    p.dropped_rules = p.rules.size() != index;
     return result;
 }
 
 size_t Rules::size() const { return impl_->rules.size(); }
+bool Rules::dropped_rules() const { return impl_->dropped_rules; }
 const char* Rules::game_id() const { return impl_->game_id.c_str(); }
 const std::string& Rules::build() const { return impl_->build; }
 const std::string& Rules::list_version() const { return impl_->list; }
+const std::string& Rules::sound_path() const { return impl_->sound_path; }
+float Rules::sound_gain() const { return impl_->sound_gain; }
 const std::string& Rules::title(const char* id, const std::string& language) const {
     const auto& rule = impl_->rules[impl_->by_id.at(id)];
     const auto translated = rule.titles.find(language);

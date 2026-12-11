@@ -27,14 +27,17 @@ struct Reader {
 class Rules {
 public:
     using Report = void (*)(const char* id, const char* event, bool earlier, void* user);
-    // A bad document returns nullptr and an error. Bad entries in its rules array are dropped and listed in warnings.
+    // A bad document returns nullptr and an error. Bad rules or sound metadata are dropped and listed in warnings.
     static std::unique_ptr<Rules> parse(const std::string& json, std::string& error, std::vector<std::string>& warnings);
     ~Rules();
 
     size_t size() const;
+    bool dropped_rules() const;
     const char* game_id() const;
     const std::string& build() const;
     const std::string& list_version() const;
+    const std::string& sound_path() const;
+    float sound_gain() const;
     const std::string& title(const char* id, const std::string& language) const;
     void start(uint64_t now_ms, uint64_t interval_ms, uint64_t settle_ms);
     void save_loaded(uint64_t now_ms);

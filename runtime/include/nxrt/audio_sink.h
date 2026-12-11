@@ -84,11 +84,11 @@ std::shared_ptr<AudioSink> make_paced_sink(double skew_ppm = 0.0);
 // src/services/audio_wav.cpp.
 std::shared_ptr<AudioSink> make_wav_tee(std::shared_ptr<AudioSink> inner, const std::string& path);
 
-// Short runtime sounds mixed into the game's output (src/services/audio_ui.cpp): sink() wraps the host sink in make_ui_mix, and
-// play_ui_sound queues a mono 48 kHz sound (-1..1) that write() adds to the front left and right channels of the next frames (a new
-// sound replaces one still playing). It plays only while the game writes audio, at the master volume.
+// Short runtime sounds mixed into the game's output (src/services/audio_ui.cpp). play_ui_sound queues interleaved mono or stereo
+// float PCM at 48 kHz for the front pair (mono goes to both sides). A new sound replaces one still playing. The game ramps to duck_level
+// over 80 ms and back up over 500 ms after playback (1.0 disables ducking). Both play at the master volume as the game writes audio.
 std::shared_ptr<AudioSink> make_ui_mix(std::shared_ptr<AudioSink> inner);
-void play_ui_sound(std::vector<float> mono_48k);
+void play_ui_sound(std::vector<float> interleaved_48k, uint32_t channels, float duck_level = 0.35f);
 
 // Writes 16-bit PCM WAV files. Stereo is WAVE_FORMAT_PCM; 6 channels is WAVE_FORMAT_EXTENSIBLE with channel mask 0x3F.
 // The header sizes are kept valid while the file is open, so a process that dies without close() still leaves a readable file.

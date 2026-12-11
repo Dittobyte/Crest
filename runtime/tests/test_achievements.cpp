@@ -2,18 +2,28 @@
 #include "test_framework.h"
 #include "test_platform.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <span>
 #include <thread>
 #include <utility>
 
+#if NXRT_HAVE_LIBOPUS
+#include <opus.h>
+#endif
+
 #include "nxrt/achievements.h"
 #include "nxrt/config.h"
+#include "nxrt/log.h"
 #include "nxrt/services.h"
 #include "../src/achievements/chime.h"
 #include "../src/achievements/sharing.h"
+#include "../src/media/nx_opus_file.h"
 #include "nxrt/audio_sink.h"
 
 NXTEST_GROUP(achievements)
@@ -302,6 +312,10 @@ std::string v2(std::string_view entries, std::string_view build = kBuild) {
     return text;
 }
 
+std::string with_sound(std::string text, std::string_view sound) {
+    return text.insert(1, std::string(R"("sound":)") + std::string(sound) + ",");
+}
+
 struct Scratch {
     fs::path run = fs::absolute("ach-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::path folder = run / "achievements";
@@ -375,6 +389,44 @@ NXTEST(v2_metadata_and_v1_title_fallback) {
     r = Rules::parse(json(kStarter), error, warnings);
     REQUIRE(r && warnings.empty());
     CHECK_EQ(r->title("starter", "de"), "starter");
+}
+
+NXTEST(rules_sound_metadata) {
+    std::string error;
+    std::vector<std::string> warnings;
+    const auto parse_sound = [&](std::string_view sound) {
+        return Rules::parse(with_sound(v2(kStarter), sound), error, warnings);
+    };
+    auto rules = Rules::parse(v2(kStarter), error, warnings);
+    REQUIRE(rules && error.empty() && warnings.empty());
+    CHECK(rules->sound_path().empty());
+    CHECK_EQ(rules->sound_gain(), 1.0f);
+
+    rules = parse_sound(R"({"romfs":"/Sound/test.opus","gain":0.8})");
+    REQUIRE(rules && error.empty() && warnings.empty());
+    CHECK_EQ(rules->sound_path(), "/Sound/test.opus");
+    CHECK_EQ(rules->sound_gain(), 0.8f);
+    rules = parse_sound(R"({"romfs":"/Sound/test.opus"})");
+    REQUIRE(rules && warnings.empty());
+    CHECK_EQ(rules->sound_gain(), 1.0f);
+    for (const char* gain : {"0", "2"}) {
+        rules = parse_sound(std::string(R"({"romfs":"/Sound/test.opus","gain":)") + gain + "}");
+        REQUIRE(rules && warnings.empty());
+        CHECK_EQ(rules->sound_gain(), gain[0] - '0');
+    }
+
+    for (const char* sound : {"null", "[]", "{}", R"({"romfs":3})", R"({"romfs":""})", R"({"romfs":"/"})",
+                              R"({"romfs":"Sound/test.opus"})", R"({"romfs":"/Sound/../test.opus"})",
+                              R"({"romfs":"/Sound/test.opus","gain":"0.8"})",
+                              R"({"romfs":"/Sound/test.opus","gain":-0.1})", R"({"romfs":"/Sound/test.opus","gain":2.1})",
+                              R"({"romfs":"/Sound/test.opus","gain":1e999})"}) {
+        rules = parse_sound(sound);
+        REQUIRE(rules && error.empty());
+        CHECK_EQ(rules->size(), 1u);
+        CHECK(rules->sound_path().empty());
+        CHECK_EQ(warnings.size(), 1u);
+    }
+    CHECK(!parse_sound(R"({"romfs":"/Sound/test.opus\u0000more"})"));   // an escaped NUL anywhere still rejects the document
 }
 
 NXTEST(earned_append_reload_account_switch_and_persistent_meta) {
@@ -474,11 +526,23 @@ NXTEST(service_fetch_cache_and_refuses_mismatched_build) {
     CHECK(!service.fetch().rules);
     CHECK(read_file(cache, kRulesFileLimit) == old);
 
-    http.get = {200, v2(kStarter)};
-    REQUIRE(service.fetch().rules);
+    http.get = {200, with_sound(v2(kStarter), R"({"romfs":"/Sound/test.opus"})")};
+    auto downloaded = service.fetch();
+    REQUIRE(downloaded.rules);
+    CHECK_EQ(downloaded.rules->sound_path(), "/Sound/test.opus");
     CHECK(read_file(cache, kRulesFileLimit) == http.get.body);
     CHECK_EQ(http.urls.back(), std::string(kService) + "/api/rules?build=" + kBuild);
     CHECK(std::distance(fs::directory_iterator(disk.folder), fs::directory_iterator{}) == 1);
+
+    http.get = {200, with_sound(v2(kStarter), R"({"romfs":"test.opus"})")};
+    downloaded = service.fetch();
+    REQUIRE(downloaded.rules);
+    CHECK(downloaded.rules->sound_path().empty());
+    CHECK(read_file(cache, kRulesFileLimit) == http.get.body);
+    const auto accepted = http.get.body;
+    http.get = {200, v2(std::string(kStarter) + R"(,{"id":"invalid"})")};
+    CHECK(!service.fetch().rules);
+    CHECK(read_file(cache, kRulesFileLimit) == accepted);
 
     auto legacy = json(kStarter);
     legacy.insert(1, R"("build":")" + std::string(kBuild) + "\",");
@@ -641,7 +705,7 @@ namespace {
 // Keeps what the mixer forwards.
 class CaptureSink final : public nxrt::audio::AudioSink {
 public:
-    bool open(uint32_t, uint32_t) override { return true; }
+    bool open(uint32_t, uint32_t ch) override { channels = ch; return true; }
     void close() override {}
     uint32_t write(const int16_t* pcm, uint32_t frames) override {
         last.assign(pcm, pcm + static_cast<size_t>(frames) * channels);
@@ -652,7 +716,162 @@ public:
     uint32_t channels = 2;
     std::vector<int16_t> last;
 };
+
+#if NXRT_HAVE_LIBOPUS
+constexpr int kOpusFrames = 960;
+constexpr size_t kOpusSkip = 120;
+
+void put_u32(std::vector<uint8_t>& file, size_t offset, uint32_t value, bool big_endian = false) {
+    for (unsigned byte = 0; byte < 4; ++byte)
+        file.at(offset + byte) = static_cast<uint8_t>(value >> (8 * (big_endian ? 3 - byte : byte)));
+}
+
+std::vector<uint8_t> encode_opus_tone(uint8_t channels) {
+    int status = OPUS_OK;
+    std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> encoder(
+        opus_encoder_create(48000, channels, OPUS_APPLICATION_AUDIO, &status), opus_encoder_destroy);
+    if (!encoder) return {};
+    std::vector<uint8_t> file(0x28);
+    put_u32(file, 0x00, 0x80000001);
+    put_u32(file, 0x04, 0x18);
+    file[9] = channels;
+    put_u32(file, 0x0c, 48000);
+    put_u32(file, 0x10, 0x20);
+    put_u32(file, 0x1c, kOpusSkip);
+    put_u32(file, 0x20, 0x80000004);
+    std::vector<float> pcm(kOpusFrames * channels);
+    std::array<uint8_t, 4000> packet;
+    for (int n = 0; n < 2; ++n) {
+        for (int frame = 0; frame < kOpusFrames; ++frame) {
+            for (uint8_t ch = 0; ch < channels; ++ch)
+                pcm[frame * channels + ch] = 0.25f * std::sin((ch + 1) * (n * kOpusFrames + frame) * 0.05f);
+        }
+        const int size = opus_encode_float(encoder.get(), pcm.data(), kOpusFrames, packet.data(), static_cast<int32_t>(packet.size()));
+        opus_uint32 range = 0;
+        if (size <= 0 || opus_encoder_ctl(encoder.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) return {};
+        const size_t offset = file.size();
+        file.resize(offset + 8);
+        put_u32(file, offset, size, true);
+        put_u32(file, offset + 4, range, true);
+        file.insert(file.end(), packet.begin(), packet.begin() + size);
+    }
+    put_u32(file, 0x24, static_cast<uint32_t>(file.size() - 0x28));
+    return file;
+}
+#endif
 }  // namespace
+
+#if NXRT_HAVE_LIBOPUS
+NXTEST(decode_nintendo_opus) {
+    std::string error;
+    std::vector<float> pcm, untrimmed;
+    uint32_t channels = 0;
+    for (const uint8_t input_channels : {1, 2}) {
+        auto file = encode_opus_tone(input_channels);
+        REQUIRE(!file.empty());
+        file[0x1e] = 1;   // padding next to the pre-skip
+        REQUIRE(nxrt::media::decode_nx_opus(file, pcm, channels, error));
+        CHECK(error.empty());
+        CHECK_EQ(channels, input_channels);
+        CHECK_EQ(pcm.size(), (2 * kOpusFrames - kOpusSkip) * channels);
+        CHECK(std::ranges::any_of(pcm, [](float s) { return std::abs(s) > 0.05f; }));
+        file[0x1c] = 0;
+        REQUIRE(nxrt::media::decode_nx_opus(file, untrimmed, channels, error));
+        CHECK_EQ(untrimmed.size(), 2u * kOpusFrames * channels);
+        CHECK(std::ranges::equal(pcm, std::span(untrimmed).subspan(kOpusSkip * channels)));
+    }
+}
+
+NXTEST(reject_malformed_nintendo_opus) {
+    const auto valid = encode_opus_tone(1);
+    REQUIRE(!valid.empty());
+    const auto reject = [](const std::vector<uint8_t>& file, std::string_view reason = {}) {
+        std::string error;
+        std::vector<float> pcm{1.0f};
+        uint32_t channels = 1;
+        CHECK(!nxrt::media::decode_nx_opus(file, pcm, channels, error));
+        CHECK(!error.empty());
+        CHECK(error.find(reason) != std::string::npos);
+        CHECK(pcm.empty());
+        CHECK_EQ(channels, 0u);
+    };
+    for (size_t size = 0; size < 0x28; ++size) reject({valid.begin(), valid.begin() + size});
+    reject({valid.begin(), valid.end() - 1});
+    for (size_t offset : {0x00, 0x04, 0x0c, 0x10, 0x20, 0x24, 0x28, 0x2c}) {
+        auto file = valid;
+        put_u32(file, offset, 0xffffffffu);
+        reject(file);
+    }
+    auto file = valid;
+    file[9] = 3;
+    reject(file);
+    file = valid;
+    put_u32(file, 0x1c, 0xffffu);
+    reject(file);
+    file = valid;
+    put_u32(file, 0x24, 7);
+    reject(file);
+    file = valid;
+    put_u32(file, 0x28, 1, true);
+    file[0x30] = 0xff;   // the TOC calls for a frame count byte which is missing
+    reject(file);
+    file = valid;
+    file.resize(0x28);
+    for (int packet = 0; packet < 1501; ++packet) {
+        const size_t offset = file.size();
+        file.resize(offset + 9);
+        file[offset + 3] = 1;
+        file[offset + 8] = 0xf8;   // 20 ms of Opus per packet
+    }
+    put_u32(file, 0x24, static_cast<uint32_t>(file.size() - 0x28));
+    reject(file, "30 seconds");
+    file.resize(nxrt::media::kNxOpusFileLimit + 1);
+    reject(file, "8 MiB");
+}
+
+NXTEST(notice_plays_cached_romfs_sound_with_gain) {
+    Scratch disk;
+    disk.new_run();
+    ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 0\n[fs]\nromfs = test-romfs\n");
+    const auto file = encode_opus_tone(2);
+    REQUIRE(!file.empty());
+    std::vector<float> decoded;
+    std::string error;
+    uint32_t channels = 0;
+    REQUIRE(nxrt::media::decode_nx_opus(file, decoded, channels, error));
+    const auto path = disk.run / "test-romfs/Sound/test.opus";
+    REQUIRE(write_atomic(path, std::string_view(reinterpret_cast<const char*>(file.data()), file.size())));
+    REQUIRE(write_atomic(disk.run / "test-rules.json", with_sound(v2(kStarter), R"({"romfs":"/Sound/test.opus","gain":0.5})")));
+
+    nxrt::services::reset_all();
+    std::atomic<bool> ready{false};
+    struct Cleanup {
+        ~Cleanup() {
+            nxrt::ach::shutdown();
+            nxrt::log_set_sink(nullptr, nullptr);
+            nxrt::services::reset_all();
+        }
+    } cleanup;
+    nxrt::log_set_sink([](nxrt::LogLevel level, const char* text, void* user) {
+        if (level == nxrt::LogLevel::Info && std::string_view(text).find("unlock sound from RomFS") != std::string_view::npos)
+            static_cast<std::atomic<bool>*>(user)->store(true);
+    }, &ready);
+    nxrt::ach::init(kVersion);
+    REQUIRE(pump_until([&] { return ready.load() && !overlay_notice().empty(); }, 2s));
+    REQUIRE(fs::remove(path));   // playback uses the decoded samples after the source goes away
+
+    auto capture = std::make_shared<CaptureSink>();
+    auto mix = nxrt::audio::make_ui_mix(capture);
+    REQUIRE(mix->open(48000, 2));
+    nxrt::ach::overlay_notice_drawn(nxrt::ach::overlay_notice());
+    std::vector<int16_t> silence(decoded.size() + 2 * 24000);
+    mix->write(silence.data(), static_cast<uint32_t>(silence.size() / 2));
+    CHECK(std::ranges::equal(decoded, std::span(capture->last).first(decoded.size()), [](float sample, int16_t actual) {
+        return std::lrint(sample * 0.5 * 32767.0) == actual;
+    }));
+    CHECK(std::ranges::all_of(std::span(capture->last).subspan(decoded.size()), [](int16_t sample) { return sample == 0; }));
+}
+#endif
 
 NXTEST(chime_and_ui_sound_mix) {
     const auto chime = nxrt::ach::make_chime();
@@ -663,10 +882,9 @@ NXTEST(chime_and_ui_sound_mix) {
 
     // 5.1 at 48 kHz: the sound goes into front left and right only, on top of the game's samples; the rest stays as written
     auto capture = std::make_shared<CaptureSink>();
-    capture->channels = 6;
     auto mix = nxrt::audio::make_ui_mix(capture);
     REQUIRE(mix->open(48000, 6));
-    nxrt::audio::play_ui_sound({0.f, 0.5f, -0.5f, 0.25f, 0.f});
+    nxrt::audio::play_ui_sound({0.f, 0.5f, -0.5f, 0.25f}, 1, 1.0f);
     std::vector<int16_t> pcm(6 * 4, 100);
     CHECK_EQ(mix->write(pcm.data(), 4), 4u);
     CHECK_EQ(capture->last[6 * 1 + 0], 100 + 16384);   // frame 1, front left: 100 + 0.5 * 32767
@@ -678,9 +896,52 @@ NXTEST(chime_and_ui_sound_mix) {
     CHECK_EQ(mix->write(pcm.data(), 4), 4u);
     CHECK_EQ(capture->last[6 * 1 + 0], 100);
     // saturation instead of wrap-around
-    nxrt::audio::play_ui_sound({1.f, 1.f, 1.f});
+    nxrt::audio::play_ui_sound({1.f, 1.f}, 1, 1.0f);
     std::vector<int16_t> loud(6 * 2, 30000);
     mix->write(loud.data(), 2);
     CHECK_EQ(capture->last[0], 32767);
+}
+
+NXTEST(stereo_ui_sound_ducks_game_audio) {
+    auto capture = std::make_shared<CaptureSink>();
+    auto mix = nxrt::audio::make_ui_mix(capture);
+    REQUIRE(mix->open(24000, 6));
+    constexpr uint32_t attack = 1920, release = 12000, length = 2400;
+    constexpr int16_t game = 10000, quiet = 3500;
+    constexpr int left = 8192, right = -4096;
+    std::vector<float> stereo(length * 2 * 2);
+    for (size_t i = 0; i < stereo.size(); i += 2) {
+        stereo[i] = 0.25f;
+        stereo[i + 1] = -0.125f;
+    }
+    nxrt::audio::play_ui_sound(std::move(stereo), 2);
+    std::vector<int16_t> pcm(6 * (length - attack + release + 1), game);
+    CHECK_EQ(mix->write(pcm.data(), attack), attack);
+    CHECK_EQ(capture->last[0], game + left);
+    CHECK_EQ(capture->last[1], game + right);
+    CHECK_EQ(capture->last[6 * (attack / 2)], (game + quiet) / 2 + left);
+
+    const uint32_t end = length - attack, frames = end + release + 1;
+    CHECK_EQ(mix->write(pcm.data(), frames), frames);
+    CHECK_EQ(capture->last[0], quiet + left);
+    CHECK_EQ(capture->last[1], quiet + right);
+    CHECK_EQ(capture->last[2], quiet);
+    CHECK_EQ(capture->last[5], quiet);
+    CHECK_EQ(capture->last[6 * (end - 1)], quiet + left);
+    CHECK_EQ(capture->last[6 * end], quiet);
+    CHECK_EQ(capture->last[6 * (end + release / 2)], (game + quiet) / 2);
+    CHECK_EQ(capture->last[6 * (end + release)], game);
+    CHECK_EQ(pcm[0], game);
+
+    // At 96 kHz, interpolate both stereo channels independently and keep the last source frame.
+    REQUIRE(mix->open(96000, 6));
+    nxrt::audio::play_ui_sound({0.0f, 0.25f, 0.5f, -0.25f}, 2, 1.0f);
+    std::vector<int16_t> silence(6 * 5);
+    mix->write(silence.data(), 5);
+    CHECK_EQ(capture->last[6], left);
+    CHECK_EQ(capture->last[7], 0);
+    CHECK_EQ(capture->last[6 * 3], 16384);
+    CHECK_EQ(capture->last[6 * 3 + 1], -left);
+    CHECK_EQ(capture->last[6 * 4], 0);
 }
 
