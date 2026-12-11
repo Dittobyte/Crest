@@ -12,7 +12,9 @@
 #include "nxrt/achievements.h"
 #include "nxrt/config.h"
 #include "nxrt/services.h"
+#include "../src/achievements/chime.h"
 #include "../src/achievements/sharing.h"
+#include "nxrt/audio_sink.h"
 
 NXTEST_GROUP(achievements)
 
@@ -634,3 +636,51 @@ NXTEST_CHILD(achievements_http) {
         !fs::is_regular_file(disk.folder / "accounts/default/earned.tsv")) return 8;
     return 0;
 }
+
+namespace {
+// Keeps what the mixer forwards.
+class CaptureSink final : public nxrt::audio::AudioSink {
+public:
+    bool open(uint32_t, uint32_t) override { return true; }
+    void close() override {}
+    uint32_t write(const int16_t* pcm, uint32_t frames) override {
+        last.assign(pcm, pcm + static_cast<size_t>(frames) * channels);
+        return frames;
+    }
+    uint32_t queued_frames() override { return 0; }
+    const char* name() const override { return "capture"; }
+    uint32_t channels = 2;
+    std::vector<int16_t> last;
+};
+}  // namespace
+
+NXTEST(chime_and_ui_sound_mix) {
+    const auto chime = nxrt::ach::make_chime();
+    CHECK_EQ(chime.size(), size_t{81600});   // 1.7 s at 48 kHz
+    float peak = 0.f;
+    for (const float v : chime) peak = std::max(peak, std::abs(v));
+    CHECK(peak > 0.299f && peak <= 0.3001f);
+
+    // 5.1 at 48 kHz: the sound goes into front left and right only, on top of the game's samples; the rest stays as written
+    auto capture = std::make_shared<CaptureSink>();
+    capture->channels = 6;
+    auto mix = nxrt::audio::make_ui_mix(capture);
+    REQUIRE(mix->open(48000, 6));
+    nxrt::audio::play_ui_sound({0.f, 0.5f, -0.5f, 0.25f, 0.f});
+    std::vector<int16_t> pcm(6 * 4, 100);
+    CHECK_EQ(mix->write(pcm.data(), 4), 4u);
+    CHECK_EQ(capture->last[6 * 1 + 0], 100 + 16384);   // frame 1, front left: 100 + 0.5 * 32767
+    CHECK_EQ(capture->last[6 * 1 + 1], 100 + 16384);
+    CHECK_EQ(capture->last[6 * 1 + 2], 100);            // centre untouched
+    CHECK_EQ(capture->last[6 * 2 + 0], 100 - 16384);
+    CHECK_EQ(pcm[6 * 1 + 0], 100);                      // the caller's buffer is not changed
+    // the sound is used up: the next write passes through unchanged
+    CHECK_EQ(mix->write(pcm.data(), 4), 4u);
+    CHECK_EQ(capture->last[6 * 1 + 0], 100);
+    // saturation instead of wrap-around
+    nxrt::audio::play_ui_sound({1.f, 1.f, 1.f});
+    std::vector<int16_t> loud(6 * 2, 30000);
+    mix->write(loud.data(), 2);
+    CHECK_EQ(capture->last[0], 32767);
+}
+

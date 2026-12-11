@@ -114,6 +114,7 @@ std::shared_ptr<AudioSink> sink() {
         if (!chosen) chosen = std::make_shared<NullSink>();
         const std::string wav = config_get_str("audio", "wav_dump", "");
         if (!wav.empty()) chosen = make_wav_tee(chosen, wav);
+        chosen = make_ui_mix(chosen);   // outermost, so the WAV dump has the runtime's sounds too
         g_sink = chosen;
         NXLOG_I("audio", "host audio sink: %s", g_sink->name());
     }

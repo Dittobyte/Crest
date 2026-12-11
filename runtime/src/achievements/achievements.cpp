@@ -14,11 +14,13 @@
 #include <windows.h>
 #include <rl_achievements.h>
 
+#include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "nxrt/services_api.h"
+#include "chime.h"
 #include "sharing.h"
 
 namespace nxrt::ach {
@@ -149,7 +151,8 @@ struct Session {
     Progress progress;
     std::string version, language, service, build;
     uint64_t interval, settle;
-    bool messages, share;
+    bool messages, share, sound;
+    std::vector<float> chime;   // made once at start when [achievements] sound is on
     bool cache_source = false;
     bool rl_enabled = has_env("RL_SESSION") || has_env("RL_ACH_TEST");
     bool rl_casual = false, rl_cache_source = false;
@@ -171,7 +174,9 @@ struct Session {
           language(config_get_str("gfx", "ui_language", "auto")), service(config_get_str("achievements", "service")),
           interval(std::max<int64_t>(1, config_get_int("achievements", "interval_ms", 1000))),
           settle(std::max<int64_t>(0, config_get_int("achievements", "settle_ms", 10000))),
-          messages(config_get_bool("achievements", "messages", true)), share(config_get_bool("achievements", "share", true)) {
+          messages(config_get_bool("achievements", "messages", true)), share(config_get_bool("achievements", "share", true)),
+          sound(config_get_bool("achievements", "sound", true)) {
+        if (sound && messages) chime = make_chime();
         if (!service.empty() && !valid_service(service)) {
             NXLOG_W("ach", "achievement service must use HTTPS or a loopback HTTP address with a port");
             service.clear();
@@ -367,6 +372,7 @@ struct Session {
             }
         } else if (!notices.empty() && notices.front() == text && !notice_at) {
             notice_at = now;
+            if (!chime.empty()) audio::play_ui_sound(chime);   // the chime starts with the message
         }
     }
 };
