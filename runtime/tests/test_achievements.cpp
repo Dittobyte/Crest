@@ -656,10 +656,10 @@ public:
 
 NXTEST(chime_and_ui_sound_mix) {
     const auto chime = nxrt::ach::make_chime();
-    CHECK_EQ(chime.size(), size_t{81600});   // 1.7 s at 48 kHz
+    CHECK_EQ(chime.size(), size_t{105600});   // 2.2 s at 48 kHz
     float peak = 0.f;
     for (const float v : chime) peak = std::max(peak, std::abs(v));
-    CHECK(peak > 0.299f && peak <= 0.3001f);
+    CHECK(peak > 0.549f && peak <= 0.5501f);
 
     // 5.1 at 48 kHz: the sound goes into front left and right only, on top of the game's samples; the rest stays as written
     auto capture = std::make_shared<CaptureSink>();
