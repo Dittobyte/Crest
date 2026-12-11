@@ -1410,7 +1410,7 @@ float Overlay::Impl::draw_top_notice(const FrameInfo& f, const std::string& text
 
 // An achievement message, styled after the dark plates and gold rules of the game's menus: a teal plate with bevelled corners,
 // gold rules with diamond ends, a diamond emblem, and three lines (a small spaced heading in gold, the title, a muted detail).
-// It fades and slides in over 0.25 s and fades out over the last 0.4 s of its time.
+// It sits at the top right, fades and slides in over 0.25 s and fades out over the last 0.4 s of its time.
 void Overlay::Impl::draw_achievement(const FrameInfo& f, const ach::Notice& n, float offset, double now_s) {
     if (!(n == notice_shown)) {
         notice_shown = n;
@@ -1460,8 +1460,9 @@ void Overlay::Impl::draw_achievement(const FrameInfo& f, const ach::Notice& n, f
     const float icon = 60.f * u, padx = 28.f * u, gap = 22.f * u;
     const float pw = padx + icon + gap + text_w + 1.4f * padx, ph = (n.detail.empty() ? 92.f : 112.f) * u;
     const float ease = 1.f - (1.f - in) * (1.f - in) * (1.f - in);
-    const float x0 = std::max(8.f * u, std::round((W - pw) * 0.5f)), x1 = x0 + pw;
-    const float y0 = std::round(46.f * u + offset - (1.f - ease) * 14.f * u), y1 = y0 + ph;
+    // top right, below the mods notice; slides in from the right edge
+    const float x0 = std::max(8.f * u, std::round(W - pw - 32.f * u + (1.f - ease) * 28.f * u)), x1 = x0 + pw;
+    const float y0 = std::round(46.f * u + offset), y1 = y0 + ph;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     // soft shadow
     for (int i = 0; i < 6; ++i) {
