@@ -424,7 +424,7 @@ NXTEST(overlay_live_save_batch_and_single_save) {
         ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 0\n[gfx]\nui_language = de\n");
         nxrt::ach::init(kVersion);
         CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
-        CHECK_EQ(overlay_notice(), "Achievement unlocked: Erster Schritt, 25% of players have it");
+        CHECK_EQ(overlay_notice().text(), "Achievement unlocked: Erster Schritt, 25% of players have it");
         nxrt::ach::shutdown();
     }
     const auto earned = disk.folder / "accounts/default/earned.tsv";
@@ -435,7 +435,7 @@ NXTEST(overlay_live_save_batch_and_single_save) {
         nxrt::ach::frame();
         CHECK(overlay_notice().empty());
         CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
-        CHECK_EQ(overlay_notice(), "2 achievements from your save");
+        CHECK_EQ(overlay_notice().text(), "From your save: 2 achievements");
         nxrt::ach::shutdown();
     }
     REQUIRE(fs::remove(earned));
@@ -445,7 +445,7 @@ NXTEST(overlay_live_save_batch_and_single_save) {
         nxrt::ach::init(kVersion);
         nxrt::ach::frame();
         CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
-        CHECK_EQ(overlay_notice(), "Achievement unlocked: First step");
+        CHECK_EQ(overlay_notice().text(), "From your save: First step");
         nxrt::ach::shutdown();
     }
     REQUIRE(fs::remove(earned));
@@ -518,8 +518,8 @@ NXTEST(notice_delay_report_throttle_retry_and_payload) {
                                      R"(","build":")" + kBuild + R"(","list":")" + kList + R"(","earned":[]})");
     const auto shared = read_file(disk.folder / "shared.tsv", 1024);
     REQUIRE(shared);
-    CHECK_EQ(unlock_message("Title", "starter", Counts::from_tsv(*shared)), "Achievement unlocked: Title, 25% of players have it");
-    CHECK_EQ(unlock_message("Title", "bonus", *counts), "Achievement unlocked: Title");
+    CHECK_EQ(unlock_message("Title", "starter", Counts::from_tsv(*shared)).text(), "Achievement unlocked: Title, 25% of players have it");
+    CHECK_EQ(unlock_message("Title", "bonus", *counts).text(), "Achievement unlocked: Title");
     CHECK(!tick(80'000));   // no changes since the session report
     data.earned.emplace("starter");
     CHECK(!tick(70'999));

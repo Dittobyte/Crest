@@ -383,7 +383,7 @@ Crest builds on the projects below. Thank you.
 - AMD FidelityFX / FSR SDK headers (MIT), NVIDIA Image Scaling (MIT), NVIDIA Streamline headers (MIT). No AMD or NVIDIA binaries
   are included; FSR and DLSS files are not distributed.
 - [Sascha Willems' Vulkan samples](https://github.com/SaschaWillems/Vulkan) (MIT): the stand-in shader test corpus.
-- [Kenney input prompts](https://kenney.nl/assets/input-prompts) (CC0), DejaVu fonts, [Tauri](https://tauri.app), [Lucide](https://lucide.dev) icons (ISC).
+- [Kenney input prompts](https://kenney.nl/assets/input-prompts) (CC0), DejaVu fonts, [Noto Serif](https://github.com/notofonts/latin-greek-cyrillic) (OFL-1.1, achievement messages), [Tauri](https://tauri.app), [Lucide](https://lucide.dev) icons (ISC).
 
 Licence texts: `runtime/THIRD_PARTY_NOTICES.md`, `recomp/THIRD_PARTY.md`, `tools/*/licenses/`, `tools/textures/THIRD_PARTY.md` and the
 licence files inside `runtime/third_party/`. All of these licences are compatible with the GPL-3.0 this project is released under.

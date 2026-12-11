@@ -25,7 +25,6 @@ namespace nxrt::ach {
 namespace {
 namespace fs = std::filesystem;
 constexpr uint64_t kSaveDebounceMs = 1000;
-constexpr uint64_t kUnlockNoticeMs = 5000;
 
 std::atomic<bool> g_active{false};
 std::atomic<uint64_t> g_save_at{0};   // time + 1, so that 0 means no save read yet
@@ -162,7 +161,7 @@ struct Session {
     uint64_t account_retry_at{};
     std::unordered_map<std::string, std::unordered_map<std::string, bool>> pending_unlocks;
     std::vector<std::string> save_titles;
-    std::deque<std::string> notices;
+    std::deque<Notice> notices;
     std::optional<uint64_t> notice_at, share_shown_at;
     bool submitted = false;
     bool progress_warning = false;
@@ -235,12 +234,12 @@ struct Session {
         if (share) consent.emplace(folder);
     }
 
-    void queue(std::string text) { notices.push_back(std::move(text)); }
+    void queue(Notice notice) { notices.push_back(std::move(notice)); }
 
     void flush_save() {
         if (save_titles.empty()) return;
-        if (save_titles.size() == 1) queue("Achievement unlocked: " + save_titles.front());
-        else queue(std::to_string(save_titles.size()) + " achievements from your save");
+        if (save_titles.size() == 1) queue({"From your save", save_titles.front(), {}, kUnlockNoticeMs});
+        else queue({"From your save", std::to_string(save_titles.size()) + " achievements", {}, kUnlockNoticeMs});
         save_titles.clear();
     }
 
@@ -351,16 +350,16 @@ struct Session {
         return can_share() && (consent->pending() || (share_shown_at && now - *share_shown_at < kNoticeDelayMs));
     }
 
-    std::string overlay(uint64_t now) {
+    Notice overlay(uint64_t now) {
         if (sharing_visible(now)) return kShareNotice;
-        if (notice_at && now - *notice_at >= kUnlockNoticeMs) {
+        if (notice_at && !notices.empty() && now - *notice_at >= notices.front().duration_ms) {
             notices.pop_front();
             notice_at.reset();
         }
-        return notices.empty() ? std::string{} : notices.front();
+        return notices.empty() ? Notice{} : notices.front();
     }
 
-    void drawn(const std::string& text, uint64_t now) {
+    void drawn(const Notice& text, uint64_t now) {
         if (text == kShareNotice) {
             if (can_share() && consent->pending()) {
                 consent->shown(now);
@@ -422,13 +421,19 @@ void frame() {
     if (g_session) g_session->frame(now_ms());
 }
 
-std::string overlay_notice() {
-    if (!g_active.load(std::memory_order_acquire)) return {};
-    std::lock_guard lock(g_session_mu);
-    return g_session ? g_session->overlay(now_ms()) : std::string{};
+std::string Notice::text() const {
+    std::string line = label.empty() ? title : label + ": " + title;
+    if (!detail.empty()) line += ", " + detail;
+    return line;
 }
 
-void overlay_notice_drawn(const std::string& text) {
+Notice overlay_notice() {
+    if (!g_active.load(std::memory_order_acquire)) return {};
+    std::lock_guard lock(g_session_mu);
+    return g_session ? g_session->overlay(now_ms()) : Notice{};
+}
+
+void overlay_notice_drawn(const Notice& text) {
     std::lock_guard lock(g_session_mu);
     if (g_session) g_session->drawn(text, now_ms());
 }

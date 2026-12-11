@@ -10,9 +10,9 @@ namespace nxrt::ach {
 constexpr size_t kHttpLimit = 512 * 1024;
 constexpr uint64_t kReportIntervalMs = 60'000;
 constexpr uint64_t kNoticeDelayMs = 10'000;
-constexpr char kShareNotice[] =
-    "Achievements are shared without your name to count how many players have each. "
-    "Turn it off: Crest.ini [achievements] share = 0";
+// The one-time notice before the first report (shown for kNoticeDelayMs).
+inline const Notice kShareNotice{"Shared achievements", "Counted without your name",
+                                 "Turn off in Crest.ini: [achievements] share = 0", static_cast<uint32_t>(kNoticeDelayMs)};
 
 struct HttpReply {
     unsigned status{};

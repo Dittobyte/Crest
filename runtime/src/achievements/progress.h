@@ -5,6 +5,7 @@
 #include <optional>
 #include <unordered_map>
 
+#include "nxrt/achievements.h"
 #include "rules.h"
 
 namespace nxrt::ach {
@@ -23,7 +24,9 @@ struct Counts {
     static Counts from_tsv(std::string_view text);
 };
 
-std::string unlock_message(std::string_view title, std::string_view id, const Counts& counts);
+constexpr uint32_t kUnlockNoticeMs = 5000;   // how long one unlock message stays up
+
+Notice unlock_message(std::string_view title, std::string_view id, const Counts& counts);
 
 class Progress {
 public:

@@ -195,15 +195,14 @@ Counts Counts::from_tsv(std::string_view text) {
     return result;
 }
 
-std::string unlock_message(std::string_view title, std::string_view id, const Counts& counts) {
-    std::string text = "Achievement unlocked: ";
-    text += title;
+Notice unlock_message(std::string_view title, std::string_view id, const Counts& counts) {
+    Notice notice{"Achievement unlocked", std::string(title), {}, kUnlockNoticeMs};
     const auto found = counts.earned.find(std::string(id));
     if (counts.players && found != counts.earned.end() && found->second <= counts.players) {
         const auto percent = std::lround(100.0 * (static_cast<double>(found->second) / static_cast<double>(counts.players)));
-        text += ", " + std::to_string(percent) + "% of players have it";
+        notice.detail = std::to_string(percent) + "% of players have it";
     }
-    return text;
+    return notice;
 }
 
 Progress::Progress(fs::path folder) : folder_(std::move(folder)) {}
