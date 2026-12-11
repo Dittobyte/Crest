@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "test_framework.h"
+#include "test_platform.h"
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <initializer_list>
+#include <thread>
 #include <utility>
 
-#include "../src/achievements/rules.h"
+#include "nxrt/achievements.h"
+#include "nxrt/config.h"
+#include "nxrt/services.h"
+#include "../src/achievements/sharing.h"
 
 NXTEST_GROUP(achievements)
 
@@ -271,4 +277,360 @@ NXTEST(invalid_documents_and_rules) {
     r->start(0, 1, 0);
     out.frame(*r, 0, mem);
     out.expect({{"a", "test_a", false}});
+}
+
+namespace {
+using namespace nxrt::ach;
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+constexpr char kBuild[] = "0123456789abcdef0123456789abcdef01234567";
+constexpr char kList[] = "abcdef123456";
+constexpr char kService[] = "https://example.test/ach";
+constexpr char kVersion[] = "1.2.3-beta";
+constexpr char kStarter[] =
+    R"({"id":"starter","event":"test_starter","title":"First step","desc":"Text","spoiler":true,"points":5,"cat":"example","i18n":{"de":{"title":"Erster Schritt","desc":"Text"}},"expr":{"op":"int","value":1}})";
+constexpr char kMeta[] =
+    R"({"id":"bonus","event":"test_bonus","title":"Bonus","meta":true,"expr":{"op":"ach","id":"starter"}})";
+
+std::string v2(std::string_view entries, std::string_view build = kBuild) {
+    auto text = json(entries);
+    text[text.find("rules/1") + 6] = '2';
+    text.insert(1, R"("game_id":"crest","build":")" + std::string(build) + R"(","list_version":")" + kList + "\",");
+    return text;
+}
+
+struct Scratch {
+    fs::path run = fs::absolute("ach-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path folder = run / "achievements";
+    fs::path previous = fs::current_path();
+
+    ~Scratch() {
+        nxrt::ach::shutdown();
+        fs::current_path(previous);
+        std::error_code ec;
+        fs::remove_all(run, ec);
+    }
+
+    void new_run() {
+        fs::create_directories(run);
+        fs::current_path(run);
+    }
+};
+
+struct ConfigScope {
+    explicit ConfigScope(const char* ini) { nxrt::config_load_string(ini); }
+    ~ConfigScope() { nxrt::config_clear(); }
+};
+
+struct EnvScope {
+    const char* key;
+    std::string previous;
+    EnvScope(const char* name, const char* value) : key(name) {
+        if (const char* old = std::getenv(key)) previous = old;
+        NXTEST_SETENV(key, value);
+    }
+    ~EnvScope() { NXTEST_SETENV(key, previous.c_str()); }
+};
+
+struct FakeHttp : Http {
+    HttpReply get, post;
+    std::vector<std::string> urls, bodies;
+
+    HttpReply request(const std::string& url, const std::string* body, size_t limit) override {
+        CHECK_EQ(limit, kHttpLimit);
+        urls.push_back(url);
+        if (!body) return get;
+        bodies.push_back(*body);
+        return post;
+    }
+};
+
+bool pump_until(const std::function<bool()>& ready, std::chrono::milliseconds timeout) {
+    const auto end = std::chrono::steady_clock::now() + timeout;
+    do {
+        nxrt::ach::frame();
+        if (ready()) return true;
+        std::this_thread::sleep_for(2ms);
+    } while (std::chrono::steady_clock::now() < end);
+    return false;
+}
+
+}  // namespace
+
+NXTEST(v2_metadata_and_v1_title_fallback) {
+    std::string error;
+    std::vector<std::string> warnings;
+    auto r = Rules::parse(v2(kStarter), error, warnings);
+    REQUIRE(r && warnings.empty());
+    CHECK_EQ(r->build(), kBuild);
+    CHECK_EQ(r->list_version(), kList);
+    CHECK_EQ(r->title("starter", "de"), "Erster Schritt");
+    CHECK_EQ(r->title("starter", "en"), "First step");
+    CHECK(!Rules::parse(v2(kStarter, "ABC"), error, warnings));
+    CHECK(!Rules::parse(v2(kStarter, std::string(kBuild) + R"(\u0000extra)"), error, warnings));
+
+    r = Rules::parse(json(kStarter), error, warnings);
+    REQUIRE(r && warnings.empty());
+    CHECK_EQ(r->title("starter", "de"), "starter");
+}
+
+NXTEST(earned_append_reload_account_switch_and_persistent_meta) {
+    Scratch disk;
+    Progress progress(disk.folder);
+    const auto key = account_key(1, 0xabcdef);
+    CHECK_EQ(key, "00000000000000010000000000abcdef");
+    CHECK_EQ(account_key(0, 0), "default");
+
+    REQUIRE(progress.select("default"));
+    Progress concurrent(disk.folder);
+    REQUIRE(concurrent.select("default"));
+    CHECK_EQ(progress.earn("starter", 123), Progress::Earn::Added);
+    CHECK_EQ(progress.earn("starter", 124), Progress::Earn::Known);
+    CHECK_EQ(concurrent.earn("starter", 124), Progress::Earn::Known);
+    const auto file = disk.folder / "accounts/default/earned.tsv";
+    const auto contents = read_file(file, 1024);
+    REQUIRE(contents);
+    CHECK_EQ(*contents, "# id\tunix time\nstarter\t123\n");
+
+    REQUIRE(progress.select(key));
+    CHECK(progress.earned().empty());
+    CHECK_EQ(progress.earn("different", 125), Progress::Earn::Added);
+    CHECK(fs::is_regular_file(disk.folder / "accounts" / key / "earned.tsv"));
+    REQUIRE(progress.select("default"));
+    CHECK(progress.earned() == EarnedIds{"starter"});
+
+    Progress reopened(disk.folder);
+    REQUIRE(reopened.select("default"));
+    CHECK(reopened.earned() == EarnedIds{"starter"});
+    auto r = parse(kMeta);
+    REQUIRE(r);
+    Memory mem;
+    Events out;
+    r->start(0, 1, 0);
+    r->frame(0, mem, [](const char* id, const char* event, bool earlier, void* user) {
+        static_cast<Events*>(user)->seen.push_back({id, event, earlier});
+    }, &out, &reopened.earned());
+    out.expect({{"bonus", "test_bonus", false}});
+}
+
+NXTEST(overlay_live_save_batch_and_single_save) {
+    Scratch disk;
+    disk.new_run();
+    const auto text = v2(std::string(kStarter) + "," + kMeta);
+    REQUIRE(write_atomic(disk.run / "test-rules.json", text));
+    REQUIRE(write_atomic(disk.folder / "shared.tsv", "players\t20\nstarter\t5\n"));
+    {
+        ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 0\n[gfx]\nui_language = de\n");
+        nxrt::ach::init(kVersion);
+        CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
+        CHECK_EQ(overlay_notice(), "Achievement unlocked: Erster Schritt, 25% of players have it");
+        nxrt::ach::shutdown();
+    }
+    const auto earned = disk.folder / "accounts/default/earned.tsv";
+    REQUIRE(fs::remove(earned));
+    {
+        ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 30\n");
+        nxrt::ach::init(kVersion);
+        nxrt::ach::frame();
+        CHECK(overlay_notice().empty());
+        CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
+        CHECK_EQ(overlay_notice(), "2 achievements from your save");
+        nxrt::ach::shutdown();
+    }
+    REQUIRE(fs::remove(earned));
+    REQUIRE(write_atomic(disk.run / "test-rules.json", v2(kStarter)));
+    {
+        ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 30\n");
+        nxrt::ach::init(kVersion);
+        nxrt::ach::frame();
+        CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
+        CHECK_EQ(overlay_notice(), "Achievement unlocked: First step");
+        nxrt::ach::shutdown();
+    }
+    REQUIRE(fs::remove(earned));
+    {
+        ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 0\nmessages = 0\n");
+        nxrt::ach::init(kVersion);
+        nxrt::ach::frame();
+        CHECK(overlay_notice().empty());
+        CHECK(fs::is_regular_file(earned));
+    }
+}
+
+NXTEST(service_fetch_cache_and_refuses_mismatched_build) {
+    Scratch disk;
+    FakeHttp http;
+    Sharing service(http, disk.folder, kService, kBuild, kVersion);
+    const auto cache = disk.folder / "achievements.json";
+    const auto old = v2(kMeta);
+    REQUIRE(write_atomic(cache, old));
+    http.get = {200, v2(kStarter, std::string(40, '1'))};
+    CHECK(!service.fetch().rules);
+    CHECK(read_file(cache, kRulesFileLimit) == old);
+    http.get = {404, "{}"};
+    CHECK(!service.fetch().rules);
+    CHECK(read_file(cache, kRulesFileLimit) == old);
+
+    http.get = {200, v2(kStarter)};
+    REQUIRE(service.fetch().rules);
+    CHECK(read_file(cache, kRulesFileLimit) == http.get.body);
+    CHECK_EQ(http.urls.back(), std::string(kService) + "/api/rules?build=" + kBuild);
+    CHECK(std::distance(fs::directory_iterator(disk.folder), fs::directory_iterator{}) == 1);
+
+    auto legacy = json(kStarter);
+    legacy.insert(1, R"("build":")" + std::string(kBuild) + "\",");
+    http.get = {200, legacy};
+    REQUIRE(service.fetch().rules);
+    CHECK(read_file(cache, kRulesFileLimit) == legacy);
+}
+
+NXTEST(notice_delay_report_throttle_retry_and_payload) {
+    Scratch disk;
+    FakeHttp http;
+    Sharing service(http, disk.folder, kService, kBuild, kVersion);
+    ShareNotice notice(disk.folder);
+    ReportData data{account_key(12, 34), kList, {}};
+    const auto marker = disk.folder / "share-notice";
+    const auto identity = disk.folder / "accounts" / data.account / "player.id";
+    REQUIRE(notice.pending());
+    CHECK(!notice.allow(999'999));
+    notice.shown(1000);
+    CHECK(!notice.pending());
+
+    http.post = {200, R"({"players":20,"earned":{"starter":5}})"};
+    const auto tick = [&](uint64_t time) {
+        return notice.allow(time) ? service.report(time, data) : std::optional<Counts>{};
+    };
+    CHECK(!tick(10'999));
+    CHECK(http.urls.empty());
+    CHECK(!fs::exists(marker) && !fs::exists(identity));
+    auto counts = tick(11'000);
+    REQUIRE(counts);
+    CHECK(fs::is_regular_file(marker));
+    CHECK(ShareNotice(disk.folder).allow(0));   // next session sends without a second notice
+    const auto player = read_file(identity, 64);
+    REQUIRE(player && player->size() == 33);
+    CHECK(lower_hex(std::string_view(*player).substr(0, 32), 32));
+    CHECK_EQ(player->back(), '\n');
+    CHECK_EQ(http.urls.back(), std::string(kService) + "/api/report");
+    CHECK_EQ(http.bodies.front(), R"({"player":")" + player->substr(0, 32) + R"(","game":")" + kVersion +
+                                     R"(","build":")" + kBuild + R"(","list":")" + kList + R"(","earned":[]})");
+    const auto shared = read_file(disk.folder / "shared.tsv", 1024);
+    REQUIRE(shared);
+    CHECK_EQ(unlock_message("Title", "starter", Counts::from_tsv(*shared)), "Achievement unlocked: Title, 25% of players have it");
+    CHECK_EQ(unlock_message("Title", "bonus", *counts), "Achievement unlocked: Title");
+    CHECK(!tick(80'000));   // no changes since the session report
+    data.earned.emplace("starter");
+    CHECK(!tick(70'999));
+    http.post = {429, R"({"players":21,"earned":{"starter":5}})"};
+    REQUIRE(tick(71'000));
+    CHECK_EQ(http.bodies.size(), 2u);
+    CHECK(!tick(130'999));
+    http.post.status = 200;
+    REQUIRE(tick(131'000));
+    CHECK_EQ(http.bodies.size(), 3u);
+    CHECK(!tick(191'000));
+    CHECK(read_file(identity, 64) == player);
+
+    Sharing next_session(http, disk.folder, kService, kBuild, kVersion);
+    CHECK(next_session.report(0, data));
+    CHECK_EQ(http.bodies.size(), 4u);
+}
+
+NXTEST(refused_urls_and_disabled_init) {
+    for (const char* url : {"http://example.test", "file:///local", "http://localhost", "http://localhost:0",
+                            "http://127.0.0.1:8000@elsewhere.test", "https://", "https://example.test/#other",
+                            "https://example.test\\path", "https://example.test:65536"})
+        CHECK(!valid_service(url));
+    for (const char* url : {"https://example.test/path", "http://localhost:8000", "http://127.0.0.1:8000/"})
+        CHECK(valid_service(url));
+
+    Scratch disk;
+    FakeHttp http;
+    Sharing refused(http, disk.folder, "http://example.test", kBuild, kVersion);
+    CHECK(!refused.fetch().rules);
+    CHECK(!refused.report(0, ReportData{"default", kList, {}}));
+    CHECK(http.urls.empty());
+
+    disk.new_run();
+    REQUIRE(write_atomic(disk.run / "test-rules.json", v2(kStarter)));
+    ConfigScope ini("[achievements]\nenable = 0\nrules = test-rules.json\nservice = http://localhost:1\n");
+    nxrt::ach::init(kVersion);
+    main_loaded(kBuild);
+    nxrt::ach::frame();
+    CHECK(overlay_notice().empty());
+    CHECK(!fs::exists(disk.folder));
+}
+
+NXTEST(runtime_follows_the_open_account) {
+    Scratch disk;
+    disk.new_run();
+    REQUIRE(write_atomic(disk.run / "test-rules.json", v2(kStarter)));
+    ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 0\ninterval_ms = 1\n"
+                    "[account]\nuid = 00000000000000010000000000000002\n");
+    nxrt::services::reset_all();
+    nxrt::ach::init(kVersion);
+    const auto first = disk.folder / "accounts" / account_key(1, 2) / "earned.tsv";
+    REQUIRE(pump_until([&] { return fs::is_regular_file(first); }, 500ms));
+    const auto original = read_file(first, 1024);
+    REQUIRE(original);
+    nxrt::config_set("account", "uid", "00000000000000030000000000000004");
+    nxrt::services::reset_all();
+    const auto second = disk.folder / "accounts" / account_key(3, 4) / "earned.tsv";
+    CHECK(pump_until([&] { return fs::is_regular_file(second); }, 500ms));
+    CHECK(read_file(first, 1024) == original);
+    CHECK(!fs::exists(disk.folder / "accounts/default"));
+}
+
+NXTEST(launcher_keeps_session_edges_with_existing_local_progress) {
+    Scratch disk;
+    disk.new_run();
+    EnvScope no_launcher("RL_SESSION", "");
+    EnvScope sdk_test("RL_ACH_TEST", "1");
+    EnvScope sdk_log("RL_ACH_TEST_LOG", "sdk-test.log");
+    ConfigScope ini("[achievements]\nsettle_ms = 10000\n"
+                    "[account]\nuid = 00000000000000050000000000000006\n");
+    nxrt::services::reset_all();
+    REQUIRE(write_atomic(disk.run / "achievements.json", json(kStarter)));   // legacy launcher path
+    REQUIRE(write_atomic(disk.folder / "achievements.json", v2(kStarter)));
+    Progress progress(disk.folder);
+    REQUIRE(progress.select(account_key(5, 6)));
+    REQUIRE(progress.earn("starter", 123) == Progress::Earn::Added);
+    nxrt::ach::init(kVersion);
+    nxrt::ach::frame();
+    nxrt::ach::shutdown();
+    const auto log = read_file(disk.run / "sdk-test.log", 4096);
+    REQUIRE(log);
+    CHECK(log->find("Event \"test_starter\" (already had it: kept, never Ranked)") != std::string::npos);
+    auto kept = read_file(disk.folder / "accounts" / account_key(5, 6) / "earned.tsv", 1024);
+    REQUIRE(kept);
+    CHECK_EQ(*kept, "# id\tunix time\nstarter\t123\n");
+}
+
+// Run against a local test server serving v2(kStarter) and returning {"players":1,"earned":{"starter":1}}.
+NXTEST_CHILD(achievements_http) {
+    if (argc != 1 && argc != 2) return 2;
+    Scratch disk;
+    disk.new_run();
+    const bool disabled = argc == 2 && std::string_view(argv[1]) == "disabled";
+    const std::string ini = std::string("[achievements]\ninterval_ms = 1\nsettle_ms = 0\nservice = ") + argv[0] +
+                            (disabled ? "\nenable = 0\n" : "\n");
+    ConfigScope config(ini.c_str());
+    nxrt::ach::init(kVersion);
+    main_loaded(kBuild);
+    if (disabled) {
+        pump_until([] { return false; }, 250ms);
+        nxrt::ach::shutdown();
+        return fs::exists(disk.folder) ? 3 : 0;
+    }
+    if (!pump_until([] { return overlay_notice() == kShareNotice; }, 5s)) return 4;
+    overlay_notice_drawn(kShareNotice);
+    if (pump_until([&] { return fs::exists(disk.folder / "share-notice"); }, 100ms)) return 5;
+    if (!pump_until([&] { return fs::exists(disk.folder / "shared.tsv"); }, 15s)) return 6;
+    auto counts = read_file(disk.folder / "shared.tsv", 1024);
+    if (counts != "players\t1\nstarter\t1\n") return 7;
+    if (!fs::is_regular_file(disk.folder / "achievements.json") ||
+        !fs::is_regular_file(disk.folder / "accounts/default/earned.tsv")) return 8;
+    return 0;
 }

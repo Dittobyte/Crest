@@ -74,7 +74,6 @@ void reset_all() {
     power_reset();
     logfault_reset();
     am_reset();
-    acc_reset();
     hid_reset();
     pl_reset();
     network_reset();
@@ -82,6 +81,7 @@ void reset_all() {
     audio_reset();
     vi_nv_reset();
     profile_reload();
+    acc_reset();
 }
 
 std::vector<std::string> registered_names() {

@@ -58,26 +58,34 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 Being tested (off by default, for mods that behave differently here than on Eden): `[fs] mod_name_case = exact`,
 `[mods] exefs_order = eden` and `[memory] unmapped_eden = true`. CONFIG.md explains each one.
 
-## RecompLauncher achievements
+## Achievements
 
-Achievements are off by default. To enable them, supply a `crest-achievement-rules/1` JSON file for your game build and add this
-section to `Crest.ini` before starting from RecompLauncher. Crest does not ship a rules file.
+Achievements are on by default, an exception to Crest's off-by-default rule. With a rules file, the default check interval costs a few
+hundred guest reads per second. Crest reads `achievements/achievements.json` from the run folder and stores progress in
+`achievements/accounts/<account>/earned.tsv`. An explicit `rules` path in `Crest.ini` overrides the cache and can be absolute or
+relative to the run folder. Crest accepts `crest-achievement-rules/2` and `/1`, which uses IDs as display titles.
 
 ```ini
 [achievements]
 enable = 1
-rules = achievements.json
+messages = 1
+share = 1
+service =
 interval_ms = 1000
 settle_ms = 10000
 ```
 
-`rules` is relative to the run folder unless it is an absolute path. If the file is missing or invalid, Crest logs why and keeps
-achievements off. `interval_ms` controls how often Crest checks the rules. For `settle_ms` after startup or reading a save, new
-matches are reported as already earned rather than live. Running a developer test script or using its memory write tool marks
-the session Casual.
+Set `enable = 0` to turn achievements off or `messages = 0` to hide unlock and save progress notices. Crest groups new unlocks
+during the `settle_ms` window after startup or a save read. Titles use the configured UI language when the rules include it.
 
-For testing without RecompLauncher, start Crest with `RL_ACH_TEST` set to a launcher-format achievement list, or to `1` to
-log events without a list. The SDK writes `rl_achievements_test.log` in the run folder.
+`service` is empty by default, which makes no service requests. When set to an HTTPS base URL, Crest downloads matching rules in
+the background and caches them for the next start. A session without rules can use a successful download immediately. Native Linux
+uses the system `curl`. After a one-time notice and a 10-second delay, Crest can report progress for shared counts. Set `share = 0`
+to keep progress local while still receiving rule downloads. See [Legal](../LEGAL.md#achievement-sharing) for the data sent.
+
+RecompLauncher sessions also report live and previously earned events through the launcher SDK. Running a developer test script or
+using its memory write tool marks the launcher session Casual. Set `RL_ACH_TEST` to a launcher-format list or to `1` to test
+launcher events outside the launcher. The SDK writes `rl_achievements_test.log` in the run folder.
 
 ## Graphics presets
 

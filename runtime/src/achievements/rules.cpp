@@ -203,7 +203,8 @@ bool expression(Json obj, const Numbers& nums, const std::unordered_map<std::str
 }
 
 struct Rule {
-    std::string id, event;
+    std::string id, event, title;
+    std::unordered_map<std::string, std::string> titles;
     Expr expr;
     bool meta{}, last{}, fired{};
 };
@@ -284,8 +285,26 @@ uint64_t deadline(uint64_t now, uint64_t delay) {
 
 }  // namespace
 
+bool lower_hex(std::string_view text, size_t digits) {
+    return text.size() == digits && std::ranges::all_of(text, [](char c) {
+        return digit(c) || (c >= 'a' && c <= 'f');
+    });
+}
+
+bool valid_id(std::string_view id) {
+    return !id.empty() && id.front() != '#' && std::ranges::none_of(id, [](unsigned char c) { return c < 32 || c == 127; });
+}
+
+bool json_has_nul(std::string_view text) {
+    // cJSON exposes strings as C strings. Refuse an escaped NUL before metadata checks can see a truncated value.
+    for (size_t escape = text.find('\\'); escape != text.npos; escape = text.find('\\', escape + 2))
+        if (text.substr(escape + 1, 5) == "u0000") return true;
+    return false;
+}
+
 struct Rules::Impl {
     std::string game_id = "crest";
+    std::string build, list;
     Registry reg;
     std::vector<Field> fields;
     std::vector<Rule> rules;
@@ -303,7 +322,7 @@ struct Rules::Impl {
         for (const auto& a : e.args) remember_vars(a);
     }
 
-    Value eval(const Expr& e, Reader& mem) {
+    Value eval(const Expr& e, Reader& mem, const EarnedIds* earned) {
         switch (e.op) {
             case Op::Var: {
                 auto& s = vars.at(e.val);
@@ -329,13 +348,14 @@ struct Rules::Impl {
             case Op::Int:
                 return e.val;
             case Op::Ach: {
+                if (earned) return earned->contains(e.id);
                 const auto i = by_id.find(e.id);
                 return i != by_id.end() && rules[i->second].fired;
             }
             case Op::Count: case Op::And: case Op::Or: {
                 uint64_t count = 0;
                 for (const auto& a : e.args) {
-                    const auto v = eval(a, mem);
+                    const auto v = eval(a, mem, earned);
                     if (!v) return {};   // a failed read is unknown even if another operand determines the truth value
                     count += *v != 0;
                 }
@@ -344,11 +364,11 @@ struct Rules::Impl {
                 return count;
             }
             case Op::Not: {
-                const auto v = eval(e.args.front(), mem);
+                const auto v = eval(e.args.front(), mem, earned);
                 return v ? Value{*v == 0} : Value{};
             }
             default: {
-                const auto v = eval(e.args.front(), mem);
+                const auto v = eval(e.args.front(), mem, earned);
                 if (!v) return {};
                 const int64_t lhs = static_cast<int64_t>(*v), rhs = static_cast<int64_t>(e.val);
                 switch (e.op) {
@@ -371,6 +391,10 @@ Rules::~Rules() = default;
 std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error, std::vector<std::string>& warnings) {
     error.clear();
     warnings.clear();
+    if (json_has_nul(json)) {
+        error = "invalid JSON string";
+        return nullptr;
+    }
     const char* end = nullptr;
     const std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_ParseWithLengthOpts(json.c_str(), json.size() + 1, &end, true), cJSON_Delete);
     Numbers nums;
@@ -378,8 +402,10 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
         error = "invalid JSON";
         return nullptr;
     }
-    if (!is(member(root.get(), "format"), "crest-achievement-rules/1")) {
-        error = "expected crest-achievement-rules/1";
+    const Json format = member(root.get(), "format");
+    const bool v2 = is(format, "crest-achievement-rules/2");
+    if (!v2 && !is(format, "crest-achievement-rules/1")) {
+        error = "expected crest-achievement-rules/1 or /2";
         return nullptr;
     }
     const Json entries = member(root.get(), "rules"), reader = member(root.get(), "reader"), fields = member(reader, "fields");
@@ -397,6 +423,15 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
         }
         p.game_id = name;
     }
+    const char* build = string(member(root.get(), "build"));
+    const char* list = string(member(root.get(), "list_version"));
+    if (v2 && (!is(member(root.get(), "game_id"), "crest") || !build || !lower_hex(build, 40) ||
+               !list || !lower_hex(list, 12))) {
+        error = "invalid game_id, build or list_version";
+        return nullptr;
+    }
+    if (build && lower_hex(build, 40)) p.build = build;
+    if (list && lower_hex(list, 12)) p.list = list;
     std::unordered_map<std::string, size_t> field_indices;
     for (Json f = fields->child; f; f = f->next) {
         Field item;
@@ -413,7 +448,7 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
         const char* id = string(member(r, "id")), *event = string(member(r, "event"));
         const Json meta = member(r, "meta");
         Rule rule;
-        if (!id || !*id || !event || !*event || (meta && !cJSON_IsBool(meta)) ||
+        if (!id || !*id || (v2 && !valid_id(id)) || !event || !*event || (meta && !cJSON_IsBool(meta)) ||
             !expression(member(r, "expr"), nums, field_indices, rule.expr) || p.by_id.contains(id)) {
             warnings.push_back("dropped rules[" + std::to_string(index) + "]: invalid or duplicate rule");
             continue;
@@ -421,6 +456,18 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
         rule.id = id;
         rule.event = event;
         rule.meta = cJSON_IsTrue(meta);
+        rule.title = id;
+        if (v2) {
+            const char* title = string(member(r, "title"));
+            const Json i18n = member(r, "i18n");
+            if (title && *title) rule.title = title;
+            if (cJSON_IsObject(i18n)) {
+                for (Json lang = i18n->child; lang; lang = lang->next) {
+                    if (const char* translated = string(member(lang, "title")); translated && *translated)
+                        rule.titles.emplace(lang->string, translated);
+                }
+            }
+        }
         p.by_id.emplace(id, p.rules.size());
         p.remember_vars(rule.expr);
         p.rules.push_back(std::move(rule));
@@ -430,6 +477,13 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
 
 size_t Rules::size() const { return impl_->rules.size(); }
 const char* Rules::game_id() const { return impl_->game_id.c_str(); }
+const std::string& Rules::build() const { return impl_->build; }
+const std::string& Rules::list_version() const { return impl_->list; }
+const std::string& Rules::title(const char* id, const std::string& language) const {
+    const auto& rule = impl_->rules[impl_->by_id.at(id)];
+    const auto translated = rule.titles.find(language);
+    return translated == rule.titles.end() ? rule.title : translated->second;
+}
 
 void Rules::start(uint64_t now, uint64_t interval, uint64_t settle) {
     impl_->interval = interval;
@@ -443,7 +497,9 @@ void Rules::save_loaded(uint64_t now) {
     impl_->quiet_until = std::max(impl_->quiet_until, deadline(now, impl_->settle));
 }
 
-void Rules::frame(uint64_t now, Reader& memory, Report report, void* user) {
+uint64_t Rules::quiet_until() const { return impl_->quiet_until; }
+bool Rules::due(uint64_t now) const { return now >= impl_->next_pass; }
+void Rules::frame(uint64_t now, Reader& memory, Report report, void* user, const EarnedIds* earned) {
     auto& p = *impl_;
     if (now < p.next_pass) return;
     p.next_pass = deadline(now, p.interval);
@@ -452,11 +508,11 @@ void Rules::frame(uint64_t now, Reader& memory, Report report, void* user) {
     for (auto& sample : p.field_values) sample.read = false;
     for (bool meta : {false, true}) {
         for (auto& r : p.rules) {
-            if (r.meta != meta) continue;
-            const auto value = p.eval(r.expr, memory);
+            if (r.meta != meta || (earned && earned->contains(r.id))) continue;
+            const auto value = p.eval(r.expr, memory, earned);
             if (!value) continue;
             const bool truth = *value != 0;
-            if (truth && !r.last) {
+            if (truth && (!r.last || earned)) {
                 r.fired = true;
                 report(r.id.c_str(), r.event.c_str(), now < p.quiet_until, user);
             }

@@ -68,6 +68,7 @@ struct LoadOptions {
 class Module {
 public:
     const std::string& name() const { return name_; }
+    const std::string& build_id() const { return build_id_; }   // first 20 bytes of the NSO ModuleId in hex, empty for an ELF
     uint64_t base() const { return base_; }
     uint64_t size() const { return size_; }                   // page-rounded span of the image
     uint64_t entry() const { return entry_; }                 // absolute address of e_entry, 0 if none
@@ -86,7 +87,9 @@ public:
 
 private:
     friend struct LoaderAccess;
+    friend Module* module_load_nso_memory(const void*, size_t, const LoadOptions&, std::string*);
     std::string name_;
+    std::string build_id_;
     uint64_t base_ = 0, size_ = 0, entry_ = 0;
     uint64_t bias_ = 0;        // added to every ELF virtual address (ET_DYN: the load base; ET_EXEC: 0)
     bool linked_ = false;

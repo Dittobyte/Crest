@@ -31,6 +31,7 @@ Crest.ini
 controls.ini
 # Player-supplied achievement rules contain game-specific data.
 achievements.json
+/achievements/
 pipeline_cache.bin
 pipeline_keys.bin
 save/

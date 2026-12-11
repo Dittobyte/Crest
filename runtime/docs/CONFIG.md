@@ -18,7 +18,7 @@ Rules:
 ## Topics
 
 - [Files, folders and the log](#files-folders-and-the-log) (17)
-- [Achievements](#achievements) (4)
+- [Achievements](#achievements) (7)
 - [Mods and mod compatibility](#mods-and-mod-compatibility) (10)
 - [Fortune's Weave: picture, game options and menus](#fortunes-weave-picture-game-options-and-menus) (24)
 - [Frame rate, pacing and latency](#frame-rate-pacing-and-latency) (28)
@@ -68,12 +68,15 @@ from the Linux root, so a Proton and native run can use the same INI. Other driv
 
 ## Achievements
 
-The rules file is supplied by the player. These settings are read at start.
+These settings are read at start. Achievement checks default to on as an exception to the off-by-default rule. With usable rules, the default interval costs a few hundred guest reads per second.
 
 | Section | Key | Kind | Default | Environment variable | Read by | Meaning |
 |---|---|---|---|---|---|---|
-| `achievements` | `enable` | Setting | `0` | `NXRT_ACHIEVEMENTS_ENABLE` | `src/achievements/achievements.cpp` | `1` enables rule-driven reporting to RecompLauncher. |
-| `achievements` | `rules` | Setting | `achievements.json` | `NXRT_ACHIEVEMENTS_RULES` | `src/achievements/achievements.cpp` | A `crest-achievement-rules/1` JSON file, relative to the run folder unless absolute. If the file is missing or invalid, reporting stays off. |
+| `achievements` | `enable` | Setting | `1` | `NXRT_ACHIEVEMENTS_ENABLE` | `src/achievements/achievements.cpp` | `0` disables achievement checks, storage, notices and service requests. |
+| `achievements` | `share` | Setting | `1` | `NXRT_ACHIEVEMENTS_SHARE` | `src/achievements/achievements.cpp` | Report earned IDs to the configured service after the one-time on-screen notice. `0` keeps progress local and still permits rule downloads. |
+| `achievements` | `service` | Setting | empty | `NXRT_ACHIEVEMENTS_SERVICE` | `src/achievements/achievements.cpp` | Base URL for automatic rule downloads and shared counts. Empty disables service requests. Use HTTPS, or HTTP to `127.0.0.1:<port>` or `localhost:<port>` for local tests. |
+| `achievements` | `messages` | Setting | `1` | `NXRT_ACHIEVEMENTS_MESSAGES` | `src/achievements/achievements.cpp` | Show unlock and save progress notices in the overlay. The one-time sharing notice is controlled by sharing. |
+| `achievements` | `rules` | Setting | `achievements/achievements.json` | `NXRT_ACHIEVEMENTS_RULES` | `src/achievements/achievements.cpp` | Override the cache with a `crest-achievement-rules/2` or `/1` JSON file, relative to the run folder unless absolute. |
 | `achievements` | `interval_ms` | Setting | `1000` | `NXRT_ACHIEVEMENTS_INTERVAL_MS` | `src/achievements/achievements.cpp` | Minimum time between rule checks, in milliseconds (at least 1). Checks happen on game presents. |
 | `achievements` | `settle_ms` | Setting | `10000` | `NXRT_ACHIEVEMENTS_SETTLE_MS` | `src/achievements/achievements.cpp` | For this many milliseconds after start or a save read, new matches are reported as already earned. `0` disables the window. |
 

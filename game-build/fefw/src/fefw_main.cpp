@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "nxrt/pgo.h"
+#include "nxrt/achievements.h"
 #include "nxrt/boot_gpu.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_info.h"
@@ -837,6 +838,7 @@ int fefw_run(int argc, char** argv) {
         if (m->base() != g.nx->base) die("module %s is mapped at a base different from the one the library was lifted for", g.file);
         const nxrt::RegResult r = nxrt::nxmodule_register(m, g.nx, *g.abi);
         if (!r.ok()) die("lifted module %s refused: %s", g.file, r.message.c_str());
+        if (is_main) nxrt::ach::main_loaded(m->build_id());
         NXLOG_I("boot", "module %s at 0x%llx (%s)", g.file, static_cast<unsigned long long>(m->base()), path.c_str());
     }
 

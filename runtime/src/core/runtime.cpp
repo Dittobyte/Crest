@@ -134,6 +134,7 @@ void shutdown() {
     if (!g_up) return;
     NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
     runlog_end("shutdown", 0, true);
+    ach::shutdown();
     timestep::shutdown();
     tt::shutdown();
     prof_sampler_stop();

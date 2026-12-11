@@ -6,9 +6,16 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace nxrt::ach {
+
+using EarnedIds = std::unordered_set<std::string>;
+
+bool lower_hex(std::string_view text, size_t digits);
+bool valid_id(std::string_view id);
+bool json_has_nul(std::string_view text);
 
 struct Reader {
     virtual ~Reader() = default;
@@ -26,9 +33,14 @@ public:
 
     size_t size() const;
     const char* game_id() const;
+    const std::string& build() const;
+    const std::string& list_version() const;
+    const std::string& title(const char* id, const std::string& language) const;
     void start(uint64_t now_ms, uint64_t interval_ms, uint64_t settle_ms);
     void save_loaded(uint64_t now_ms);
-    void frame(uint64_t now_ms, Reader& memory, Report report, void* user);
+    uint64_t quiet_until() const;
+    bool due(uint64_t now_ms) const;
+    void frame(uint64_t now_ms, Reader& memory, Report report, void* user, const EarnedIds* earned = nullptr);
 
 private:
     struct Impl;

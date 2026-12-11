@@ -31,6 +31,7 @@
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
+#include "nxrt/achievements.h"
 #include "nxrt/config.h"
 #include "nxrt/gpu_capture.h"
 #include "nxrt/input_source.h"
@@ -357,7 +358,7 @@ struct Overlay::Impl {
     std::string mods_text;
     double mods_since_s = -1.0, mods_read_s = -1e9;
     bool mods_note_visible(double now_s);
-    void draw_mods_note(const FrameInfo& f);
+    float draw_top_notice(const FrameInfo& f, const std::string& text, float offset, ImU32 color);
     void draw_note(const FrameInfo& f);
 
     // The on-screen keyboard (services_api.h swkbdui). kb_mu guards the question and its text: key events edit it on the game's main thread,
@@ -1361,16 +1362,18 @@ bool Overlay::Impl::mods_note_visible(double now_s) {
     return now_s - mods_since_s < kModsNoteSeconds;
 }
 
-void Overlay::Impl::draw_mods_note(const FrameInfo& f) {
+float Overlay::Impl::draw_top_notice(const FrameInfo& f, const std::string& text, float offset, ImU32 color) {
     ImFont* font = ImGui::GetFont();
     const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 50.f), 13.f, 32.f);
     const float pad = size * 0.5f;
-    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, mods_text.c_str());
     const float W = static_cast<float>(f.extent.width);
-    const float x0 = (W - sz.x) * 0.5f - pad, y0 = size;
+    const float wrap = std::max(size, W - 4.f * pad);
+    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, wrap, text.c_str());
+    const float x0 = (W - sz.x) * 0.5f - pad, y0 = size + offset;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + sz.x + 2.f * pad, y0 + sz.y + 2.f * pad), IM_COL32(0, 0, 0, 170), size * 0.3f);
-    dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 200, 80, 255), mods_text.c_str());
+    dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), color, text.c_str(), nullptr, wrap);
+    return sz.y + 3.f * pad;
 }
 
 void Overlay::Impl::draw_note(const FrameInfo& f) {
@@ -1397,9 +1400,10 @@ void Overlay::draw(const FrameInfo& f) {
     const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
     const bool note_on = s.note_visible(now_s) && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool mods_on = s.mods_note_visible(now_s) && !s.ctx.renderer->capture_pending();
+    const std::string achievement = s.ctx.renderer->capture_pending() ? std::string{} : ach::overlay_notice();
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
-    if (!s.visible && !counter_on && !note_on && !mods_on && !ptr_on && !kb_on) {
+    if (!s.visible && !counter_on && !note_on && !mods_on && achievement.empty() && !ptr_on && !kb_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -1444,7 +1448,8 @@ void Overlay::draw(const FrameInfo& f) {
     if (kb_on) s.draw_keyboard(now_s);
     if (show_counter) s.draw_counter(f, now_s);
     if (note_on) s.draw_note(f);
-    if (mods_on) s.draw_mods_note(f);
+    const float notice_offset = mods_on ? s.draw_top_notice(f, s.mods_text, 0.f, IM_COL32(255, 200, 80, 255)) : 0.f;
+    if (!achievement.empty()) s.draw_top_notice(f, achievement, notice_offset, IM_COL32(255, 255, 255, 255));
     if (ptr_on) {   // a plain arrow, white with a dark outline, sized with the frame height
         const float k = std::max(1.f, static_cast<float>(f.extent.height) / 720.f);
         const float x = s.ptr_x.load(std::memory_order_relaxed), y = s.ptr_y.load(std::memory_order_relaxed);
@@ -1484,6 +1489,7 @@ void Overlay::draw(const FrameInfo& f) {
     } else {
         render_into(f.view, VK_ATTACHMENT_LOAD_OP_LOAD);
     }
+    if (!achievement.empty()) ach::overlay_notice_drawn(achievement);
     s.drawn++;
     ImGui::SetCurrentContext(prev);
 }

@@ -11,9 +11,10 @@ add_library(rl_achievements STATIC
 target_include_directories(rl_achievements PUBLIC "${_rl}/include"
     PRIVATE "${_rc}/include" "${_rc}/src" "${_rl}/third_party/cjson")
 target_compile_definitions(rl_achievements PRIVATE RC_DISABLE_LUA)
-set_target_properties(rl_achievements PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+set_target_properties(rl_achievements PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 if(WIN32)
     target_compile_options(rl_achievements PRIVATE /w)
+    target_link_libraries(nxrt PRIVATE bcrypt winhttp)
 else()
     target_compile_options(rl_achievements PRIVATE -w)
     find_package(Threads REQUIRED)

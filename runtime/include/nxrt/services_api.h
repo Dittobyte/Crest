@@ -96,6 +96,7 @@ bool add_runtime_edit(const char* owner, bool (*match)(const std::string& key), 
 // ---- acc (acc.cpp) ----------------------------------------------------------------------------------------------------------------
 namespace accapi {
 void user_uid(uint64_t* hi, uint64_t* lo);   // the one local user (profile())
+bool opened_user_uid(uint64_t& hi, uint64_t& lo);   // current account selection, if any
 }
 
 }  // namespace nxrt::services

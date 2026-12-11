@@ -289,6 +289,7 @@ void setup_sys(ipc::Service& s) {
 }  // namespace
 
 void register_acc() {
+    acc_reset();
     add("acc:u0", [] { return make_iface("acc:u0", setup_app); });
     add("acc:u1", [] { return make_iface("acc:u1", setup_sys); });
 }
@@ -299,6 +300,15 @@ void acc_reset() {
 }
 
 namespace accapi {
+bool opened_user_uid(uint64_t& hi, uint64_t& lo) {
+    auto& accounts = state();
+    std::lock_guard lk(accounts.mu);
+    if (accounts.opened.empty() || accounts.opened.back().null()) return false;
+    hi = accounts.opened.back().hi;
+    lo = accounts.opened.back().lo;
+    return true;
+}
+
 void user_uid(uint64_t* hi, uint64_t* lo) {
     const TitleProfile& p = profile();
     if (hi) *hi = p.user_uid_hi;
