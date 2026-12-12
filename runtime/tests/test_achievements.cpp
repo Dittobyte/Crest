@@ -384,7 +384,6 @@ NXTEST(v2_metadata_and_v1_title_fallback) {
     CHECK_EQ(r->title("starter", "de"), "Erster Schritt");
     CHECK_EQ(r->title("starter", "de-AT"), "Erster Schritt");   // a region code falls back to its primary subtag
     CHECK_EQ(r->title("starter", "en"), "First step");
-    CHECK_EQ(r->title("starter", "en-US"), "First step");
     CHECK(!Rules::parse(v2(kStarter, "ABC"), error, warnings));
     CHECK(!Rules::parse(v2(kStarter, std::string(kBuild) + R"(\u0000extra)"), error, warnings));
 

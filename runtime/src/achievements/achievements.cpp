@@ -52,6 +52,8 @@ std::string title_language() {
     return services::language_code(services::profile().language);
 }
 
+std::atomic<uint64_t> g_notice_serial{0};
+
 bool has_env(const char* key) {
     const char* value = std::getenv(key);
     return value && *value;
@@ -225,7 +227,7 @@ private:
 struct Session {
     fs::path folder;
     Progress progress;
-    std::string version, language, service, build;
+    std::string version, language, service, build;   // language: resolved on the first unlock (title_language)
     uint64_t interval, settle;
     bool messages, share, sound;
     std::vector<float> chime;   // made once at start when [achievements] sound is on
@@ -243,14 +245,13 @@ struct Session {
     std::unordered_map<std::string, std::unordered_map<std::string, bool>> pending_unlocks;
     std::vector<std::string> save_titles;
     std::deque<Notice> notices;
-    uint64_t notice_serial = 0;
     std::optional<uint64_t> notice_at, share_shown_at;
     bool submitted = false;
     bool progress_warning = false;
 
     Session(fs::path run, const char* app_version)
         : folder(std::move(run) / "achievements"), progress(folder), version(app_version),
-          language(title_language()), service(config_get_str("achievements", "service")),
+          service(config_get_str("achievements", "service")),
           interval(std::max<int64_t>(1, config_get_int("achievements", "interval_ms", 1000))),
           settle(std::max<int64_t>(0, config_get_int("achievements", "settle_ms", 10000))),
           messages(config_get_bool("achievements", "messages", true)), share(config_get_bool("achievements", "share", true)),
@@ -336,7 +337,7 @@ struct Session {
     }
 
     void queue(Notice notice) {
-        notice.serial = ++notice_serial;
+        notice.serial = ++g_notice_serial;   // process-wide, so a later session never repeats the serial still on screen
         notices.push_back(std::move(notice));
     }
 
@@ -356,6 +357,8 @@ struct Session {
             return false;
         }
         if (result == Progress::Earn::Added && messages) {
+            // Resolved here, not at init: the game profile behind it is cached on first use, after the host's last config_set.
+            if (language.empty()) language = title_language();
             const auto& title = rules->title(id.c_str(), language);
             if (earlier) save_titles.push_back(title);
             else queue(unlock_message(title, id, counts));

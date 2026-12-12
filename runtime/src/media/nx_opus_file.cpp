@@ -93,7 +93,7 @@ bool decode_nx_opus(const std::vector<uint8_t>& file, std::vector<float>& interl
     const size_t end = pos + data_size;
 
     const OpusApi& opus = opus_api();
-    if (!opus.ok()) return fail("libopus.so.0 not found");
+    if (!opus.ok()) return fail("libopus.so.0 could not be loaded");
     int status = OPUS_OK;
     std::unique_ptr<OpusDecoder, decltype(opus.decoder_destroy)> decoder(opus.decoder_create(kRate, ch, &status), opus.decoder_destroy);
     if (!decoder) return fail(opus.str_error(status));
