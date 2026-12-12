@@ -9,6 +9,9 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
+/// Play's explanations of the exit codes for a DLL the game could not load (rusttext.js translates them).
+pub const DLL_MISSING: &str = "Crest.exe could not start: a file it needs (fefw_rt.dll next to it) is missing. An antivirus may have removed it: restore it from the antivirus's quarantine and allow the game's folder, or unpack the release package again.";
+pub const DLL_MISMATCH: &str = "Crest.exe could not start: it and fefw_rt.dll are from different versions. Open Setup: if it asks for a build, press Set up; if not, unpack the release package again.";
 /// Files the launcher may open for the player, by name, inside the run folder (the runtime writes the reports next to the log).
 pub const REPORT_FILES: [&str; 4] = ["Crest_crash.txt", "Crest_freeze.txt", "Crest_fatal.txt", "Crest.log"];
 
@@ -290,6 +293,13 @@ pub fn game_command(exe: &Path, dir: &Path, launcher_dir: &Path, runner: &[Strin
 }
 
 /// `launcher_dir`: the folder the package's upscalers/ is in (the AppImage's folder, not its mount).
+/// Whether Play makes the automatic save backup (saves.rs) before the game starts: the launcher's setting, set by main.rs's play before
+/// each start (also when the game starts after a pipeline build).
+static AUTO_BACKUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub fn set_auto_backup(on: bool) {
+    AUTO_BACKUP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn start(app: &AppHandle, exe: &Path, game_dir: &Path, launcher_dir: &Path, minimize: bool, runner_setting: &str) -> Result<(), String> {
     if busy(app) {
         return Err("The game is already running.".into());
@@ -306,6 +316,15 @@ pub fn start(app: &AppHandle, exe: &Path, game_dir: &Path, launcher_dir: &Path, 
     let launcher_dir = launcher_dir.to_path_buf();
     set_status(app, Status { state: "running".into(), message: format!("Starting {name}..."), ..Default::default() });
     std::thread::spawn(move || {
+        // a copy of the saves first, when one is due (the first Play, a new launcher, Set up built the game again, a day passed): it
+        // never stops the game from starting
+        if AUTO_BACKUP.load(std::sync::atomic::Ordering::Relaxed) {
+            match crate::saves::auto_backup(&dir, &exe, env!("CARGO_PKG_VERSION")) {
+                Ok(Some(b)) => eprintln!("saves: backed up as {} ({} files)", b.name, b.files),
+                Ok(None) => {}
+                Err(e) => eprintln!("saves: no backup before play: {e}"),
+            }
+        }
         let mut cmd = game_command(&exe, &dir, &launcher_dir, &runner, native);
         let started = SystemTime::now();
         let mut child = match cmd.spawn() {
@@ -340,7 +359,17 @@ pub fn start(app: &AppHandle, exe: &Path, game_dir: &Path, launcher_dir: &Path, 
         let mut other_fatal = fatal_text.filter(|_| !cpu_fatal).map(|t| fatal_message(&t)).filter(|m| !m.is_empty());
         // a crash report that starts with the cause the game found beforehand (an incomplete dump, #64)
         if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "Crest_crash.txt") {
-            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("Crest_crash.txt")).unwrap_or_default());
+            let report = std::fs::read_to_string(dir.join("Crest_crash.txt")).unwrap_or_default();
+            other_fatal = likely_cause(&report);
+            // a crash inside a code mod's DLL (the report's "  in <module>+0x" line), by this run's code-mod results
+            if other_fatal.is_none() {
+                let since = started.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0).saturating_sub(2);
+                if let Some((folder, dll)) = crate::mods::last_run(&dir).filter(|r| r.at >= since).and_then(|r| crate::mods::crashed_in(&report, &r)) {
+                    other_fatal = Some(format!(
+                        "The game stopped inside the code mod {folder} ({dll}). Switch its exefs part off on the Mods page and play again; if the game then runs, the mod may not work with this version."
+                    ));
+                }
+            }
         }
         let message = match (&wait_err, code) {
             (Some(e), _) => format!("Lost track of {name}: {e}"),
@@ -351,6 +380,11 @@ pub fn start(app: &AppHandle, exe: &Path, game_dir: &Path, launcher_dir: &Path, 
                 Some(_) => format!("{name} stopped before the game started: it was built for a processor with features this one lacks (Crest_fatal.txt says which). Run Set up again: it builds the version of the game for this processor."),
                 None => format!("{name} stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). Crest_fatal.txt says which."),
             },
+            // Windows could not load a DLL the game needs (STATUS_DLL_NOT_FOUND), or one is from another version
+            // (STATUS_ENTRYPOINT_NOT_FOUND / STATUS_ORDINAL_NOT_FOUND): most often an antivirus took fefw_rt.dll away, or an update
+            // replaced it while Crest.exe stayed the older build. Crest.exe only: the native Linux game has no such codes.
+            (None, Some(c)) if name.ends_with(".exe") && c as u32 == 0xC000_0135 => DLL_MISSING.to_string(),
+            (None, Some(c)) if name.ends_with(".exe") && matches!(c as u32, 0xC000_0139 | 0xC000_0138) => DLL_MISMATCH.to_string(),
             (None, Some(c)) => format!("{name} exited with code {} (0x{:08X}).", c, c as u32),
             (None, None) => format!("{name} was ended by the system."),
         };

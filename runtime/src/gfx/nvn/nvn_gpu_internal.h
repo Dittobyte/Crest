@@ -38,6 +38,7 @@ bool paced_play(uint64_t grace);
 int resid_pressure_percent();
 void flush_caches();              // writes the pipeline cache to disk now (the key file is appended as pipelines are created)
 gfx::Device& device();
+bool device_ready();   // false until the GPU back end has a device (device() would read through a null pointer): unit tests, early calls
 VkDevice vkdev();
 
 struct Counters {
@@ -106,6 +107,10 @@ struct Frame {
 // False (nothing done) when the submission cannot be split (batched submits, a pending pool copy, a frame that is not a slot's).
 bool split_submission(Frame& f);
 uint64_t split_count();   // command buffers handed over early so far
+// [nvn] split_submit_ms = auto: split_auto_on() says the mode is chosen (and splits are possible: not under batched submits); split_auto_now()
+// (render thread, at a pass boundary at least 1 ms into a part) is true while recent presents waited on the GPU.
+bool split_auto_on();
+bool split_auto_now();
 
 // [gfx] async_compute: the submission f belongs to reads what the async queue wrote up to timeline value `value` of `sem` (one semaphore);
 // its vkQueueSubmit2 waits for it. The highest value asked for wins.
@@ -350,6 +355,11 @@ bool tex_standin_swap_pending(Texture* t);
 bool tex_first_upload_uncompressed_deferrable(Texture* t);
 // Sampled image view for a binding (cached). Null when impossible (the caller binds the dummy view).
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
+// [nvn] tex_set_memo: the texture's image record's view generation (new when the record is made and whenever its views are dropped,
+// never repeated; 0: no usable image): a kept view is still valid while it holds. And the residency marks tex_sampled_view leaves for a
+// use. Render thread.
+uint64_t tex_view_gen(Texture* t);
+void tex_note_sampled(Texture* t);
 // A float-declared sampler over this texture (the view format `requested`, UNDEFINED: the image's own): 0 when a float view gives the
 // shader the texel bits (float formats; 32-bit integer ones through their float alias), else 2 / 3: signed / unsigned integers that only
 // an integer view can read, so the shader needs its sampler retyped (spirv_int_samplers) and the binding an integer view.

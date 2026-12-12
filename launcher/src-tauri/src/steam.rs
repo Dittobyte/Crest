@@ -474,6 +474,28 @@ mod tests {
         assert_eq!(get("HOME"), None);
         assert!(crate::setup::appimage_fixes(&env[1..]).is_empty());
         assert!(crate::setup::appimage_fixes(&[v("APPDIR", "C:\\Apps"), v("PATH", "C:\\Apps\\bin;C:\\Windows")]).is_empty());
+        // RecompLauncher starts the unpacked AppImage's AppRun: no APPIMAGE, RECOMPLAUNCHER=1, APPDIR the game's folder
+        let rl = [
+            v("APPDIR", "/home/deck/Games/Crest"),
+            v("RECOMPLAUNCHER", "1"),
+            v("LD_LIBRARY_PATH", "/home/deck/Games/Crest/usr/lib:/usr/lib"),
+            v("PYTHONHOME", "/home/deck/Games/Crest/usr/"),
+            v("HOME", "/home/deck"),
+            v("TMPDIR", "/home/deck/Games/Crest/.recomplauncher-tmp"),
+            v("RECOMPLAUNCHER_DATA", "/home/deck/Games/Crest/recompdata"),
+            v("MANGOHUD_CONFIGFILE", "/home/deck/Games/Crest2/mango.conf"),
+        ];
+        let f = crate::setup::appimage_fixes(&rl);
+        let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, x)| x.clone());
+        assert_eq!(get("APPDIR"), Some(None));
+        assert_eq!(get("PYTHONHOME"), Some(None));
+        assert_eq!(get("LD_LIBRARY_PATH"), Some(Some("/usr/lib".into())));
+        assert_eq!(get("RECOMPLAUNCHER"), None);
+        assert_eq!(get("TMPDIR"), None);
+        assert_eq!(get("RECOMPLAUNCHER_DATA"), None);
+        assert_eq!(get("MANGOHUD_CONFIGFILE"), None);
+        assert_eq!(get("HOME"), None);
+        assert!(crate::setup::appimage_fixes(&[v("APPDIR", "/opt/x"), v("RECOMPLAUNCHER", "0")]).is_empty());
     }
 
     #[test]

@@ -5,6 +5,7 @@
  "base_ini": "D:\\Crest-run\\Crest.ini",
  "run_dir": "D:\\Crest-run",
  "saves": "D:\\Crest-src\\work\\tests\\saves\\test_build",
+ "out_root": "",
  "routes": ["D:\\Crest-src\\work\\perf\\routes"],
  "timeout_s": 900,
  "env": {},
