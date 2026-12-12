@@ -515,7 +515,12 @@ const std::string& Rules::sound_path() const { return impl_->sound_path; }
 float Rules::sound_gain() const { return impl_->sound_gain; }
 const std::string& Rules::title(const char* id, const std::string& language) const {
     const auto& rule = impl_->rules[impl_->by_id.at(id)];
-    const auto translated = rule.titles.find(language);
+    // Exact code first ("pt-BR"), then its primary subtag ("pt"), then the rule's own title.
+    auto translated = rule.titles.find(language);
+    if (translated == rule.titles.end()) {
+        const auto dash = language.find('-');
+        if (dash != std::string::npos) translated = rule.titles.find(language.substr(0, dash));
+    }
     return translated == rule.titles.end() ? rule.title : translated->second;
 }
 

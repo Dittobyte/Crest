@@ -101,7 +101,7 @@ class SystemHttp final : public Http {
     HttpReply request(const std::string& url, const std::string* body, size_t limit) override {
         // Only curl gets the body, through stdin. No shell, curlrc, redirects or URLs on stdin.
         std::vector<std::string> args{
-            "curl", "-q", "--silent", "--show-error", "--stderr", "/dev/null", "--fail-with-body",
+            "curl", "-q", "--silent", "--show-error", "--stderr", "/dev/null",
             "--globoff", "--proto", "=https,http", "--noproxy", "localhost,127.0.0.1",
             "--connect-timeout", "5", "--max-time", "10",
             "--max-filesize", std::to_string(limit), "--write-out", "\n%{http_code}", "--url", url
@@ -150,9 +150,8 @@ class SystemHttp final : public Http {
         int exit_status = 0;
         pid_t result;
         do result = waitpid(child, &exit_status, 0); while (result < 0 && errno == EINTR);
-        // --fail-with-body returns 22 for an HTTP error, retaining its status and body.
-        if (!complete || result != child || !WIFEXITED(exit_status) ||
-            (WEXITSTATUS(exit_status) != 0 && WEXITSTATUS(exit_status) != 22) || output.size() < 4) return {};
+        // Without --fail (or --fail-with-body, curl 7.76+) an HTTP error still exits 0 with its body; the status comes from --write-out.
+        if (!complete || result != child || !WIFEXITED(exit_status) || WEXITSTATUS(exit_status) != 0 || output.size() < 4) return {};
 
         const auto size = output.size() - 4;
         const auto end = output.data() + output.size();

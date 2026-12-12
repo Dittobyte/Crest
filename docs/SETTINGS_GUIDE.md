@@ -77,7 +77,7 @@ settle_ms = 10000
 ```
 
 Set `enable = 0` to turn achievements off or `messages = 0` to hide unlock and save progress notices. Crest groups new unlocks
-during the `settle_ms` window after startup or a save read. Titles use the configured UI language when the rules include it.
+during the `settle_ms` window after startup or a save read. Titles use the game's language (or `[gfx] ui_language` when that names one) when the rules include it.
 
 Rules in `crest-achievement-rules/2` may include an optional top-level `"sound": { "romfs": "/Sound/test.opus", "gain": 0.8 }`.
 Use an absolute, case-sensitive path within RomFS and a Nintendo Opus file (48 kHz mono or stereo, up to 30 seconds).

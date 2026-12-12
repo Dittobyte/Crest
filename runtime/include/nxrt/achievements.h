@@ -12,6 +12,7 @@ struct Notice {
     std::string title;          // e.g. the achievement's title
     std::string detail;         // e.g. "25% of players have it"; may be empty
     uint32_t duration_ms = 0;   // how long the engine keeps it up once drawn (the overlay fades it out at the end)
+    uint64_t serial = 0;        // set when queued: two messages with the same text still count as two (the overlay restarts its fade)
     bool empty() const { return title.empty(); }
     std::string text() const;   // the three parts on one line ("label: title, detail"), for logs and tests
     bool operator==(const Notice&) const = default;

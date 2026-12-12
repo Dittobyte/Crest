@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -37,6 +38,18 @@ std::atomic<bool> g_test_tools{false};
 uint64_t now_ms() {
     using namespace std::chrono;
     return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+// Language for translated titles: [gfx] ui_language when it names one, else the game's language ([system] language, the
+// launcher's pick or the host's display language; services::profile()), as its code ("de", "en-US", ...).
+std::string title_language() {
+    std::string ui = config_get_str("gfx", "ui_language", "auto");
+    const auto first = ui.find_first_not_of(" \t"), last = ui.find_last_not_of(" \t");
+    ui = first == std::string::npos ? std::string{} : ui.substr(first, last - first + 1);
+    std::string lowered = ui;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!ui.empty() && lowered != "auto") return ui;
+    return services::language_code(services::profile().language);
 }
 
 bool has_env(const char* key) {
@@ -230,13 +243,14 @@ struct Session {
     std::unordered_map<std::string, std::unordered_map<std::string, bool>> pending_unlocks;
     std::vector<std::string> save_titles;
     std::deque<Notice> notices;
+    uint64_t notice_serial = 0;
     std::optional<uint64_t> notice_at, share_shown_at;
     bool submitted = false;
     bool progress_warning = false;
 
     Session(fs::path run, const char* app_version)
         : folder(std::move(run) / "achievements"), progress(folder), version(app_version),
-          language(config_get_str("gfx", "ui_language", "auto")), service(config_get_str("achievements", "service")),
+          language(title_language()), service(config_get_str("achievements", "service")),
           interval(std::max<int64_t>(1, config_get_int("achievements", "interval_ms", 1000))),
           settle(std::max<int64_t>(0, config_get_int("achievements", "settle_ms", 10000))),
           messages(config_get_bool("achievements", "messages", true)), share(config_get_bool("achievements", "share", true)),
@@ -321,7 +335,10 @@ struct Session {
         if (share) consent.emplace(folder);
     }
 
-    void queue(Notice notice) { notices.push_back(std::move(notice)); }
+    void queue(Notice notice) {
+        notice.serial = ++notice_serial;
+        notices.push_back(std::move(notice));
+    }
 
     void flush_save() {
         if (save_titles.empty()) return;

@@ -382,7 +382,9 @@ NXTEST(v2_metadata_and_v1_title_fallback) {
     CHECK_EQ(r->build(), kBuild);
     CHECK_EQ(r->list_version(), kList);
     CHECK_EQ(r->title("starter", "de"), "Erster Schritt");
+    CHECK_EQ(r->title("starter", "de-AT"), "Erster Schritt");   // a region code falls back to its primary subtag
     CHECK_EQ(r->title("starter", "en"), "First step");
+    CHECK_EQ(r->title("starter", "en-US"), "First step");
     CHECK(!Rules::parse(v2(kStarter, "ABC"), error, warnings));
     CHECK(!Rules::parse(v2(kStarter, std::string(kBuild) + R"(\u0000extra)"), error, warnings));
 
@@ -484,6 +486,17 @@ NXTEST(overlay_live_save_batch_and_single_save) {
     const auto earned = disk.folder / "accounts/default/earned.tsv";
     REQUIRE(fs::remove(earned));
     {
+        // ui_language left at auto: titles follow the game's language ([system] language).
+        ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 0\n[system]\nlanguage = German\n[title]\nsupported_languages = AmericanEnglish,German\n");
+        nxrt::services::profile_reload();
+        nxrt::ach::init(kVersion);
+        CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
+        CHECK_EQ(overlay_notice().text(), "Achievement unlocked: Erster Schritt, 25% of players have it");
+        nxrt::ach::shutdown();
+    }
+    nxrt::services::profile_reload();
+    REQUIRE(fs::remove(earned));
+    {
         ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 30\n");
         nxrt::ach::init(kVersion);
         nxrt::ach::frame();
@@ -495,13 +508,16 @@ NXTEST(overlay_live_save_batch_and_single_save) {
     REQUIRE(fs::remove(earned));
     REQUIRE(write_atomic(disk.run / "test-rules.json", v2(kStarter)));
     {
-        ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 30\n");
+        // English pinned: with ui_language auto the title follows the game's language, which otherwise comes from the host locale.
+        ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 30\n[system]\nlanguage = AmericanEnglish\n");
+        nxrt::services::profile_reload();
         nxrt::ach::init(kVersion);
         nxrt::ach::frame();
         CHECK(pump_until([] { return !overlay_notice().empty(); }, 500ms));
         CHECK_EQ(overlay_notice().text(), "From your save: First step");
         nxrt::ach::shutdown();
     }
+    nxrt::services::profile_reload();
     REQUIRE(fs::remove(earned));
     {
         ConfigScope ini("[achievements]\nrules = test-rules.json\nsettle_ms = 0\nmessages = 0\n");
