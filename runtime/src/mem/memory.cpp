@@ -1260,4 +1260,22 @@ VmInfo vm_query(uint64_t addr) {
     return VmInfo{0, gap_end, kMemFree, 0};
 }
 
+bool vm_try_readable(uint64_t addr, uint64_t size) {
+    if (!addr || !size || addr >= kVmEnd || size > kVmEnd - addr) return false;
+    std::unique_lock lk(g_vm_mu, std::try_to_lock);
+    if (!lk) return false;
+    auto it = g_vm.upper_bound(addr);
+    if (it == g_vm.begin()) return false;
+    --it;
+    const uint64_t end = addr + size;
+    for (;;) {
+        const auto& b = it->second;
+        const uint64_t block_end = b.addr + b.size;
+        if (!(b.perm & 1) || addr >= block_end) return false;
+        if (end <= block_end) return true;
+        if (++it == g_vm.end() || it->first != block_end) return false;
+        addr = block_end;
+    }
+}
+
 }  // namespace nxrt::mem

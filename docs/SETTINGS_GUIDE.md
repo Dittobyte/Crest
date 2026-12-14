@@ -58,6 +58,42 @@ The defaults handle mods made for Eden, yuzu, fefw-recomp and EmblemWeave the wa
 Being tested (off by default, for mods that behave differently here than on Eden): `[fs] mod_name_case = exact`,
 `[mods] exefs_order = eden` and `[memory] unmapped_eden = true`. CONFIG.md explains each one.
 
+## Achievements
+
+Achievements are on by default, an exception to Crest's off-by-default rule. With a rules file, the default check interval costs a few
+hundred guest reads per second. Crest reads `achievements/achievements.json` from the run folder and stores progress in
+`achievements/accounts/<account>/earned.tsv`. An explicit `rules` path in `Crest.ini` overrides the cache and can be absolute or
+relative to the run folder. Crest accepts `crest-achievement-rules/2` and `/1`, which uses IDs as display titles.
+
+```ini
+[achievements]
+enable = 1
+messages = 1
+sound = 1
+share = 1
+service =
+interval_ms = 1000
+settle_ms = 10000
+```
+
+Set `enable = 0` to turn achievements off or `messages = 0` to hide unlock and save progress notices. Crest groups new unlocks
+during the `settle_ms` window after startup or a save read. Titles use the game's language (or `[gfx] ui_language` when that names one) when the rules include it.
+
+Rules in `crest-achievement-rules/2` may include an optional top-level `"sound": { "romfs": "/Sound/test.opus", "gain": 0.8 }`.
+Use an absolute, case-sensitive path within RomFS and a Nintendo Opus file (48 kHz mono or stereo, up to 30 seconds).
+`gain` is optional and accepts values from 0 to 2, with a default of 1. The synthesized chime plays if the rules name no sound,
+the sound is unavailable, or libopus is absent. If the background load fails, the first notice triggers one retry for later
+notices. Set `sound = 0` for silent messages.
+
+`service` is empty by default, which makes no service requests. When set to an HTTPS base URL, Crest downloads matching rules in
+the background and caches them for the next start. A session without rules can use a successful download immediately. Native Linux
+uses the system `curl`. After a one-time notice and a 10-second delay, Crest can report progress for shared counts. Set `share = 0`
+to keep progress local while still receiving rule downloads. See [Legal](../LEGAL.md#achievement-sharing) for the data sent.
+
+RecompLauncher sessions also report live and previously earned events through the launcher SDK. Running a developer test script or
+using its memory write tool marks the launcher session Casual. Set `RL_ACH_TEST` to a launcher-format list or to `1` to test
+launcher events outside the launcher. The SDK writes `rl_achievements_test.log` in the run folder.
+
 ## Graphics presets
 
 A preset is not a key of its own. Picking one (launcher **Picture** tab, F1 **Graphics**, or Recomp Options **Graphics**) writes

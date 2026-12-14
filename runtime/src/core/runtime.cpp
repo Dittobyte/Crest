@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "nxrt/achievements.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_limit.h"
@@ -85,6 +86,7 @@ bool init(const InitOptions& opt) {
     }
     if (opt.memguard) memguard_start();
     if (opt.watchdog) watchdog_start();
+    if (ok) ach::init(opt.app_version ? opt.app_version : app_build());
     config_log_effective();
     experimental_start();       // the Experimental tab's features that are on: a log line and a freeze-dump line (src/diag/experimental.cpp)
     runlog_start();             // run record for tests ([diag] run_events, event_ring, telemetry_s, ...; [dev] profile); a no-op when unset
@@ -134,6 +136,7 @@ void shutdown() {
     if (!g_up) return;
     NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
     runlog_end("shutdown", 0, true);
+    ach::shutdown();
     timestep::shutdown();
     tt::shutdown();
     prof_sampler_stop();

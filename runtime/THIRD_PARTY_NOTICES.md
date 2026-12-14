@@ -9,6 +9,15 @@ The nxrt files below name SuperMarioWonderRecomp as a source in their header com
 Source: https://github.com/richgel999/miniz. Licence: `third_party/miniz/LICENSE` (`licenses/LICENSE.miniz.MIT.txt` in the Linux package).
 Copyright 2013-2014 RAD Game Tools and Valve Software, Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC.
 
+## Recomp Achievements
+
+`third_party/rl_achievements`: the events-only SDK used by `src/achievements` to report to RecompLauncher.
+Source: https://github.com/elripalda/RecompAchievements at `89f4c47bbf52bdb0e786273b970b51e8d3a5c075` (see `VERSION` for the
+local transport patch). Copyright (c) 2026 Ripalda. Section 2 of the Recomp Achievements License 1.0 permits this use under Crest's
+GPL-3.0. The SDK and its license are not used by Crest's launcher.
+The bundled rcheevos and cJSON retain their MIT licenses in `third_party/rcheevos/LICENSE` and `third_party/cjson/LICENSE`
+under the SDK. cJSON also parses the player-supplied rules file. RetroAchievements support is not built.
+
 ## SuperMarioWonderRecomp (MIT)
 
 Source: `refs/SuperMarioWonderRecomp/LICENSE`, reproduced verbatim:
@@ -254,6 +263,10 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 `src/services/fs_romfs.cpp` adapts yuzu's `src/core/file_sys/fsmitm_romfsbuild.cpp`. `src/services/audio_out.cpp` and `src/services/vi_nv.cpp` take layouts from Eden and yuzu, which ScarletNX also ports (ScarletNX is covered above). `src/services/hid_shm.h` follows the Eden HID layout as cross-checked through ScarletNX; its offsets are Ryujinx's (see the Ryujinx section). The upstream licence is GPL-2.0-or-later; Eden's copies of the same files are marked GPL-3.0-or-later. nxrt is GPL-3.0-or-later, and GPL-2.0-or-later code may be used under GPL-3.0. The GPL-2.0 text, with a header naming these files, is `licenses/LICENSE.yuzu-Eden.GPL-2.0.txt` in the release (source: `tools/release/licenses/LICENSE.yuzu-Eden.GPL-2.0.txt`).
 
+## Noto Serif (SIL Open Font License 1.1)
+
+`assets/fonts/NotoSerif-Medium.ttf`, unmodified (Noto Serif 2.015, The Noto Project Authors, https://github.com/notofonts/latin-greek-cyrillic), is the face of the achievement messages (`src/gfx/overlay.cpp`). Licence text: `assets/fonts/LICENSE-NotoSerif-OFL.txt`.
+
 ## DejaVu fonts (Bitstream Vera licence, reference only)
 
 `src/services/pl.cpp` uses DejaVu Sans (`DejaVuSans.ttf`) as the fallback shared font. The font file is not in this worktree. Its licence text is `assets/fonts/LICENSE-DejaVu.txt` (in the `svc-pl` worktree, with the font at `assets/fonts/DejaVuSans.ttf`), the Bitstream Vera licence as the DejaVu fonts name it. Not copied here.
@@ -406,4 +419,57 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## libopus (BSD-3-Clause)
+
+Optional decoder for RomFS achievement sounds (src/media/nx_opus_file.cpp, cmake/media_deps.cmake).
+On Linux it is linked through pkg-config. On Windows it is linked statically from `vcpkg install opus:x64-windows-static`.
+Upstream: https://opus-codec.org/. Licence text from libopus COPYING:
+
+```text
+Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+                    Jean-Marc Valin, Timothy B. Terriberry,
+                    CSIRO, Gregory Maxwell, Mark Borgerding,
+                    Erik de Castro Lopo, Mozilla, Amazon
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of Internet Society, IETF or IETF Trust, nor the
+names of specific contributors, may be used to endorse or promote
+products derived from this software without specific prior written
+permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Opus is subject to the royalty-free patent licenses which are
+specified at:
+
+Xiph.Org Foundation:
+https://datatracker.ietf.org/ipr/1524/
+
+Microsoft Corporation:
+https://datatracker.ietf.org/ipr/1914/
+
+Broadcom Corporation:
+https://datatracker.ietf.org/ipr/1526/
 ```

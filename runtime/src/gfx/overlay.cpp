@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -29,8 +30,10 @@
 #include <vector>
 
 #include <imgui.h>
+#include <imgui_internal.h>   // ImTextCharFromUtf8, ShadeVertsLinearColorGradientKeepAlpha
 #include <imgui_impl_vulkan.h>
 
+#include "nxrt/achievements.h"
 #include "nxrt/config.h"
 #include "nxrt/gpu_capture.h"
 #include "nxrt/input_source.h"
@@ -357,7 +360,11 @@ struct Overlay::Impl {
     std::string mods_text;
     double mods_since_s = -1.0, mods_read_s = -1e9;
     bool mods_note_visible(double now_s);
-    void draw_mods_note(const FrameInfo& f);
+    float draw_top_notice(const FrameInfo& f, const std::string& text, float offset, ImU32 color);
+    void draw_achievement(const FrameInfo& f, const ach::Notice& n, float offset, double now_s);
+    ImFont* notice_font = nullptr;    // fonts/NotoSerif-Medium.ttf next to the executable, for achievement messages; null: the UI font
+    ach::Notice notice_shown;         // the achievement message on screen and when it appeared (for its fade)
+    double notice_since = 0.0;
     void draw_note(const FrameInfo& f);
 
     // The on-screen keyboard (services_api.h swkbdui). kb_mu guards the question and its text: key events edit it on the game's main thread,
@@ -692,6 +699,32 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             if (wants_cjk) NXLOG_W(kTag, "no CJK font found ([gfx] ui_font '%s'): using the built-in default", font.c_str());
             io.Fonts->AddFontDefaultVector();   // the scalable default font: stays sharp at every UI scale (update_scale)
         }
+    }
+    // The serif face of the achievement messages (Noto Serif, OFL), shipped in fonts/ next to the executable like DejaVu Sans.
+    {
+        std::string path;
+#if defined(_WIN32)
+        char buf[MAX_PATH];
+        const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            std::string dir(buf, n);
+            const size_t slash = dir.find_last_of("\\/");
+            if (slash != std::string::npos) {
+                path = dir.substr(0, slash) + "\\fonts\\NotoSerif-Medium.ttf";
+                const DWORD attr = GetFileAttributesA(path.c_str());
+                if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) path.clear();
+            }
+        }
+#else
+        std::error_code ec;
+        const auto exe = nx_os_executable_path(ec);
+        if (!ec) {
+            const auto candidate = exe.parent_path() / "fonts" / "NotoSerif-Medium.ttf";
+            if (nx_os_is_regular_file(candidate.c_str())) path = candidate.string();
+        }
+#endif
+        if (!path.empty()) s.notice_font = io.Fonts->AddFontFromFileTTF(path.c_str(), 0.0f);
+        if (!s.notice_font) NXLOG_I(kTag, "achievement messages use the UI font (no fonts/NotoSerif-Medium.ttf next to the executable)");
     }
     ImGui::GetStyle().FontSizeBase = 16.0f;
     s.base_style = ImGui::GetStyle();
@@ -1361,16 +1394,104 @@ bool Overlay::Impl::mods_note_visible(double now_s) {
     return now_s - mods_since_s < kModsNoteSeconds;
 }
 
-void Overlay::Impl::draw_mods_note(const FrameInfo& f) {
+float Overlay::Impl::draw_top_notice(const FrameInfo& f, const std::string& text, float offset, ImU32 color) {
     ImFont* font = ImGui::GetFont();
     const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 50.f), 13.f, 32.f);
     const float pad = size * 0.5f;
-    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, mods_text.c_str());
     const float W = static_cast<float>(f.extent.width);
-    const float x0 = (W - sz.x) * 0.5f - pad, y0 = size;
+    const float wrap = std::max(size, W - 4.f * pad);
+    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, wrap, text.c_str());
+    const float x0 = (W - sz.x) * 0.5f - pad, y0 = size + offset;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + sz.x + 2.f * pad, y0 + sz.y + 2.f * pad), IM_COL32(0, 0, 0, 170), size * 0.3f);
-    dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 200, 80, 255), mods_text.c_str());
+    dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), color, text.c_str(), nullptr, wrap);
+    return sz.y + 3.f * pad;
+}
+
+// An achievement message, styled after the dark plates and gold rules of the game's menus: a teal plate with bevelled corners,
+// gold rules with diamond ends, a diamond emblem, and three lines (a small spaced heading in gold, the title, a muted detail).
+// It sits at the top right, fades and slides in over 0.25 s and fades out over the last 0.4 s of its time.
+void Overlay::Impl::draw_achievement(const FrameInfo& f, const ach::Notice& n, float offset, double now_s) {
+    if (!(n == notice_shown)) {
+        notice_shown = n;
+        notice_since = now_s;
+    }
+    const float age = static_cast<float>(now_s - notice_since), life = static_cast<float>(n.duration_ms) / 1000.f;
+    const float in = std::clamp(age / 0.25f, 0.f, 1.f);
+    float a = in;
+    if (life > 1.f) a = std::min(a, std::clamp((life - age) / 0.4f, 0.f, 1.f));
+    if (a <= 0.f) return;
+    const float W = static_cast<float>(f.extent.width);
+    const float u = std::max(0.6f, static_cast<float>(f.extent.height) / 1080.f);
+    const auto col = [a](int r, int g, int b, float alpha = 1.f) { return IM_COL32(r, g, b, static_cast<int>(std::lround(255.f * alpha * a))); };
+    // a face that has every glyph of the line (titles in other scripts fall back to the UI font)
+    const auto face = [this](const std::string& text) {
+        if (!notice_font) return ImGui::GetFont();
+        for (const char* p = text.c_str(); *p;) {
+            unsigned int c = 0;
+            p += ImTextCharFromUtf8(&c, p, nullptr);
+            if (c >= 0x20 && !notice_font->IsGlyphInFont(static_cast<ImWchar>(c))) return ImGui::GetFont();
+        }
+        return notice_font;
+    };
+    ImFont* const fl = face(n.label);
+    ImFont* const ft = face(n.title);
+    ImFont* const fd = face(n.detail);
+    const float ls = std::round(15.f * u), ts = std::round(32.f * u), ds = std::round(17.f * u);
+    // the heading in capitals with letter spacing; returns its width, draws when dl is set
+    const auto heading = [&](ImDrawList* dl, ImVec2 at) {
+        float x = at.x;
+        const float space = 0.25f * ls;
+        for (const char* p = n.label.c_str(); *p;) {
+            unsigned int c = 0;
+            const int len = ImTextCharFromUtf8(&c, p, nullptr);
+            char one[8] = {};
+            std::memcpy(one, p, static_cast<size_t>(std::min(len, 7)));
+            if (len == 1) one[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(one[0])));
+            const float w = fl->CalcTextSizeA(ls, FLT_MAX, 0.f, one).x;
+            if (dl) dl->AddText(fl, ls, ImVec2(x, at.y), col(214, 182, 112), one);
+            x += w + space;
+            p += len;
+        }
+        return x - at.x;
+    };
+    const float text_w = std::max({heading(nullptr, {}), ft->CalcTextSizeA(ts, FLT_MAX, 0.f, n.title.c_str()).x,
+                                   n.detail.empty() ? 0.f : fd->CalcTextSizeA(ds, FLT_MAX, 0.f, n.detail.c_str()).x});
+    const float icon = 60.f * u, padx = 28.f * u, gap = 22.f * u;
+    const float pw = padx + icon + gap + text_w + 1.4f * padx, ph = (n.detail.empty() ? 92.f : 112.f) * u;
+    const float ease = 1.f - (1.f - in) * (1.f - in) * (1.f - in);
+    // top right, below the mods notice; slides in from the right edge
+    const float x0 = std::max(8.f * u, std::round(W - pw - 32.f * u + (1.f - ease) * 28.f * u)), x1 = x0 + pw;
+    const float y0 = std::round(46.f * u + offset), y1 = y0 + ph;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    // soft shadow
+    for (int i = 0; i < 6; ++i) {
+        const float e = (static_cast<float>(i) + 1.f) * 3.f * u;
+        dl->AddRectFilled(ImVec2(x0 - e, y0 - e + 6.f * u), ImVec2(x1 + e, y1 + e + 6.f * u), col(0, 0, 0, 0.09f * (1.f - static_cast<float>(i) / 6.f)), e + 6.f * u);
+    }
+    // the plate: bevelled corners, a top-to-bottom teal gradient
+    const float bev = 14.f * u;
+    const ImVec2 plate[8] = {{x0 + bev, y0}, {x1 - bev, y0}, {x1, y0 + bev}, {x1, y1 - bev}, {x1 - bev, y1}, {x0 + bev, y1}, {x0, y1 - bev}, {x0, y0 + bev}};
+    const int v0 = dl->VtxBuffer.Size;
+    dl->AddConvexPolyFilled(plate, 8, col(16, 40, 44, 0.93f));
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(x0, y0), ImVec2(x0, y1), IM_COL32(12, 33, 37, 255), IM_COL32(22, 45, 49, 255));
+    // gold rules with diamond ends
+    const auto diamond = [&](float cx, float cy, float r, ImU32 c) { dl->AddQuadFilled({cx, cy - r}, {cx + r, cy}, {cx, cy + r}, {cx - r, cy}, c); };
+    for (const float y : {y0 + 5.f * u, y1 - 5.f * u}) {
+        dl->AddLine(ImVec2(x0 + 18.f * u, y), ImVec2(x1 - 18.f * u, y), col(150, 120, 64), std::max(1.f, 1.5f * u));
+        diamond(x0 + 12.f * u, y, 4.5f * u, col(214, 182, 112));
+        diamond(x1 - 12.f * u, y, 4.5f * u, col(214, 182, 112));
+    }
+    // the emblem: a gold diamond in a diamond outline
+    const float cx = x0 + padx + icon * 0.5f, cy = (y0 + y1) * 0.5f, r = icon * 0.5f;
+    dl->AddQuad({cx, cy - r}, {cx + r, cy}, {cx, cy + r}, {cx - r, cy}, col(214, 182, 112), std::max(1.f, 2.f * u));
+    diamond(cx, cy, r * 0.62f, col(214, 182, 112));
+    diamond(cx, cy, r * 0.22f, col(18, 42, 46));
+    // the lines
+    const float tx = x0 + padx + icon + gap;
+    heading(dl, ImVec2(tx, y0 + (n.detail.empty() ? 18.f : 17.f) * u));
+    dl->AddText(ft, ts, ImVec2(tx, y0 + (n.detail.empty() ? 38.f : 36.f) * u), col(244, 238, 224), n.title.c_str());
+    if (!n.detail.empty()) dl->AddText(fd, ds, ImVec2(tx, y0 + 77.f * u), col(190, 182, 165), n.detail.c_str());
 }
 
 void Overlay::Impl::draw_note(const FrameInfo& f) {
@@ -1397,9 +1518,11 @@ void Overlay::draw(const FrameInfo& f) {
     const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
     const bool note_on = s.note_visible(now_s) && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool mods_on = s.mods_note_visible(now_s) && !s.ctx.renderer->capture_pending();
+    const ach::Notice achievement = s.ctx.renderer->capture_pending() ? ach::Notice{} : ach::overlay_notice();
+    if (achievement.empty()) s.notice_shown = {};
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
-    if (!s.visible && !counter_on && !note_on && !mods_on && !ptr_on && !kb_on) {
+    if (!s.visible && !counter_on && !note_on && !mods_on && achievement.empty() && !ptr_on && !kb_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -1422,7 +1545,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !show_counter && !note_on && !mods_on && !ptr_on && !kb_on) {
+    if (!s.visible && !show_counter && !note_on && !mods_on && achievement.empty() && !ptr_on && !kb_on) {
         s.last_frame = now;
         return;
     }
@@ -1444,7 +1567,8 @@ void Overlay::draw(const FrameInfo& f) {
     if (kb_on) s.draw_keyboard(now_s);
     if (show_counter) s.draw_counter(f, now_s);
     if (note_on) s.draw_note(f);
-    if (mods_on) s.draw_mods_note(f);
+    const float notice_offset = mods_on ? s.draw_top_notice(f, s.mods_text, 0.f, IM_COL32(255, 200, 80, 255)) : 0.f;
+    if (!achievement.empty()) s.draw_achievement(f, achievement, notice_offset, now_s);
     if (ptr_on) {   // a plain arrow, white with a dark outline, sized with the frame height
         const float k = std::max(1.f, static_cast<float>(f.extent.height) / 720.f);
         const float x = s.ptr_x.load(std::memory_order_relaxed), y = s.ptr_y.load(std::memory_order_relaxed);
@@ -1484,6 +1608,7 @@ void Overlay::draw(const FrameInfo& f) {
     } else {
         render_into(f.view, VK_ATTACHMENT_LOAD_OP_LOAD);
     }
+    if (!achievement.empty()) ach::overlay_notice_drawn(achievement);
     s.drawn++;
     ImGui::SetCurrentContext(prev);
 }

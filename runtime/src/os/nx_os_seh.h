@@ -72,3 +72,5 @@ void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR* args)
 // first, exactly as on Windows, so write_watch's un-protect-and-retry still wins. The callable must not own
 // resources: a fault leaves it without unwinding. Callers use nxrt/fault_guard.h, which is SEH on Windows and this here.
 int nxos_guarded_call(void (*fn)(void*), void* arg);   // 1 = returned normally, 0 = faulted
+// Best-effort copy of possibly inaccessible memory, without running guest fault handlers.
+bool nxos_try_read_memory(void* out, const void* src, size_t size);

@@ -113,7 +113,8 @@ add_custom_command(OUTPUT "${NXRT_EXPERIMENTAL_INC}"
 set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/diag/experimental.cpp" PROPERTIES OBJECT_DEPENDS "${NXRT_EXPERIMENTAL_INC}")
 target_sources(nxrt PRIVATE "${NXRT_EXPERIMENTAL_INC}")
 target_include_directories(nxrt PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-include(cmake/media_deps.cmake)   # libvpx for the Switch 2 video decoders (optional)
+include(cmake/media_deps.cmake)
+include(cmake/rl_achievements.cmake)
 
 if(NXRT_BUILD_TESTS)
     enable_testing()
@@ -131,7 +132,7 @@ if(NXRT_BUILD_TESTS)
     add_executable(nxrt_tests ${NXRT_TEST_SOURCES})
     target_include_directories(nxrt_tests PRIVATE tests)
     # nxrt calls into the graphics shell (switch2.cpp: HDR metadata, tt_core.cpp: screenshot writes), so the tests link it when it is built
-    target_link_libraries(nxrt_tests PRIVATE nxrt $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)
+    target_link_libraries(nxrt_tests PRIVATE nxrt nxrt_opus $<TARGET_NAME_IF_EXISTS:nxrt_opus_link> $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)
     target_compile_definitions(nxrt_tests PRIVATE NXRT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     if(NXRT_LINUX)
         # Inject native VM failures in nxrt_tests without adding hooks to the runtime.

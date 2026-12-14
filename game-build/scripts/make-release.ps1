@@ -123,6 +123,8 @@ Put "$root\runtime\third_party\renhdrum\NOTICE" 'licenses\NOTICE.RenHDrum.txt'
 Put "$root\runtime\third_party\renhdrum\SHA256SUMS" 'licenses\RenHDrum.SHA256SUMS.txt'
 Put (Join-Path $RtDir 'fefw_rt.dll') 'fefw_rt.dll'
 Put (Join-Path $RtDir 'fonts\DejaVuSans.ttf') 'fonts\DejaVuSans.ttf'
+Put (Join-Path $RtDir 'fonts\NotoSerif-Medium.ttf') 'fonts\NotoSerif-Medium.ttf'
+Put "$root\runtime\assets\fonts\LICENSE-NotoSerif-OFL.txt" 'licenses\LICENSE.NotoSerif.OFL.txt'
 Get-ChildItem $RtDir -Filter 'astcdec-*-shared.dll' -ErrorAction SilentlyContinue | ForEach-Object { Put $_.FullName $_.Name }
 Put $Launcher 'Crest-launcher.exe'
 Put (Join-Path $RtDir 'fefw_rt.lib') 'tools\build\sdk\fefw_rt.lib'
@@ -169,6 +171,9 @@ Put "$root\LICENSE" 'LICENSE.txt'
 Put "$root\LEGAL.md" 'LEGAL.txt'
 Put "$root\game-build\release\BUNDLED_TOOLS.txt" 'licenses\BUNDLED_TOOLS.txt'
 Put "$root\runtime\THIRD_PARTY_NOTICES.md" 'licenses\THIRD_PARTY_NOTICES.md'
+Put "$root\runtime\third_party\rl_achievements\LICENSE" 'licenses\LICENSE.RecompAchievements.txt'
+Put "$root\runtime\third_party\rl_achievements\third_party\rcheevos\LICENSE" 'licenses\LICENSE.rcheevos.MIT.txt'
+Put "$root\runtime\third_party\rl_achievements\third_party\cjson\LICENSE" 'licenses\LICENSE.cJSON.MIT.txt'
 Put "$root\tools\shaders\licenses\LICENSE.Ryubing.MIT" 'licenses\LICENSE.Ryujinx.MIT.txt'
 
 # --- the language tables fefw_rt.dll reads (locales\<lang>.ini next to the DLL). The launcher copies them into the run folder

@@ -95,6 +95,23 @@ NXTEST(private_decommit_of_interior_pages_clears_contents) {
     CHECK_EQ(page[2 * kPage], 0x33u);
 }
 
+NXTEST(speculative_read_leaves_inaccessible_pages_alone) {
+    const auto release = [](void* p) { VirtualFree(p, 0, MEM_RELEASE); };
+    std::unique_ptr<void, decltype(release)> area(
+        VirtualAlloc(nullptr, kGranule, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), release);
+    REQUIRE(area);
+    auto* const page = static_cast<uint8_t*>(area.get());
+    page[0] = 9;
+    uint8_t value{};
+    CHECK(nxos_try_read_memory(&value, page, 1));
+    CHECK_EQ(value, 9u);
+    DWORD old = 0;
+    REQUIRE(VirtualProtect(page + kPage, kPage, PAGE_NOACCESS, &old));
+    CHECK(!nxos_try_read_memory(&value, page + kPage, 1));
+    CHECK_EQ(query(page + kPage).Protect, PAGE_NOACCESS);
+    CHECK(nxos_try_read_memory(&value, page, 1));
+}
+
 NXTEST(query_free_gap_stops_at_native_noaccess_mapping) {
     auto* const addr = static_cast<unsigned char*>(
         mmap(nullptr, 2 * kGranule, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));

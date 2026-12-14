@@ -10,4 +10,5 @@ Tools bundled for the first-run build. None of them contains game code or data.
   glslang is under BSD, MIT, Apache-2.0 and, for its generated parser, GPL-3.0 with the Bison exception (LICENSE.glslang.txt). They
   are run only by Set up's lighting shader step, on the player's own translated shader.
 - DejaVu Sans (fonts/): Bitstream Vera / DejaVu licence.
+- Noto Serif Medium (fonts/, achievement messages): SIL Open Font License 1.1 (licenses/LICENSE.NotoSerif.OFL.txt).
 No NVIDIA or AMD binaries are included. FSR 3 DLLs can be added by the player (Settings).

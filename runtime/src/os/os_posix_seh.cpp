@@ -64,6 +64,7 @@ void free_altstack(void* mapping) {
 struct GuardFrame {
     sigjmp_buf env;
     GuardFrame* prev;
+    bool read_probe;
 };
 thread_local GuardFrame* t_guard = nullptr;
 // The name the runtime gave this thread (log_set_thread_name), read by the fault note and the report. A thread-local pointer,
@@ -175,6 +176,9 @@ void note_fault(int sig, void* addr, uint64_t pc, uint64_t sp) {
 }
 
 void handler(int sig, siginfo_t* info, void* uctx) {
+    // A speculative read should not make a deferred page current or commit an unbacked one.
+    if (t_guard && t_guard->read_probe && info && info->si_code > 0 && (sig == SIGSEGV || sig == SIGBUS))
+        siglongjmp(t_guard->env, 1);
     EXCEPTION_RECORD rec{};
     rec.ExceptionCode = code_of_signal(sig);
     rec.ExceptionAddress = info ? info->si_addr : nullptr;
@@ -361,20 +365,31 @@ void nxos_install_altstack(void) {
 
 void nxos_set_thread_name(const char* name) { t_thread_name = name; }
 
-int nxos_guarded_call(void (*fn)(void*), void* arg) {
+static int guarded_call(void (*fn)(void*), void* arg, bool read_probe) {
     if (!fn) return 1;
     install_signals();
     nxos_install_altstack();   // a guarded copy can fault on a thread that has not installed one yet
     GuardFrame frame;
     frame.prev = t_guard;
-    t_guard = &frame;
+    frame.read_probe = read_probe;
     if (sigsetjmp(frame.env, 1) == 0) {
+        t_guard = &frame;
         fn(arg);
         t_guard = frame.prev;
         return 1;
     }
     t_guard = frame.prev;   // the signal handler's siglongjmp lands here
     return 0;
+}
+
+int nxos_guarded_call(void (*fn)(void*), void* arg) { return guarded_call(fn, arg, false); }
+
+bool nxos_try_read_memory(void* out, const void* src, size_t size) {
+    struct Copy { void* out; const void* src; size_t size; } args{out, src, size};
+    return guarded_call([](void* p) {
+        const auto& c = *static_cast<const Copy*>(p);
+        std::memcpy(c.out, c.src, c.size);
+    }, &args, true) != 0;
 }
 
 #endif  // !_WIN32

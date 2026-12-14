@@ -161,7 +161,9 @@ if(WIN32)
         message(STATUS "fefw_rt: ThinLTO link (cache ${CMAKE_BINARY_DIR}/lto-cache)")
     endif()
     add_custom_command(TARGET fefw_rt POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw_rt>/fonts/DejaVuSans.ttf")
+        "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw_rt>/fonts/DejaVuSans.ttf"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${FEFW_RUNTIME_DIR}/assets/fonts/NotoSerif-Medium.ttf" "$<TARGET_FILE_DIR:fefw_rt>/fonts/NotoSerif-Medium.ttf")
     foreach(dll ${NXRT_A2B_DLLS})
         add_custom_command(TARGET fefw_rt POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:fefw_rt>")
     endforeach()
@@ -215,7 +217,9 @@ else()
     set_property(TARGET fefw_rt APPEND PROPERTY LINK_DEPENDS "${_fefw_map}")
     target_link_options(fefw_rt PRIVATE "-Wl,--version-script=${_fefw_map}" "-Wl,--no-undefined-version,-z,defs" ${_fefw_rt_keep})
     add_custom_command(TARGET fefw_rt POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw_rt>/fonts/DejaVuSans.ttf")
+        "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw_rt>/fonts/DejaVuSans.ttf"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${FEFW_RUNTIME_DIR}/assets/fonts/NotoSerif-Medium.ttf" "$<TARGET_FILE_DIR:fefw_rt>/fonts/NotoSerif-Medium.ttf")
 endif()
     return()
 endif()
@@ -296,7 +300,9 @@ endif()
 # The shared-font fallback (runtime src/services/pl.cpp looks in fonts\ next to the exe) and the ASTC decoder DLLs when the transcoder is in.
 if(WIN32)
 add_custom_command(TARGET fefw POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw>/fonts/DejaVuSans.ttf")
+    "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw>/fonts/DejaVuSans.ttf"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${FEFW_RUNTIME_DIR}/assets/fonts/NotoSerif-Medium.ttf" "$<TARGET_FILE_DIR:fefw>/fonts/NotoSerif-Medium.ttf")
 # The site list the libraries were lifted with (recomp/games/fefw/CMakeLists.txt), for the runtime's hook checks.
 if(EXISTS "${FEFW_LIB_DIR}/main.sites")
     add_custom_command(TARGET fefw POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -315,6 +321,8 @@ else()
     add_custom_target(fefw_assets
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${FEFW_RUNTIME_DIR}/assets/fonts/DejaVuSans.ttf" "$<TARGET_FILE_DIR:fefw>/fonts/DejaVuSans.ttf"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FEFW_RUNTIME_DIR}/assets/fonts/NotoSerif-Medium.ttf" "$<TARGET_FILE_DIR:fefw>/fonts/NotoSerif-Medium.ttf"
         ${_fefw_sites_copy}
         VERBATIM)
     add_dependencies(fefw fefw_assets)

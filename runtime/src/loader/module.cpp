@@ -622,6 +622,14 @@ Module* module_by_name(const char* name) {
     return nullptr;
 }
 
+uint64_t module_try_base(const char* name) {
+    std::unique_lock lk(g_lock, std::try_to_lock);
+    if (!lk) return 0;
+    for (const auto& m : g_modules)
+        if (m->name() == name) return m->base();
+    return 0;
+}
+
 std::vector<Module*> modules() {
     std::lock_guard<std::recursive_mutex> lk(g_lock);
     std::vector<Module*> v;

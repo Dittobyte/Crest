@@ -2,6 +2,7 @@
 // Loader tests on the synthetic AArch64 ELF fixture (tests/data/fixture_aarch64.elf, facts in tests/data/fixture_info.txt).
 #include <windows.h>
 
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -76,6 +77,7 @@ NXTEST(map_and_symbols) {
     REQUIRE(m);
     CHECK_EQ(m->base(), mem::kMainBase);
     CHECK_EQ(m->name(), std::string("fixture_aarch64.elf"));
+    CHECK(m->build_id().empty());
     CHECK(m->size() >= 0x5400);
     CHECK_EQ(m->entry(), m->base() + 0x2060);
     CHECK_EQ(m->find_symbol("fn_a"), m->base() + kFnA);
@@ -87,6 +89,22 @@ NXTEST(map_and_symbols) {
     CHECK(module_at(m->base() + m->size() + 0x100000) == nullptr);
     CHECK(m->describe(m->base() + kFnB + 2).find("fn_b+0x2") == 0);
     CHECK(m->linked());
+    reset();
+}
+
+NXTEST(nso_module_id) {
+    reset();
+    std::array<uint8_t, 0x104> nso{};
+    std::memcpy(nso.data(), "NSO0", 4);
+    const uint32_t text_offset = 0x100, text_size = 4;
+    std::memcpy(nso.data() + 0x10, &text_offset, sizeof text_offset);
+    std::memcpy(nso.data() + 0x18, &text_size, sizeof text_size);
+    std::memcpy(nso.data() + 0x24, &text_size, sizeof text_size);
+    std::memcpy(nso.data() + 0x34, &text_size, sizeof text_size);
+    for (uint8_t i = 0; i < 32; ++i) nso[0x40 + i] = 0xa0 + i;
+    auto* module = module_load_nso_memory(nso.data(), nso.size());
+    REQUIRE(module);
+    CHECK_EQ(module->build_id(), "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3");
     reset();
 }
 

@@ -21,6 +21,7 @@
 #include <filesystem>
 #endif
 
+#include "nxrt/achievements.h"
 #include "nxrt/kernel.h"
 #include "nxrt/runlog.h"
 #include "nxrt/memguard.h"
@@ -459,6 +460,7 @@ bool init() {
             return true;
         }
         s.runner_on = true;
+        ach::test_tools_used();
     }
     NXLOG_I("tt", "test tooling on: script='%s' replay='%s' record='%s' deterministic=%d seed=0x%llx source=%s out='%s' regions=%zu", s.script.c_str(),
             s.replay_path.c_str(), s.record_path.c_str(), s.det, static_cast<unsigned long long>(s.seed), src.c_str(), s.out.c_str(), s.hash_regions.size());

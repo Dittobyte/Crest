@@ -18,6 +18,7 @@ Rules:
 ## Topics
 
 - [Files, folders and the log](#files-folders-and-the-log) (17)
+- [Achievements](#achievements) (8)
 - [Mods and mod compatibility](#mods-and-mod-compatibility) (10)
 - [Fortune's Weave: picture, game options and menus](#fortunes-weave-picture-game-options-and-menus) (24)
 - [Frame rate, pacing and latency](#frame-rate-pacing-and-latency) (28)
@@ -64,6 +65,21 @@ from the Linux root, so a Proton and native run can use the same INI. Other driv
 | `pl` | `font_dir` | Setting | empty | `NXRT_PL_FONT_DIR` | `src/services/pl.cpp` | Folder searched first for `DejaVuSans.ttf` and the shared font dumps. Empty: the search goes on to `fonts\` next to the exe, then `assets\fonts\` under the working directory, then the exe's folder. |
 | `play` | `controls` | Setting | `controls.ini` | `NXRT_PLAY_CONTROLS` | `src/gfx/play/play.cpp` | Settings file of play mode (controls, sensitivity, display); written with the factory settings when missing. |
 | `prompts` | `dir` | Setting | empty | `NXRT_PROMPTS_DIR` | `src/gfx/play/prompts.cpp` | Folder searched first for `prompt_icons.pak`, the button icon pack. Empty: the search goes on to `prompts` beside the executable, then `assets/prompts` under the working directory, then the executable's folder. |
+
+## Achievements
+
+These settings are read at start. Achievement checks default to on as an exception to the off-by-default rule. With usable rules, the default interval costs a few hundred guest reads per second.
+
+| Section | Key | Kind | Default | Environment variable | Read by | Meaning |
+|---|---|---|---|---|---|---|
+| `achievements` | `enable` | Setting | `1` | `NXRT_ACHIEVEMENTS_ENABLE` | `src/achievements/achievements.cpp` | `0` disables achievement checks, storage, notices and service requests. |
+| `achievements` | `share` | Setting | `1` | `NXRT_ACHIEVEMENTS_SHARE` | `src/achievements/achievements.cpp` | Report earned IDs to the configured service after the one-time on-screen notice. `0` keeps progress local and still permits rule downloads. |
+| `achievements` | `service` | Setting | empty | `NXRT_ACHIEVEMENTS_SERVICE` | `src/achievements/achievements.cpp` | Base URL for automatic rule downloads and shared counts. Empty disables service requests. Use HTTPS, or HTTP to `127.0.0.1:<port>` or `localhost:<port>` for local tests. |
+| `achievements` | `messages` | Setting | `1` | `NXRT_ACHIEVEMENTS_MESSAGES` | `src/achievements/achievements.cpp` | Show unlock and save progress notices in the overlay. The one-time sharing notice is controlled by sharing. |
+| `achievements` | `sound` | Setting | `1` | `NXRT_ACHIEVEMENTS_SOUND` | `src/achievements/achievements.cpp`, `src/achievements/chime.cpp`, `src/services/audio_ui.cpp` | Unlock and save messages play the Opus sound named by the rules from RomFS, with a synthesized chime as the fallback. The game audio is ducked during playback. `0`: messages without sound. Needs `messages = 1`. |
+| `achievements` | `rules` | Setting | `achievements/achievements.json` | `NXRT_ACHIEVEMENTS_RULES` | `src/achievements/achievements.cpp` | Override the cache with a `crest-achievement-rules/2` or `/1` JSON file, relative to the run folder unless absolute. |
+| `achievements` | `interval_ms` | Setting | `1000` | `NXRT_ACHIEVEMENTS_INTERVAL_MS` | `src/achievements/achievements.cpp` | Minimum time between rule checks, in milliseconds (at least 1). Checks happen on game presents. |
+| `achievements` | `settle_ms` | Setting | `10000` | `NXRT_ACHIEVEMENTS_SETTLE_MS` | `src/achievements/achievements.cpp` | For this many milliseconds after start or a save read, new matches are reported as already earned. `0` disables the window. |
 
 ## Mods and mod compatibility
 
@@ -218,7 +234,7 @@ such as on X11, automatic output stays in SDR.
 | `gfx` | `overlay_key` | Setting | `F1` | `NXRT_GFX_OVERLAY_KEY` | `src/gfx/overlay.cpp` | SDL scancode name of the key that shows and hides the ImGui overlay. |
 | `gfx` | `overlay_pad` | Setting | `minus+plus` | `NXRT_GFX_OVERLAY_PAD` | `src/gfx/overlay.cpp` | The pad chord that shows and hides the overlay: Switch buttons (after the player's mapping) joined by `+` (`a b x y l r zl zr plus minus up down left right lstick rstick`), `none` = no chord. The buttons of the press stay away from the game until released. While the overlay is up the pad drives its gamepad navigation (A activate, B back, d-pad or left stick move, L / R switch the menu's tabs) and the game gets no input. |
 | `gfx` | `ui_font` | Setting | empty | `NXRT_GFX_UI_FONT` | `src/gfx/overlay.cpp` | A font file for the F1 overlay. Empty: a CJK-capable system font for `ui_language` packs that need one, else the built-in font. |
-| `gfx` | `ui_language` | Setting | `auto` | `NXRT_GFX_UI_LANGUAGE` | `src/gfx/menu_i18n.cpp`, `src/gfx/overlay.cpp` | Language of the F1 overlay and the runtime's menus: `auto` (Windows' display language when a pack exists) or a pack name from `locales/`. |
+| `gfx` | `ui_language` | Setting | `auto` | `NXRT_GFX_UI_LANGUAGE` | `src/gfx/menu_i18n.cpp`, `src/gfx/overlay.cpp`, `src/achievements/achievements.cpp` | Language of the F1 overlay and the runtime's menus: `auto` (Windows' display language when a pack exists) or a pack name from `locales/`. Achievement titles: `auto` follows the game's language. |
 | `hdr` | `format` | Setting | `auto` | `NXRT_HDR_FORMAT` | `src/gfx/extras/extras_state.cpp` | Swapchain format: `auto` (HDR10 when offered, else scRGB), `hdr10` or `scrgb`. Same reading rules as `hdr` `mode`. Applies at the next start. |
 | `hdr` | `gt_tonemap` | Setting | `0` | `NXRT_HDR_GT_TONEMAP` | `src/gfx/extras/extras_state.cpp`, `src/gfx/extras/hdr_tonemap_patch.cpp` (spirv_hdr_tonemap_gt), `hdr_nvn.cpp`, `src/gfx/play/play_config.cpp` | HDR scene (`mode` = `on` or `auto`): `1` runs Fortune's Weave's SDR tone map (ImageProcessing.bfsha aa98bfc2796de9bf: a GT-style curve per channel on the BT.2020 scene, then BT.2020 -> BT.709 and max(0, .)) with its shoulder moved to the display's peak. The curve is built from its maximum P (constant buffer vec4 2, x), so every load of P becomes max(P, R) with R the peak ratio (`highlight_boost`, `peak_nits`, `paper_white_nits`): shadows and mid-tones stay as in SDR and highlights roll off to the peak instead of paper white. Matched by structure (a fragment shader with the four BT.2020 -> BT.709 coefficients, at least three exp2 and float loads of (constant buffer, 0, 2, 0)); one `hdr` log line names the shader when its variant is made. `0` (default): the HDR scene shows the game's SDR picture at paper white, as before. Not used with `native` (the game's own HDR picture). The peak ratio is baked into the variant when the shader is first built, so with this key on, `peak_nits`, `paper_white_nits` and `highlight_boost` move the curve only at the next start (the output pass follows them live); a peak ratio of 1 at that moment (`highlight_boost = 0`) leaves the shader unpatched until a restart. The tone map writes an R11G11B10F target, so its BT.2020 colours outside BT.709 stay clipped as in SDR (fefw-recomp's `wide_gamut` needs float16 scene targets, not ported). Banding in the extended range was not checked on screen. By moistman7 in fefw-recomp (8c190fc, GPL-3.0). Also the F1 HDR page's "SDR tone map to peak". Applies at the next start. |
 | `hdr` | `highlight_boost` | Setting | `1` | `NXRT_HDR_HIGHLIGHT_BOOST` | `src/gfx/extras/extras_state.cpp` | How far highlights go above the game's own white: 0 keeps the SDR look, 1 lets them reach the peak, 2 is the most. Same reading rules as `hdr` `mode`. Applies live. |

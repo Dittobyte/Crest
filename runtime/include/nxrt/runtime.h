@@ -16,6 +16,7 @@ struct InitOptions {
     bool load_symbols = true;           // load the linker map next to the exe
     bool services = true;               // register the Horizon system services (services.h) in the ipc registry
     const char* app_build = nullptr;    // the program's version and commit, for the first log line and the crash reports
+    const char* app_version = nullptr;  // release version for RecompLauncher
 };
 
 // Idempotent. Logs the effective configuration. Returns false when a mandatory piece (the address-space layout) failed.

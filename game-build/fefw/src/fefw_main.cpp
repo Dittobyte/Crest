@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "nxrt/pgo.h"
+#include "nxrt/achievements.h"
 #include "nxrt/boot_gpu.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_info.h"
@@ -693,6 +694,7 @@ int fefw_run(int argc, char** argv) {
     // ini the launcher created had [log] path set, so a run folder with an older or hand-made ini wrote the runtime's nxrt.log.
     opt.log_path = logp ? logp : "Crest.log";
     opt.app_build = FEFW_BUILD_ID;   // the log's first line and the crash reports name the build
+    opt.app_version = FEFW_VERSION;
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
 #if !defined(_WIN32)
     uint64_t stack_bytes = 0;
@@ -836,6 +838,7 @@ int fefw_run(int argc, char** argv) {
         if (m->base() != g.nx->base) die("module %s is mapped at a base different from the one the library was lifted for", g.file);
         const nxrt::RegResult r = nxrt::nxmodule_register(m, g.nx, *g.abi);
         if (!r.ok()) die("lifted module %s refused: %s", g.file, r.message.c_str());
+        if (is_main) nxrt::ach::main_loaded(m->build_id());
         NXLOG_I("boot", "module %s at 0x%llx (%s)", g.file, static_cast<unsigned long long>(m->base()), path.c_str());
     }
 

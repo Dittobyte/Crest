@@ -128,5 +128,6 @@ struct VmInfo {
 };
 void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm);   // perm: bit0 R, bit1 W, bit2 X
 VmInfo vm_query(uint64_t addr);                 // the block containing addr, or the free gap around it
+bool vm_try_readable(uint64_t addr, uint64_t size);  // nonblocking guest range check; still use an OS-checked copy
 
 }  // namespace nxrt::mem
