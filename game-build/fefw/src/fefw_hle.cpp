@@ -7,6 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <errno.h>
+#include <sched.h>
+#include <time.h>
+#endif
 #include <emmintrin.h>
 #if defined(__FMA__)
 #include <immintrin.h>
@@ -1142,8 +1147,18 @@ thread_local SaCache t_sa;                            // zero-initialised, no co
 // The central lock gives the processor away while it waits, as the runtime's nn::os::LockBusyMutex does (kernel/busy_mutex.cpp): under the
 // console core model several guest threads share pinned host processors at mapped priorities, so a pure spin that outranks the holder on
 // the same processor starves it (desktop, Dec 3 2026: the main thread stalled 170-410 ms about once a second with a spin here).
+// Set up also compiles this file for native Linux (fefw_build.py --target linux), where __declspec is not enabled and the runtime's
+// POSIX shim has no C-linkage SwitchToThread or Sleep: there the two are sched_yield and nanosleep.
+#if defined(_WIN32)
 extern "C" __declspec(dllimport) int __stdcall SwitchToThread(void);
 extern "C" __declspec(dllimport) void __stdcall Sleep(unsigned long ms);
+#else
+static inline void SwitchToThread() { sched_yield(); }
+static inline void Sleep(unsigned long ms) {
+    timespec ts{(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+#endif
 void sa_lock() {
     for (uint32_t spins = 0;; spins++) {
         if (!__atomic_load_n(&g_sa.lock, __ATOMIC_RELAXED) && !__atomic_exchange_n(&g_sa.lock, 1, __ATOMIC_ACQUIRE)) return;
