@@ -527,6 +527,120 @@ NXTEST(overlay_live_save_batch_and_single_save) {
     }
 }
 
+constexpr char kRecord[] =
+    R"({"id":"rec","title":"Things done","cat":"World","spoiler":true,"tiers":[10,20,50],"value":{"op":"var","key":"1111111111111111"},"i18n":{"de":{"title":"Erledigtes"}}})";
+
+std::string with_records(std::string text, std::string_view records) {
+    return text.insert(1, "\"records\":" + std::string(records) + ",");
+}
+
+NXTEST(list_targets_records_and_values) {
+    const auto rules = v2(std::string(kStarter) +
+        R"(,{"id":"ten","event":"e","title":"Ten","desc":"Do ten.","cat":"example","expr":{"op":">=","lhs":{"op":"var","key":"1111111111111111"},"rhs":10}})"
+        R"(,{"id":"more","event":"e","expr":{"op":">","lhs":{"op":"count","args":[{"op":"var","key":"1111111111111111"},{"op":"int","value":1}]},"rhs":1}})"
+        R"(,{"id":"once","event":"e","expr":{"op":">=","lhs":{"op":"var","key":"1111111111111111"},"rhs":1}})");
+    std::string error;
+    std::vector<std::string> warnings;
+    auto r = Rules::parse(with_records(rules, "[" + std::string(kRecord) + "]"), error, warnings);
+    REQUIRE(r && warnings.empty());
+    CHECK_EQ(r->size(), size_t{4});
+    const auto list = r->list("de-AT");
+    REQUIRE(list.size() == 5);
+    CHECK_EQ(list[0].title, "Erster Schritt");
+    CHECK(list[0].spoiler && !list[0].record && list[0].target == 0);
+    CHECK_EQ(list[1].desc, "Do ten.");
+    CHECK_EQ(list[1].category, "example");
+    CHECK_EQ(list[1].target, uint64_t{10});
+    CHECK_EQ(list[2].target, uint64_t{2});
+    CHECK_EQ(list[3].target, uint64_t{0});   // one of one is done or open
+    CHECK_EQ(list[4].title, "Erledigtes");
+    CHECK(list[4].record && list[4].spoiler && list[4].tiers == std::vector<uint64_t>({10, 20, 50}));
+    const auto english = r->list("en");
+    CHECK_EQ(english[4].title, "Things done");
+
+    Memory mem;
+    r->start(0, 1, 0);
+    Events out;
+    r->frame(0, mem, [](const char*, const char*, bool, void*) {}, &out);
+    const auto values = r->values(mem, nullptr);
+    REQUIRE(values.size() == 5);
+    CHECK(!values[0] && values[1] && values[4] && *values[1] == *values[4] && *values[4] != 0);
+    CHECK(values[2] == std::optional<uint64_t>(2));
+    CHECK(!values[3]);
+}
+
+NXTEST(bad_records_leave_the_rules_alone) {
+    const auto parse_records = [](std::string_view records, size_t warned, size_t kept) {
+        std::string error;
+        std::vector<std::string> warnings;
+        auto r = Rules::parse(with_records(v2(kStarter), records), error, warnings);
+        REQUIRE(r);
+        CHECK_EQ(r->size(), size_t{1});
+        CHECK(!r->dropped_rules());
+        CHECK_EQ(warnings.size(), warned);
+        CHECK_EQ(r->list("en").size(), 1 + kept);
+    };
+    const std::string good = kRecord;
+    const auto changed = [&](std::string_view from, std::string_view to) {
+        auto text = good;
+        return "[" + text.replace(text.find(from), from.size(), to) + "]";
+    };
+    parse_records("{}", 1, 0);
+    parse_records("[" + good + "," + good + "]", 1, 1);
+    parse_records(changed("\"rec\"", "\"starter\""), 1, 0);
+    parse_records(changed("[10,20,50]", "[]"), 1, 0);
+    parse_records(changed("[10,20,50]", "[10,10]"), 1, 0);
+    parse_records(changed("[10,20,50]", "[0,10]"), 1, 0);
+    parse_records(changed("[10,20,50]", "[10.5]"), 1, 0);
+    parse_records(changed("\"op\":\"var\"", "\"op\":\"nope\""), 1, 0);
+}
+
+NXTEST(tallies_round_trip_and_bad_lines) {
+    const Tallies tallies{{"b", {3, 12}}, {"a", {0, 5}}};
+    CHECK_EQ(tallies_tsv(tallies), "# id\tcurrent\tbest\na\t0\t5\nb\t3\t12\n");
+    CHECK(tallies_from_tsv(tallies_tsv(tallies)) == tallies);
+    CHECK(tallies_from_tsv("a\t1\nb\tx\t2\nc\t7\t3\r\nd\t1\t2\t3\n\t1\t1") == Tallies({{"c", {7, 7}}}));
+}
+
+NXTEST(tracker_from_shipped_rules_keeps_the_best_value) {
+    Scratch disk;
+    disk.new_run();
+    CHECK(!has_tracker() && !tracker());
+    // The value is a literal here: a list entry counts what the rules say, wherever it comes from.
+    const auto rules = [](int value) {
+        return with_records(v2(kStarter), R"([{"id":"rec","title":"Things done","tiers":[10,20,50],"value":{"op":"int","value":)" +
+                            std::to_string(value) + "}}]");
+    };
+    const auto file = disk.folder / "accounts/default/progress.tsv";
+    const auto record = [] {
+        const auto list = tracker();
+        return list && list->size() == 2 ? list->back() : TrackerEntry{};
+    };
+    const auto play = [&](int value, uint64_t current, uint64_t best, uint32_t tiers, uint64_t target) {
+        REQUIRE(write_atomic(disk.run / "data/achievements.json", rules(value)));
+        ConfigScope ini("[achievements]\nsettle_ms = 0\ninterval_ms = 1\nmessages = 0\n[system]\nlanguage = AmericanEnglish\n");
+        nxrt::services::profile_reload();
+        nxrt::ach::init(kVersion);
+        CHECK(has_tracker());
+        CHECK(pump_until([&] { const auto r = record(); return r.current == current && r.best == best; }, 500ms));
+        const auto r = record();
+        CHECK(r.record && !r.done);
+        CHECK_EQ(r.tiers, 3u);
+        CHECK_EQ(r.tiers_done, tiers);
+        CHECK_EQ(r.target, target);
+        CHECK(tracker()->front().done);
+        nxrt::ach::shutdown();   // writes what is left
+        CHECK(!has_tracker());
+        const auto text = read_file(file, 1024);
+        REQUIRE(text);
+        CHECK_EQ(*text, "# id\tcurrent\tbest\nrec\t" + std::to_string(current) + "\t" + std::to_string(best) + "\n");
+    };
+    play(25, 25, 25, 2, 50);
+    play(4, 4, 25, 2, 50);    // an older save: the bar follows it, the tiers stay
+    play(0, 4, 25, 2, 50);    // no save loaded: nothing is overwritten with zeros
+    nxrt::services::profile_reload();
+}
+
 NXTEST(service_fetch_cache_and_refuses_mismatched_build) {
     Scratch disk;
     FakeHttp http;

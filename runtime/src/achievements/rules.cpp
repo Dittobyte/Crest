@@ -202,12 +202,47 @@ bool expression(Json obj, const Numbers& nums, const std::unordered_map<std::str
     }
 }
 
+using Translations = std::unordered_map<std::string, std::string>;
+
 struct Rule {
-    std::string id, event, title;
-    std::unordered_map<std::string, std::string> titles;
+    std::string id, event, title, desc, category;
+    Translations titles, descs;
     Expr expr;
-    bool meta{}, last{}, fired{};
+    bool meta{}, spoiler{}, last{}, fired{};
 };
+struct Record {
+    std::string id, title, category;
+    Translations titles;
+    Expr value;
+    std::vector<uint64_t> tiers;
+    bool spoiler{};
+};
+
+// Exact code first ("pt-BR"), then its primary subtag ("pt"), then the file's own text.
+const std::string& translated(const Translations& texts, const std::string& language, const std::string& fallback) {
+    auto found = texts.find(language);
+    if (found == texts.end()) {
+        const auto dash = language.find('-');
+        if (dash != std::string::npos) found = texts.find(language.substr(0, dash));
+    }
+    return found == texts.end() ? fallback : found->second;
+}
+
+void translations(Json i18n, const char* field, Translations& out) {
+    if (!cJSON_IsObject(i18n)) return;
+    for (Json lang = i18n->child; lang; lang = lang->next)
+        if (const char* text = string(member(lang, field)); text && *text) out.emplace(lang->string, text);
+}
+
+// N of a top-level "value >= N" (or > N - 1), when there is something to count up to.
+uint64_t target(const Expr& e) {
+    if (e.op != Op::Ge && e.op != Op::Gt) return 0;
+    const Op lhs = e.args.front().op;
+    const auto n = static_cast<int64_t>(e.val);
+    if ((lhs != Op::Var && lhs != Op::Field && lhs != Op::Count) || n < 1 || n == std::numeric_limits<int64_t>::max()) return 0;
+    const auto goal = static_cast<uint64_t>(n) + (e.op == Op::Gt);
+    return goal > 1 ? goal : 0;
+}
 
 bool add(uint64_t a, uint64_t b, uint64_t& out) {
     if (b > std::numeric_limits<uint64_t>::max() - a) return false;
@@ -327,6 +362,7 @@ struct Rules::Impl {
     Registry reg;
     std::vector<Field> fields;
     std::vector<Rule> rules;
+    std::vector<Record> records;
     std::unordered_map<std::string, size_t> by_id;
 
     // Cache reads (including failures) for this pass only. Meta and ordinary rules see the same samples.
@@ -488,21 +524,47 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
         rule.meta = cJSON_IsTrue(meta);
         rule.title = id;
         if (v2) {
-            const char* title = string(member(r, "title"));
-            const Json i18n = member(r, "i18n");
+            const char* title = string(member(r, "title")), *desc = string(member(r, "desc")), *category = string(member(r, "cat"));
             if (title && *title) rule.title = title;
-            if (cJSON_IsObject(i18n)) {
-                for (Json lang = i18n->child; lang; lang = lang->next) {
-                    if (const char* translated = string(member(lang, "title")); translated && *translated)
-                        rule.titles.emplace(lang->string, translated);
-                }
-            }
+            if (desc) rule.desc = desc;
+            if (category) rule.category = category;
+            rule.spoiler = cJSON_IsTrue(member(r, "spoiler"));
+            translations(member(r, "i18n"), "title", rule.titles);
+            translations(member(r, "i18n"), "desc", rule.descs);
         }
         p.by_id.emplace(id, p.rules.size());
         p.remember_vars(rule.expr);
         p.rules.push_back(std::move(rule));
     }
     p.dropped_rules = p.rules.size() != index;
+    const Json records = v2 ? member(root.get(), "records") : nullptr;
+    if (records && !cJSON_IsArray(records)) warnings.emplace_back("ignored records: expected an array");
+    index = 0;
+    std::unordered_set<std::string> record_ids;
+    for (Json r = cJSON_IsArray(records) ? records->child : nullptr; r; r = r->next, ++index) {
+        const char* id = string(member(r, "id")), *title = string(member(r, "title")), *category = string(member(r, "cat"));
+        const Json tiers = member(r, "tiers");
+        Record record;
+        bool ok = id && valid_id(id) && title && *title && cJSON_IsArray(tiers) && tiers->child &&
+                  expression(member(r, "value"), nums, field_indices, record.value) && !p.by_id.contains(id) && !record_ids.contains(id);
+        for (Json t = ok ? tiers->child : nullptr; t && ok; t = t->next) {
+            int64_t n = 0;
+            ok = nums.integer(t, n) && n > 0 && (record.tiers.empty() || static_cast<uint64_t>(n) > record.tiers.back());
+            record.tiers.push_back(static_cast<uint64_t>(n));
+        }
+        if (!ok) {
+            warnings.push_back("dropped records[" + std::to_string(index) + "]: invalid or duplicate record");
+            continue;
+        }
+        record.id = id;
+        record.title = title;
+        if (category) record.category = category;
+        record.spoiler = cJSON_IsTrue(member(r, "spoiler"));
+        translations(member(r, "i18n"), "title", record.titles);
+        record_ids.insert(record.id);
+        p.remember_vars(record.value);
+        p.records.push_back(std::move(record));
+    }
     return result;
 }
 
@@ -515,13 +577,28 @@ const std::string& Rules::sound_path() const { return impl_->sound_path; }
 float Rules::sound_gain() const { return impl_->sound_gain; }
 const std::string& Rules::title(const char* id, const std::string& language) const {
     const auto& rule = impl_->rules[impl_->by_id.at(id)];
-    // Exact code first ("pt-BR"), then its primary subtag ("pt"), then the rule's own title.
-    auto translated = rule.titles.find(language);
-    if (translated == rule.titles.end()) {
-        const auto dash = language.find('-');
-        if (dash != std::string::npos) translated = rule.titles.find(language.substr(0, dash));
-    }
-    return translated == rule.titles.end() ? rule.title : translated->second;
+    return translated(rule.titles, language, rule.title);
+}
+
+std::vector<ListEntry> Rules::list(const std::string& language) const {
+    std::vector<ListEntry> entries;
+    entries.reserve(impl_->rules.size() + impl_->records.size());
+    for (const auto& r : impl_->rules)
+        entries.push_back({r.id, translated(r.titles, language, r.title), translated(r.descs, language, r.desc), r.category, false,
+                           r.spoiler, r.meta, target(r.expr), {}});
+    for (const auto& r : impl_->records)
+        entries.push_back({r.id, translated(r.titles, language, r.title), {}, r.category, true, r.spoiler, false, 0, r.tiers});
+    return entries;
+}
+
+std::vector<std::optional<uint64_t>> Rules::values(Reader& memory, const EarnedIds* earned) {
+    auto& p = *impl_;
+    std::vector<std::optional<uint64_t>> result;
+    result.reserve(p.rules.size() + p.records.size());
+    for (const auto& r : p.rules)
+        result.push_back(target(r.expr) ? p.eval(r.expr.args.front(), memory, earned) : std::nullopt);
+    for (const auto& r : p.records) result.push_back(p.eval(r.value, memory, earned));
+    return result;
 }
 
 void Rules::start(uint64_t now, uint64_t interval, uint64_t settle) {

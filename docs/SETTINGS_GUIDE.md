@@ -61,9 +61,17 @@ Being tested (off by default, for mods that behave differently here than on Eden
 ## Achievements
 
 Achievements are on by default, an exception to Crest's off-by-default rule. With a rules file, the default check interval costs a few
-hundred guest reads per second. Crest reads `achievements/achievements.json` from the run folder and stores progress in
-`achievements/accounts/<account>/earned.tsv`. An explicit `rules` path in `Crest.ini` overrides the cache and can be absolute or
-relative to the run folder. Crest accepts `crest-achievement-rules/2` and `/1`, which uses IDs as display titles.
+hundred guest reads per second. Crest reads the rules from the run folder: `data/achievements.json`, the place for a file that comes
+with a release, or else `achievements/achievements.json`. With a `service` the downloaded copy in `achievements/` goes first. Nothing
+needs a network connection. An explicit `rules` path in `Crest.ini` replaces both and can be absolute or relative to the run folder.
+Crest accepts `crest-achievement-rules/2` and `/1`, which uses IDs as display titles.
+
+With rules installed, the F1 menu has an **Achievements** tab. It lists every achievement with its progress (37 / 50) or whether it is
+done, and the game's own records with their tiers when the rules describe them. A choice at the top shows all, open or done entries.
+Achievements marked as spoilers hide their description until they are unlocked, and such records appear once they have a count.
+
+Progress is stored per account in `achievements/accounts/<account>/`: `earned.tsv` holds the unlocked achievements, `progress.tsv` the
+current and the best value of each entry. Loading an older save moves the bars back, but unlocked achievements and reached tiers stay.
 
 ```ini
 [achievements]
@@ -84,6 +92,10 @@ Use an absolute, case-sensitive path within RomFS and a Nintendo Opus file (48 k
 `gain` is optional and accepts values from 0 to 2, with a default of 1. The synthesized chime plays if the rules name no sound,
 the sound is unavailable, or libopus is absent. If the background load fails, the first notice triggers one retry for later
 notices. Set `sound = 0` for silent messages.
+
+They may also include an optional top-level `records` list for the tab: `{ "id": "walked", "title": "Steps", "cat": "World",
+"spoiler": false, "tiers": [10, 50, 100], "value": { "op": "var", "key": "..." } }`. `value` is an expression as in a rule's `expr`,
+`tiers` are ascending counts, and `i18n` may translate the title. Records show progress only: they give no message and no points.
 
 `service` is empty by default, which makes no service requests. When set to an HTTPS base URL, Crest downloads matching rules in
 the background and caches them for the next start. A session without rules can use a successful download immediately. Native Linux

@@ -39,6 +39,7 @@
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
+#include "nxrt/achievements.h"
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/cpu_info.h"
@@ -82,8 +83,8 @@ const ImVec4 kGreen(0.55f, 0.86f, 0.55f, 1.0f);
 const ImVec4 kRed(1.0f, 0.42f, 0.38f, 1.0f);
 const ImVec4 kAccent(0.42f, 0.78f, 0.96f, 1.0f);
 
-enum Tab { kTabDisplay, kTabGraphics, kTabFrameRate, kTabAudio, kTabControls, kTabGame, kTabMods, kTabExperimental, kTabDebug, kTabCount };
-constexpr const char* kTabNames[kTabCount] = {"Display", "Graphics", "Frame rate", "Audio", "Controls", "Game", "Mods", "Experimental", "Debug"};
+enum Tab { kTabDisplay, kTabGraphics, kTabFrameRate, kTabAudio, kTabControls, kTabGame, kTabAchievements, kTabMods, kTabExperimental, kTabDebug, kTabCount };
+constexpr const char* kTabNames[kTabCount] = {"Display", "Graphics", "Frame rate", "Audio", "Controls", "Game", "Achievements", "Mods", "Experimental", "Debug"};
 
 // ---- the Crest.ini keys the menu edits -------------------------------------------------------------------------------------------------
 // The value read at start is kept (boot) so a restart-only row can show what is in force and the bottom bar can list what waits. A key the
@@ -273,6 +274,13 @@ int step_dir() {
     else if (pressed(ImGuiKey_GamepadDpadRight, ImGuiKey_RightArrow)) d = 1;
     if (d) ImGui::NavMoveRequestCancel();
     return d;
+}
+
+// The tabs that are there only when they have something to show.
+bool tab_shown(int tab) {
+    if (tab == kTabAchievements) return nxrt::ach::has_tracker();   // a list is installed and achievements are on
+    if (tab == kTabMods) return gfx::has_mod_panels();              // a code mod added a panel
+    return true;
 }
 
 // Called after each row's control.
@@ -1985,8 +1993,9 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     if (!ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) {
         int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) ? 1 : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) ? -1 : 0;
         if (step) {
-            m.tab_request = (m.tab + step + kTabCount) % kTabCount;
-            if (m.tab_request == kTabMods && !gfx::has_mod_panels()) m.tab_request = (m.tab_request + step + kTabCount) % kTabCount;
+            m.tab_request = m.tab;
+            do m.tab_request = (m.tab_request + step + kTabCount) % kTabCount;
+            while (!tab_shown(m.tab_request));
             m.focus_tab = m.tab_request;
             m.focus_first = true;
         }
@@ -2035,11 +2044,10 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
         const float help_h = ImGui::GetTextLineHeightWithSpacing() * 2.2f;
         const float bottom = help_h + ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 3;
         if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons | ImGuiTabBarFlags_FittingPolicyShrink)) {
-            const bool mods_tab = gfx::has_mod_panels();   // the Mods tab only when a code mod added a panel
             for (int t = 0; t < kTabCount; ++t) {
-                if (t == kTabMods && !mods_tab) continue;
+                if (!tab_shown(t)) continue;
                 char label[48];
-                std::snprintf(label, sizeof label, "  %s  ###tab%d", tr(kTabNames[t]), t);
+                std::snprintf(label, sizeof label, " %s ###tab%d", tr(kTabNames[t]), t);
                 if (!ImGui::BeginTabItem(label, nullptr, m.tab_request == t ? ImGuiTabItemFlags_SetSelected : 0)) continue;
                 m.tab = t;
                 ImGui::BeginChild("##page", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
@@ -2051,6 +2059,12 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
                     case kTabAudio: audio_page(host, m); break;
                     case kTabControls: controls_page(host, m, live); break;
                     case kTabGame: game_page(host, m); break;
+                    case kTabAchievements:
+                        gfx::draw_achievement_list([&m](const std::string& help) {
+                            m.row_help = help;
+                            after_item(m);
+                        });
+                        break;
                     case kTabMods:   // the code mods' panels (mod API 5; EmblemWeave's 4): they apply at once, not with this menu's Save
                         ImGui::TextDisabled("%s", tr("Code mods' own settings. Changes apply at once."));
                         ImGui::Spacing();

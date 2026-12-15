@@ -24,6 +24,16 @@ struct Counts {
     static Counts from_tsv(std::string_view text);
 };
 
+// How far the list's entries are, per account (progress.tsv, also for a launcher's page): the value of the save last played and the
+// highest one seen. The game's counters belong to a save, so `current` can go down.
+struct Tally {
+    uint64_t current{}, best{};
+    bool operator==(const Tally&) const = default;
+};
+using Tallies = std::unordered_map<std::string, Tally>;
+std::string tallies_tsv(const Tallies& tallies);
+Tallies tallies_from_tsv(std::string_view text);
+
 constexpr uint32_t kUnlockNoticeMs = 5000;   // how long one unlock message stays up
 
 Notice unlock_message(std::string_view title, std::string_view id, const Counts& counts);
