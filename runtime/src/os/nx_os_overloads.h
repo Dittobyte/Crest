@@ -123,7 +123,9 @@ NX_OS_INLINE DWORD GetModuleFileNameW(HMODULE mod, LPWSTR out, DWORD cap) {
     const DWORD n = nxos_get_module_file_name(mod, buf.data(), cap);
     if (n == 0) return 0;
     const int w = MultiByteToWideChar(CP_UTF8, 0, buf.c_str(), static_cast<int>(n), out, static_cast<int>(cap));
-    return w > 0 ? static_cast<DWORD>(w) : 0;
+    if (w <= 0) return 0;
+    if (static_cast<DWORD>(w) < cap) out[w] = L'\0';   // a counted conversion writes no terminator, and callers read a C string
+    return static_cast<DWORD>(w);
 }
 NX_OS_INLINE HMODULE GetModuleHandleW(LPCWSTR name) {
     if (!name || !*name) return GetModuleHandleA(nullptr);
