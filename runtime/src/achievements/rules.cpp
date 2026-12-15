@@ -14,6 +14,7 @@
 namespace nxrt::ach {
 namespace {
 using Value = std::optional<uint64_t>;   // no value: a guest read failed
+constexpr size_t kMaxRecords = 1000;     // the menu goes through all of them every frame
 using Json = const cJSON*;
 
 Json member(Json obj, const char* name) { return cJSON_GetObjectItemCaseSensitive(obj, name); }
@@ -542,6 +543,10 @@ std::unique_ptr<Rules> Rules::parse(const std::string& json, std::string& error,
     index = 0;
     std::unordered_set<std::string> record_ids;
     for (Json r = cJSON_IsArray(records) ? records->child : nullptr; r; r = r->next, ++index) {
+        if (p.records.size() == kMaxRecords) {
+            warnings.push_back("ignored records after the first " + std::to_string(kMaxRecords));
+            break;
+        }
         const char* id = string(member(r, "id")), *title = string(member(r, "title")), *category = string(member(r, "cat"));
         const Json tiers = member(r, "tiers");
         Record record;
@@ -598,6 +603,8 @@ std::vector<std::optional<uint64_t>> Rules::values(Reader& memory, const EarnedI
     for (const auto& r : p.rules)
         result.push_back(target(r.expr) ? p.eval(r.expr.args.front(), memory, earned) : std::nullopt);
     for (const auto& r : p.records) result.push_back(p.eval(r.value, memory, earned));
+    for (auto& value : result)
+        if (value && static_cast<int64_t>(*value) < 0) value = 0;   // the rules compare signed
     return result;
 }
 

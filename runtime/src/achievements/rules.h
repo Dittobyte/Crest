@@ -51,7 +51,7 @@ public:
     float sound_gain() const;
     const std::string& title(const char* id, const std::string& language) const;
     std::vector<ListEntry> list(const std::string& language) const;   // the rules, then the records, in file order
-    // The values behind list(), same order; empty for an entry without one or a failed read. Shares the samples of the last frame()
+    // The values behind list(), same order; empty for an entry without one or a failed read, 0 for a negative one. Shares the samples of the last frame()
     // pass, so call it right after one.
     std::vector<std::optional<uint64_t>> values(Reader& memory, const EarnedIds* earned);
     void start(uint64_t now_ms, uint64_t interval_ms, uint64_t settle_ms);

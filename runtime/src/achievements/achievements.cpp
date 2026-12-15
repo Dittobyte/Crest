@@ -167,15 +167,24 @@ private:
     std::jthread thread_;   // joins before the objects the worker uses are destroyed
 };
 
-// Writes the progress file off the render thread. The newest text of each path wins; what is left is written before it ends.
+// Reads a progress file: empty when there is none, no value when it is there but can't be read now.
+std::optional<Tallies> read_tallies(const fs::path& path) {
+    if (const auto text = read_file(path, kRulesFileLimit)) return tallies_from_tsv(*text);
+    std::error_code ec;
+    if (fs::exists(path, ec) || ec) return {};
+    return Tallies{};
+}
+
+// Writes the progress file off the render thread. The newest values of each path win; what is left is written before it ends. Best values
+// already in the file stay, also those another running game wrote. A failed write is tried again.
 class Saver {
 public:
     Saver() : thread_([this](std::stop_token stop) { run(stop); }) {}
 
-    void save(fs::path path, std::string text) {
+    void save(fs::path path, Tallies tallies) {
         {
             std::lock_guard lock(mu_);
-            files_.insert_or_assign(std::move(path), std::move(text));
+            files_.insert_or_assign(std::move(path), std::move(tallies));
         }
         wake_.notify_one();
     }
@@ -186,17 +195,31 @@ private:
         for (;;) {
             wake_.wait(lock, stop, [&] { return !files_.empty(); });
             if (files_.empty()) return;   // asked to stop, nothing left
-            const auto files = std::exchange(files_, {});
+            auto files = std::exchange(files_, {});
             lock.unlock();
-            for (const auto& [path, text] : files)
-                if (!write_atomic(path, text) && !std::exchange(warned_, true)) NXLOG_W("ach", "could not write the achievement progress");
+            std::erase_if(files, [](auto& file) { return write(file.first, file.second); });
             lock.lock();
+            if (files.empty()) continue;
+            if (!std::exchange(warned_, true)) NXLOG_W("ach", "could not write the achievement progress, trying again");
+            files_.merge(files);   // newer values queued meanwhile stay
+            if (stop.stop_requested()) return;
+            wake_.wait_for(lock, stop, std::chrono::milliseconds(kTallySaveMs), [] { return false; });
         }
+    }
+
+    static bool write(const fs::path& path, Tallies& tallies) {
+        const auto stored = read_tallies(path);
+        if (!stored) return false;
+        for (const auto& [id, old] : *stored) {
+            auto& t = tallies.try_emplace(id, old).first->second;
+            t.best = std::max(t.best, old.best);
+        }
+        return write_atomic(path, tallies_tsv(tallies));
     }
 
     std::mutex mu_;
     std::condition_variable_any wake_;
-    std::map<fs::path, std::string> files_;
+    std::map<fs::path, Tallies> files_;
     bool warned_ = false;
     std::jthread thread_;   // writes the rest and joins before the members above are destroyed
 };
@@ -275,6 +298,7 @@ struct Session {
     bool rl_enabled = has_env("RL_SESSION") || has_env("RL_ACH_TEST");
     bool rl_casual = false, rl_cache_source = false;
     std::unique_ptr<Rules> rules, rl_rules;
+    std::deque<fs::path> sources;   // rules files not tried yet, best first
     std::unique_ptr<Worker> worker;
     std::optional<ShareNotice> consent;
     Counts counts;
@@ -307,14 +331,14 @@ struct Session {
             service.clear();
         }
         const auto override = config_get_str("achievements", "rules");
-        cache_source = !config_has("achievements", "rules");
+        cache_source = override.empty();
         DownloadedRules loaded;
         if (cache_source) {
             // A release may ship the rules as data/achievements.json. Not in achievements/: an updater removes what it doesn't know from
             // a folder of the package, and the players' progress is there. With a service the downloaded copy is the newer one.
-            const auto cached = folder / "achievements.json", shipped = folder.parent_path() / "data" / "achievements.json";
-            loaded = load_rules(service.empty() ? shipped : cached, false);
-            if (!loaded.rules) loaded = load_rules(service.empty() ? cached : shipped, false);
+            sources = {folder.parent_path() / "data" / "achievements.json", folder / "achievements.json"};
+            if (!service.empty()) std::swap(sources.front(), sources.back());
+            loaded = next_rules();
         } else {
             loaded = load_rules(folder.parent_path() / fs::path(std::u8string(override.begin(), override.end())), true);
         }
@@ -330,6 +354,17 @@ struct Session {
             if (auto text = read_file(folder / "shared.tsv", kHttpLimit)) counts = Counts::from_tsv(*text);
         }
     }
+
+    DownloadedRules next_rules() {
+        DownloadedRules loaded;
+        while (!loaded.rules && !sources.empty()) {
+            loaded = load_rules(sources.front(), false);
+            sources.pop_front();
+        }
+        return loaded;
+    }
+
+    bool other_build(const std::unique_ptr<Rules>& loaded) const { return loaded && !loaded->build().empty() && loaded->build() != build; }
 
     void start_local(std::unique_ptr<Rules> loaded) {
         if (!loaded) return;
@@ -373,18 +408,23 @@ struct Session {
 
     void main_loaded(const std::string& build_id) {
         build = build_id;
-        // A cache from another executable must never be used to sample this one's memory.
-        if (cache_source && rules && !rules->build().empty() && rules->build() != build) {
+        // A cache from another executable must never be used to sample this one's memory. The other file may still be for this one.
+        DownloadedRules other;
+        if (cache_source && other_build(rules)) {
             rules.reset();
             entries.clear();
             tracker.reset();
             unlock_sound.reset();
             sound_started = false;
+            do other = next_rules();
+            while (other_build(other.rules));
         }
-        if (rl_cache_source && rl_rules && !rl_rules->build().empty() && rl_rules->build() != build) {
+        if (rl_cache_source && other_build(rl_rules)) {
             rl_rules.reset();
             rl_ach_shutdown();
+            start_rl_copy(other.json);
         }
+        start_local(std::move(other.rules));
         if (service.empty() || worker || !lower_hex(build, 40)) return;
         worker = std::make_unique<Worker>(folder, service, build, version);
         if (share) consent.emplace(folder);
@@ -493,10 +533,6 @@ struct Session {
                 account_retry_at = now + interval;
                 return;
             }
-            if (!tallies.contains(progress.key())) {
-                const auto text = read_file(tally_path(), kRulesFileLimit);
-                tallies.emplace(progress.key(), text ? tallies_from_tsv(*text) : Tallies{});
-            }
             tally_due = 0;
             tracker.reset();
         }
@@ -521,6 +557,12 @@ struct Session {
 
     void update_tallies(uint64_t now, Reader& reader) {
         tally_due = now + kTallyIntervalMs;
+        if (!tallies.contains(progress.key())) {
+            auto stored = read_tallies(tally_path());
+            if (!stored) return;   // there but unreadable now: try again later
+            tallies.emplace(progress.key(), std::move(*stored));
+            tracker.reset();
+        }
         const auto values = rules->values(reader, &progress.earned());
         const auto& items = list();
         // Without a loaded save every counter reads 0: keep what the last save said.
@@ -548,7 +590,7 @@ struct Session {
     void save_tallies() {
         if (!std::exchange(tally_changed, false) || progress.key().empty()) return;
         if (!saver) saver.emplace();
-        saver->save(tally_path(), tallies_tsv(tallies[progress.key()]));
+        saver->save(tally_path(), tallies[progress.key()]);
     }
 
     std::shared_ptr<const Tracker> track(uint64_t now) {

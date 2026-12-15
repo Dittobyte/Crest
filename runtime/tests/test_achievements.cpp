@@ -641,6 +641,85 @@ NXTEST(tracker_from_shipped_rules_keeps_the_best_value) {
     nxrt::services::profile_reload();
 }
 
+NXTEST(negative_values_count_as_zero) {
+    std::string error;
+    std::vector<std::string> warnings;
+    auto r = Rules::parse(with_records(v2(kStarter), R"([{"id":"rec","title":"Things","tiers":[10],"value":{"op":"int","value":-1}}])"), error, warnings);
+    REQUIRE(r && warnings.empty());
+    Memory mem;
+    CHECK(r->values(mem, nullptr).back() == std::optional<uint64_t>(0));
+}
+
+NXTEST(rules_for_another_build_leave_room_for_the_other_file) {
+    const std::string other_build(40, 'f');
+    const auto titled = [](std::string_view build, std::string_view title) {
+        return with_records(v2(kStarter, build), R"([{"id":"rec","title":")" + std::string(title) + R"(","tiers":[10],"value":{"op":"int","value":3}}])");
+    };
+    const auto title = [] {
+        const auto list = tracker();
+        return list ? list->back().title : std::string("none");
+    };
+    ConfigScope ini("[achievements]\nrules =\nsettle_ms = 0\ninterval_ms = 1\nmessages = 0\n[system]\nlanguage = AmericanEnglish\n");
+    nxrt::services::profile_reload();
+    {
+        Scratch disk;
+        disk.new_run();
+        REQUIRE(write_atomic(disk.run / "data/achievements.json", titled(kBuild, "shipped")));
+        REQUIRE(write_atomic(disk.folder / "achievements.json", titled(kBuild, "own")));
+        nxrt::ach::init(kVersion);
+        main_loaded(kBuild);
+        CHECK_EQ(title(), "shipped");   // also: an empty rules key means no override
+        nxrt::ach::shutdown();
+    }
+    {
+        Scratch disk;
+        disk.new_run();
+        REQUIRE(write_atomic(disk.run / "data/achievements.json", titled(other_build, "shipped")));
+        REQUIRE(write_atomic(disk.folder / "achievements.json", titled(kBuild, "own")));
+        nxrt::ach::init(kVersion);
+        main_loaded(kBuild);
+        CHECK_EQ(title(), "own");
+        nxrt::ach::shutdown();
+        REQUIRE(write_atomic(disk.folder / "achievements.json", titled(other_build, "own")));
+        nxrt::ach::init(kVersion);
+        main_loaded(kBuild);
+        CHECK(!has_tracker());
+        nxrt::ach::shutdown();
+    }
+    nxrt::services::profile_reload();
+}
+
+NXTEST(progress_file_is_merged_and_never_replaced_unread) {
+    Scratch disk;
+    disk.new_run();
+    REQUIRE(write_atomic(disk.run / "data/achievements.json",
+                         with_records(v2(kStarter), R"([{"id":"rec","title":"Things","tiers":[10],"value":{"op":"int","value":3}}])")));
+    ConfigScope ini("[achievements]\nsettle_ms = 0\ninterval_ms = 1\nmessages = 0\n[system]\nlanguage = AmericanEnglish\n");
+    nxrt::services::profile_reload();
+    const auto file = disk.folder / "accounts/default/progress.tsv";
+    const auto best = [] {
+        const auto list = tracker();
+        return list ? list->back().best : 0;
+    };
+    // There, but refused (too large): nothing is counted and nothing replaces it.
+    const std::string unreadable(5u << 20, '#');
+    REQUIRE(write_atomic(file, unreadable));
+    nxrt::ach::init(kVersion);
+    CHECK(!pump_until([&] { return best() != 0; }, 100ms));
+    CHECK_EQ(fs::file_size(file), unreadable.size());
+    // Readable again in the same run. Another game writes its own values before ours are saved.
+    REQUIRE(write_atomic(file, "# id\tcurrent\tbest\nold\t2\t9\nrec\t1\t5\n"));
+    CHECK(pump_until([&] { return best() == 5; }, 500ms));
+    REQUIRE(write_atomic(file, "# id\tcurrent\tbest\nnew\t1\t1\nold\t2\t9\nrec\t1\t8\n"));
+    nxrt::ach::shutdown();
+    const auto text = read_file(file, 1024);
+    REQUIRE(text);
+    const auto stored = tallies_from_tsv(*text);
+    CHECK(stored.contains("old") && stored.at("old").best == 9);
+    CHECK(stored.contains("rec") && stored.at("rec").best >= 5);
+    nxrt::services::profile_reload();
+}
+
 NXTEST(service_fetch_cache_and_refuses_mismatched_build) {
     Scratch disk;
     FakeHttp http;
