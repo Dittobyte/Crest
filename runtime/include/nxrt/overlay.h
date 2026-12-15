@@ -115,4 +115,8 @@ void draw_mod_panels();
 // Whether any code mod added a panel (the menu shows its Mods tab only then).
 bool has_mod_panels();
 
+// The achievement list with progress (ach::tracker) into the current ImGui window: the menu's Achievements tab. `item` is called after
+// each control with its help text, so the menu can place its cursor and show the text. Call only while building the overlay's UI.
+void draw_achievement_list(const std::function<void(const std::string& help)>& item);
+
 }  // namespace nxrt::gfx

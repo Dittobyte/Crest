@@ -9,8 +9,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `fefw_build_pipelines.h` (74) `Crest.exe --build-pipelines` (S1): the lines it prints and the status file it keeps, for the launcher (launcher/src-tauri/src/ pipelines.rs reads the file) and for a person at ...
 - `fefw_cpu.h` (118) The CPU features the game needs, checked before any game code runs (fefw_main.cpp check_cpu_or_exit, first thing).
 - `fefw_fma.c` (247) fma and fmaf for the compatible build of fefw.exe (processors without FMA3: tools/build/fefw_build.py, variant "compat").
-- `fefw_hle.cpp` (1341) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
-- `fefw_main.cpp` (891) Crest.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process.
+- `fefw_hle.cpp` (1356) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
+- `fefw_main.cpp` (894) Crest.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process.
 - `fefw_pgo_posix.cpp` (19) Linked into the instrumented Linux player.
 - `fefw_rt_api.h` (36) The one call between fefw.exe (linked on the player's PC: the lifted game libraries + fefw_stub.cpp) and fefw_rt.dll (the runtime, shipped prebuilt with no game code).
 - `fefw_stub.cpp` (42) fefw.exe of the release package: built on the player's PC (tools/build/fefw_build.py, bundled Zig) from this file and the six libraries lifted out of their own dump.
@@ -30,7 +30,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `build_fefw.ps1` (42) Configure + build Crest.exe into game-build\fefw\build\<config> (runtime sources are compiled in;
 - `build_fefw.sh` (25)
 - `make-release-linux.sh` (172)
-- `make-release.ps1` (252) Packs the player zip: no game code or data in it.
+- `make-release.ps1` (257) Packs the player zip: no game code or data in it.
 
 ## launcher
 
@@ -152,7 +152,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## runtime/include/nxrt
 
 - `abi.h` (30) The generated-code ABI as the runtime sees it.
-- `audio_sink.h` (172) Host audio output for the audio services (S3c).
+- `achievements.h` (47)
+- `audio_sink.h` (178) Host audio output for the audio services (S3c).
 - `boot_gpu.h` (15) [boot] gpu_thread (C1, a shorter start): the graphics device, the renderer and the NVN back end are made on their own thread while the main thread loads and links the game's mod...
 - `boot_timeline.h` (13) Start-up timeline (M4): the moments of a start, in seconds since the log began, gathered into one log line at the first presented frame, with the longest step named.
 - `config.h` (70) Configuration: an ini file plus environment-variable switches.
@@ -183,28 +184,28 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `log.h` (63) Leveled logging to a file (and optionally stderr).
 - `lowlat.h` (108) Low-latency modes (S14): NVIDIA Reflex through VK_NV_low_latency2 and AMD Anti-Lag 2 through VK_AMD_anti_lag.
 - `memguard.h` (43) Memory guard: a background thread polls the process's private commit (PrivateUsage);
-- `memory.h` (132) Guest address space on the host. Guest pointers are host pointers (identity map): the loader reserves each module's image at the address it was lifted for;
+- `memory.h` (133) Guest address space on the host. Guest pointers are host pointers (identity map): the loader reserves each module's image at the address it was lifted for;
 - `menu_i18n.h` (15) Runtime menu translation (F1 overlay). Load a key = value table once and translate strings through nxrt::gfx::tr().
 - `mod_api.h` (279) Code mods as DLLs: the interface between the runtime and a mod (services/mods_dll.cpp loads them).
 - `mod_interfaces.h` (77) Named interface tables for code mods (NxModApi version 6, nxrt/mod_api.h).
 - `mod_panels.h` (34) The code mods' panels (mod API version 5, nxrt/mod_api.h add_panel;
-- `module.h` (155) Module loader and linker: maps an AArch64 ELF64 image (what nx2elf produces from an NSO, or any ET_DYN/ET_EXEC AArch64 ELF) at its base address, applies its dynamic relocations,...
+- `module.h` (159) Module loader and linker: maps an AArch64 ELF64 image (what nx2elf produces from an NSO, or any ET_DYN/ET_EXEC AArch64 ELF) at its base address, applies its dynamic relocations,...
 - `movie.h` (41) Host implementation of Nintendo's multimedia library (the `movie::` API of the SDK, a port of Android's stagefright) on Windows Media Foundation.
 - `movie_vdec.h` (20) movie::VideoDecoder of the Switch 2 movie library on the host (src/media/movie_vdec.cpp): AV1 through dav1d into the player's CPU frames, for a title with game::Info::movie_vide...
 - `nup.h` (35) Reader for .nup game packages (https://github.com/a55uka/nup, SPEC.md format 1): one file holding a title's ExeFS and RomFS trees.
 - `nvn.h` (88) NVN front-end shell (S4b). The recompiled game finds NVN through `nvnBootstrapLoader(name)` and `nvnDeviceGetProcAddress(device, name)`;
 - `nvn_backend.h` (140) The NVN-on-Vulkan back end (S4d). install_backend() replaces the logging stubs of the NVN shell (nvn.h) with real implementations and starts the render thread that replays the g...
 - `nxmodule.h` (82) Registry of the lifter's module descriptors (NxModule, recomp/include/nxrecomp/ctx.h, ABI version 3).
-- `overlay.h` (118) Dear ImGui overlay on the Vulkan path (S4b): the settings / developer menu of the PC port.
+- `overlay.h` (122) Dear ImGui overlay on the Vulkan path (S4b): the settings / developer menu of the PC port.
 - `pgo.h` (14) Profile-guided builds (docs/PGO.md): writes the LLVM profile counters before the process ends.
 - `platform.h` (92) Platform layer (S4b): SDL3 window, fullscreen, relative (raw) mouse, gamepad hot-plug, Vulkan surface creation.
 - `play.h` (73) Play mode (S8): the PC front end of the recompiled game.
 - `render_status.h` (74) The live render state the F1 page shows (Graphics > Live render state): which upscaler really ran, at which sizes, and whether frame generation is really inserting frames.
 - `runlog.h` (59) Run record for tests (docs/TESTING.md): one JSON-lines file per run that says what the run was, what the game and the runtime did, and how the run ended, so a test tool reads on...
-- `runtime.h` (32) One-call bring-up of the runtime skeleton: config, log, symbols, crash handler, memory map, SVC table, watchdog, memory guard.
+- `runtime.h` (33) One-call bring-up of the runtime skeleton: config, log, symbols, crash handler, memory map, SVC table, watchdog, memory guard.
 - `scene.h` (79) The graphics shell's test scene and the frame loop that drives it (S4b).
 - `services.h` (168) Horizon system services at IPC level (S3c): what the recompiled SDK's own service client code (nn::fs, nn::oe, nn::account, nn::time, nn::hid, nn::audio, nn::vi, ...) gets back ...
-- `services_api.h` (101) Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC layers (window focus, settings UI) call to change cons...
+- `services_api.h` (102) Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC layers (window focus, settings UI) call to change cons...
 - `svc.h` (62) SVC dispatch table. Calling convention of every handler (Switchbrew "SVC" page, AArch64 column): inputs in x0..x7, the result code in w0 (x0 upper half zero) and further outputs...
 - `symbols.h` (35) Host-code symbolisation from the MSVC-format linker map (link.exe /MAP) that sits next to the exe.
 - `sync.h` (49) Guest-address-keyed synchronisation objects (the smo "side table" model, used where nn::os is answered by the host instead of by recompiled SDK code): the guest's MutexType / Co...
@@ -224,6 +225,19 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `host_device.cpp` (89) The machine the runtime runs on (include/nxrt/host_device.h).
 
+## runtime/src/achievements
+
+- `achievements.cpp` (756)
+- `chime.cpp` (41)
+- `chime.h` (12)
+- `http.cpp` (171)
+- `progress.cpp` (280)
+- `progress.h` (56)
+- `rules.cpp` (647)
+- `rules.h` (69)
+- `sharing.cpp` (220)
+- `sharing.h` (76)
+
 ## runtime/src/core
 
 - `abi_glue.cpp` (100) The runtime-provided half of the generated-code ABI (recomp/include/nxrecomp/ctx.h, ABI version 2, section "runtime-provided"): call_indirect, host_import, guest_trap, guest_uni...
@@ -233,7 +247,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `hooks.cpp` (251) Site hooks (hooks.h): nx_site_inline / nx_site_midhook / nx_hook_entry, the runtime half of the lifter's site lists.
 - `nxmodule.cpp` (299) Registry of lifted modules (nxmodule.h) and import resolution for host_import(c, import_id).
 - `pgo.cpp` (41) Profile-guided builds (docs/PGO.md). See nxrt/pgo.h.
-- `runtime.cpp` (154)
+- `runtime.cpp` (157)
 - `switch2.cpp` (276) Switch 2 platform pieces that replace guest SDK code (game::Platform::Switch2 only).
 
 ## runtime/src/diag
@@ -270,6 +284,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/gfx
 
+- `achievement_list.cpp` (154) The achievement list with progress, for a game's menu (declared in nxrt/overlay.h).
 - `fps_stats.cpp` (69)
 - `fps_stats.h` (37) Frame-time statistics for the corner frame-rate counter (overlay.cpp).
 - `frame_limiter.cpp` (326) FrameLimiter: schedule on QueryPerformanceCounter;
@@ -278,7 +293,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `haptic.cpp` (849) Haptic feedback (declarations in include/nxrt/haptic.h).
 - `input.cpp` (157) Input event queue, raw mouse accumulator and gamepad info table (declarations in include/nxrt/input.h).
 - `menu_i18n.cpp` (186) The F1 menu's translation table (declarations in include/nxrt/menu_i18n.h).
-- `overlay.cpp` (1495) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
+- `overlay.cpp` (1620) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
 - `pad_diag.cpp` (153) Controller diagnostics for the log (declarations in pad_diag.h).
 - `pad_diag.h` (17) What the log says about controllers beyond the pads that were opened, for "no controller connected" reports.
 - `platform.cpp` (795) SDL3 platform layer (declarations in include/nxrt/platform.h): window, fullscreen, raw relative mouse, gamepad hot-plug, Vulkan surface, and the translation of SDL events into n...
@@ -383,9 +398,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_framegen.h` (35) The HUD-less colour of frame generation (FSR 3 and DLSS-G;
 - `nvn_framegen_select.h` (123) The rule that picks the HUD-less capture target of frame generation (nvn_framegen.cpp): what makes a colour target a candidate, and which of the frame's candidates the capture k...
 - `nvn_gpl.cpp` (1402) Pipelines linked from separately compiled parts (S24, VK_EXT_graphics_pipeline_library).
-- `nvn_gpu.cpp` (2130) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
+- `nvn_gpu.cpp` (2131) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
 - `nvn_gpu.h` (74) The boundary between the NVN entry points (host side, api_*.cpp) and the GPU back end (render thread, nvn_gpu*.cpp, nvn_replay.cpp).
-- `nvn_gpu_internal.h` (464) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
+- `nvn_gpu_internal.h` (465) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
 - `nvn_gpu_pool.cpp` (2502) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
 - `nvn_gpu_stub.cpp` (46) GPU boundary without a GPU: for unit tests of the api files (scripts\nvn_unit.ps1 links this file instead of the real back end).
 - `nvn_gpu_texture.cpp` (4783) Texture images of the NVN back end (render thread only).
@@ -399,13 +414,13 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_pipeline.h` (324) Pipeline layouts and pipelines of the NVN back end (render thread only).
 - `nvn_pipeline_stats.cpp` (154) [nvn] pipeline_stats: the driver's statistics of chosen pipelines next to the console's register counts (nvn_pipeline_stats.h).
 - `nvn_pipeline_stats.h` (34) [nvn] pipeline_stats (measurement, default empty): what the driver's compiler made of chosen shaders.
-- `nvn_present.cpp` (256) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
+- `nvn_present.cpp` (258) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
 - `nvn_present_pass.cpp` (251) Present pass (declarations in nvn_present_pass.h): one graphics pipeline with dynamic rendering, a linear and a nearest sampler, and a ring of descriptor sets.
 - `nvn_present_pass.h` (56) Present pass of the NVN-on-Vulkan back end: draws a game's window texture (a VkImageView in SHADER_READ_ONLY_OPTIMAL) onto a destination image (the swapchain image or the headle...
 - `nvn_prewarm.cpp` (1280) Pipeline prewarm (S10). A graphics pipeline is created the first time a draw needs its combination of shaders and baked state, and on the real GPU that costs from a few to a few...
 - `nvn_register.cpp` (52)
 - `nvn_replay.cpp` (7141) The command list interpreter of the NVN back end (render thread).
-- `nvn_residency.cpp` (237) Texture residency: the pool feedback marks (nvn_residency.h).
+- `nvn_residency.cpp` (294) Texture residency: the pool feedback marks (nvn_residency.h).
 - `nvn_residency.h` (79) Texture residency ([gfx] residency, #133, #116, #123, #137): which textures the shaders still sample, and the video memory of the ones they stopped sampling given back while thi...
 - `nvn_shaders.cpp` (1964) Also: the reflection of Wonder's runtime/src/nvn/nvn_spirv_reflect.cpp is in this file too (one source file builds it).
 - `nvn_shaders.h` (424) NVN shader stages -> the SPIR-V translated offline (SuperMarioWonderRecomp docs/nvn/TRANSLATOR.md, "Runtime side").
@@ -501,19 +516,21 @@ Start here before searching the tree. The lifted game code is not in the repo an
 ## runtime/src/loader
 
 - `elf.h` (58) Internal: ELF64 structures and constants (AArch64, little endian) used by the module loader.
-- `module.cpp` (687) Module loader and linker (see include/nxrt/module.h).
-- `nso.cpp` (192) NSO loader: turns a Nintendo Switch executable (the NSO0 container of a title's ExeFS: main, rtld, sdk, subsdk*) into a mapped Module.
+- `module.cpp` (695) Module loader and linker (see include/nxrt/module.h).
+- `nso.cpp` (203) NSO loader: turns a Nintendo Switch executable (the NSO0 container of a title's ExeFS: main, rtld, sdk, subsdk*) into a mapped Module.
 - `nup.cpp` (148) .nup package reader (nxrt/nup.h). Layout from the format's SPEC.md (github.com/a55uka/nup): a 0x80-byte superblock, the table of contents at toc_offset (package records 0x40, di...
 
 ## runtime/src/media
 
 - `movie_mf.cpp` (1549) movie:: (Nintendo's multimedia library, a port of Android's stagefright) on Windows Media Foundation.
 - `movie_vdec.cpp` (1049) movie::VideoDecoder (the Switch 2 movie library;
+- `nx_opus_file.cpp` (131)
+- `nx_opus_file.h` (16)
 - `video_codec.cpp` (952) nn::codec hardware video decoders (VP9, VP8) + their fences on the host, decoding with libvpx.
 
 ## runtime/src/mem
 
-- `memory.cpp` (1263) Guest address space on the host (layout and contract: include/nxrt/memory.h).
+- `memory.cpp` (1281) Guest address space on the host (layout and contract: include/nxrt/memory.h).
 - `unmapped.cpp` (724) Reads (and writes) of guest addresses nothing is mapped at: [memory] unmapped_access = zero (default) answers them the way the yuzu family of emulators (yuzu, Eden, Citron, Suyu...
 - `write_watch.cpp` (1410) Page write tracking by page protection (include/nxrt/write_watch.h).
 
@@ -526,9 +543,9 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nx_os_internal.h` (219) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `nx_os_memory.h` (125) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `nx_os_module.h` (54) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
-- `nx_os_overloads.h` (158) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+- `nx_os_overloads.h` (160) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `nx_os_process.h` (91) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
-- `nx_os_seh.h` (74) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+- `nx_os_seh.h` (76) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `nx_os_string.h` (30) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `nx_os_sync.h` (69) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `nx_os_thread.h` (160) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
@@ -560,7 +577,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `os_posix_named.cpp` (104) After Recompia (Dittobyte/Recompia, runtime/src/os/os_posix_named.cpp at cc422cb3).
 - `os_posix_net.cpp` (351) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `os_posix_process.cpp` (228) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
-- `os_posix_seh.cpp` (380) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
+- `os_posix_seh.cpp` (395) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `os_posix_string.cpp` (263) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `os_posix_suspend.cpp` (146) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `os_posix_sync.cpp` (427) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
@@ -592,7 +609,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/services
 
-- `acc.cpp` (309) acc:u0 (nn::account::IAccountServiceForApplication) and acc:u1 (the same answers for the system side), with the interfaces they return: IProfile (nn::account::profile), IManager...
+- `acc.cpp` (319) acc:u0 (nn::account::IAccountServiceForApplication) and acc:u1 (the same answers for the system side), with the interfaces they return: IProfile (nn::account::profile), IManager...
 - `album.cpp` (230) caps:su (IScreenShotApplicationService): the photos the game saves are written as PNG files into the album folder ([album] dir, default "album" next to the exe).
 - `am.cpp` (1459) appletOE and appletAE (S3c): the applet manager as the one application sees it.
 - `audio.cpp` (643) audren:u (S3c): the audio renderer service.
@@ -601,12 +618,13 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_out.cpp` (745) audout:u and audin:u (S3c): the output and capture devices an application opens for PCM streams.
 - `audio_paced.cpp` (129) The paced sink: a simulated output device.
 - `audio_sdl3.cpp` (243) After Recompia (Dittobyte/Recompia, runtime/src/services/audio_sdl3.cpp at cc422cb3).
-- `audio_sink.cpp` (300) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
+- `audio_sink.cpp` (301) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
 - `audio_spatial.cpp` (441) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
+- `audio_ui.cpp` (100) Short runtime sounds mixed into the game's own audio output (include/nxrt/audio_sink.h).
 - `audio_wav.cpp` (295) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
 - `audio_xaudio2.cpp` (612) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (562) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
-- `fs.cpp` (1044) fsp-srv (S3c): the file system service of the application.
+- `fs.cpp` (1046) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1165) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (72) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
 - `fs_volume.cpp` (893) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
@@ -639,7 +657,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `cmd.h` (287) Our own command list: what one audio frame asks the DSP to do, as plain records.
 - `compressor.h` (109) Our own audio renderer: the compressor (linked across channels: mean-square level, soft knee 3 dB wide around the threshold, attack and release smoothing with a hold band, optio...
 - `delay.h` (243) Our own audio renderer: the delay effect (echo with feedback, channel spread and a one-pole low pass in the loop) for 1, 2, 4 or 6 channels, and the delay line the reverbs share.
-- `dsp_switch.cpp` (164) [audio] renderer, fast_dsp and profile (see dsp_switch.h).
+- `dsp_switch.cpp` (168) [audio] renderer, fast_dsp and profile (see dsp_switch.h).
 - `dsp_switch.h` (38) [audio] renderer: which audio renderer the game's audren sessions get.
 - `estimate.h` (359) The console DSP's estimated processing time of each of our records (cmd.h), for voice dropping (session.h): what the Ryujinx.Audio port's CommandProcessingTimeEstimatorVersion1 ...
 - `generator.h` (682) Our own command generator. It walks our session's state (state.h) and builds one frame's records (cmd.h) directly, in the order the Ryujinx.Audio port's CommandGenerator builds ...
@@ -854,8 +872,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/testtools
 
-- `tt_core.cpp` (802) Test tooling core (S5): configuration, the frame boundary, virtual clock, seeded RNG, per-frame hash and trace, result file, input recording / replay, crash and freeze plumbing.
-- `tt_game.cpp` (228) The test tooling's side of the game boundary (docs/GAME_BOUNDARY.md): the guest memory helpers every probe uses, the generic script steps @peek and @poke, and the entry points t...
+- `tt_core.cpp` (804) Test tooling core (S5): configuration, the frame boundary, virtual clock, seeded RNG, per-frame hash and trace, result file, input recording / replay, crash and freeze plumbing.
+- `tt_game.cpp` (230) The test tooling's side of the game boundary (docs/GAME_BOUNDARY.md): the guest memory helpers every probe uses, the generic script steps @peek and @poke, and the entry points t...
 - `tt_hid.cpp` (100) The adapter between the test tooling and the hid service's input source (S3c: include/nxrt/input_source.h, on the `services` branch).
 - `tt_inputfile.cpp` (276) Input trace file: text serialisation and recording logic.
 - `tt_internal.h` (121) Private header of the testtools implementation (tt_core.cpp, tt_game.cpp, tt_runner.cpp, tt_hid.cpp).

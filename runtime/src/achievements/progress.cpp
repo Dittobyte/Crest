@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <fstream>
 #include <utility>
+#include <vector>
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -192,6 +193,35 @@ Counts Counts::from_tsv(std::string_view text) {
         else result.earned.emplace(id, value);
         first = false;
     });
+    return result;
+}
+
+std::string tallies_tsv(const Tallies& tallies) {
+    std::vector<std::string> lines;
+    lines.reserve(tallies.size());
+    for (const auto& [id, t] : tallies) lines.push_back(id + "\t" + std::to_string(t.current) + "\t" + std::to_string(t.best) + "\n");
+    std::ranges::sort(lines);
+    std::string text = "# id\tcurrent\tbest\n";
+    for (const auto& line : lines) text += line;
+    return text;
+}
+
+Tallies tallies_from_tsv(std::string_view text) {
+    Tallies result;
+    while (!text.empty()) {
+        const auto newline = text.find('\n');
+        auto line = text.substr(0, newline);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        const auto first = line.find('\t'), second = first == line.npos ? first : line.find('\t', first + 1);
+        Tally t;
+        if (second != line.npos && valid_id(line.substr(0, first)) && count(line.substr(first + 1, second - first - 1), t.current) &&
+            count(line.substr(second + 1), t.best)) {
+            t.best = std::max(t.best, t.current);
+            result.insert_or_assign(std::string(line.substr(0, first)), t);
+        }
+        if (newline == text.npos) break;
+        text.remove_prefix(newline + 1);
+    }
     return result;
 }
 

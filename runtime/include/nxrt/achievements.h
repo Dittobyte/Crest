@@ -2,7 +2,9 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace nxrt::ach {
 
@@ -18,6 +20,18 @@ struct Notice {
     bool operator==(const Notice&) const = default;
 };
 
+// One row of the achievement list in the F1 menu.
+struct TrackerEntry {
+    std::string id, title, desc, category;
+    bool record = false;             // a record group (tiers) instead of an achievement
+    bool hidden = false;             // a spoiler: an open achievement hides its description, a record nobody started is left out
+    bool done = false;
+    uint64_t current = 0, best = 0;  // the save last played, and the highest value seen for this account
+    uint64_t target = 0;             // what `current` counts up to: an achievement's goal or the next tier; 0: only done or open
+    uint32_t tiers = 0, tiers_done = 0;
+};
+using Tracker = std::vector<TrackerEntry>;
+
 void init(const char* version);   // after config and log setup, before guest execution
 void main_loaded(const std::string& build_id);   // after the main NSO has been mapped
 void shutdown();
@@ -26,5 +40,8 @@ void save_read();                // successful read from a save volume; any gues
 void test_tools_used();           // developer script or memory write; any thread
 Notice overlay_notice();         // current overlay message, empty when idle
 void overlay_notice_drawn(const Notice& notice);   // starts the timer for the message actually drawn
+
+bool has_tracker();              // a usable list is loaded
+std::shared_ptr<const Tracker> tracker();   // the list as of the last check, null without one; asking keeps it up to date
 
 }  // namespace nxrt::ach

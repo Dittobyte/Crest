@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -30,6 +31,9 @@ namespace nxrt::ach {
 namespace {
 namespace fs = std::filesystem;
 constexpr uint64_t kSaveDebounceMs = 1000;
+constexpr uint64_t kTallyIntervalMs = 10000;   // how often the list's values are read while nobody looks at it
+constexpr uint64_t kTallySaveMs = 10000;       // progress.tsv at most this often (a game that is ended loses no more)
+constexpr uint64_t kTrackerAskedMs = 2000;     // the list counts as on screen this long after it was last asked for
 
 std::atomic<bool> g_active{false};
 std::atomic<uint64_t> g_save_at{0};   // time + 1, so that 0 means no save read yet
@@ -163,6 +167,63 @@ private:
     std::jthread thread_;   // joins before the objects the worker uses are destroyed
 };
 
+// Reads a progress file: empty when there is none, no value when it is there but can't be read now.
+std::optional<Tallies> read_tallies(const fs::path& path) {
+    if (const auto text = read_file(path, kRulesFileLimit)) return tallies_from_tsv(*text);
+    std::error_code ec;
+    if (fs::exists(path, ec) || ec) return {};
+    return Tallies{};
+}
+
+// Writes the progress file off the render thread. The newest values of each path win; what is left is written before it ends. Best values
+// already in the file stay, also those another running game wrote. A failed write is tried again.
+class Saver {
+public:
+    Saver() : thread_([this](std::stop_token stop) { run(stop); }) {}
+
+    void save(fs::path path, Tallies tallies) {
+        {
+            std::lock_guard lock(mu_);
+            files_.insert_or_assign(std::move(path), std::move(tallies));
+        }
+        wake_.notify_one();
+    }
+
+private:
+    void run(std::stop_token stop) {
+        std::unique_lock lock(mu_);
+        for (;;) {
+            wake_.wait(lock, stop, [&] { return !files_.empty(); });
+            if (files_.empty()) return;   // asked to stop, nothing left
+            auto files = std::exchange(files_, {});
+            lock.unlock();
+            std::erase_if(files, [](auto& file) { return write(file.first, file.second); });
+            lock.lock();
+            if (files.empty()) continue;
+            if (!std::exchange(warned_, true)) NXLOG_W("ach", "could not write the achievement progress, trying again");
+            files_.merge(files);   // newer values queued meanwhile stay
+            if (stop.stop_requested()) return;
+            wake_.wait_for(lock, stop, std::chrono::milliseconds(kTallySaveMs), [] { return false; });
+        }
+    }
+
+    static bool write(const fs::path& path, Tallies& tallies) {
+        const auto stored = read_tallies(path);
+        if (!stored) return false;
+        for (const auto& [id, old] : *stored) {
+            auto& t = tallies.try_emplace(id, old).first->second;
+            t.best = std::max(t.best, old.best);
+        }
+        return write_atomic(path, tallies_tsv(tallies));
+    }
+
+    std::mutex mu_;
+    std::condition_variable_any wake_;
+    std::map<fs::path, Tallies> files_;
+    bool warned_ = false;
+    std::jthread thread_;   // writes the rest and joins before the members above are destroyed
+};
+
 class UnlockSound {
 public:
     UnlockSound(std::string path, float gain)
@@ -237,6 +298,7 @@ struct Session {
     bool rl_enabled = has_env("RL_SESSION") || has_env("RL_ACH_TEST");
     bool rl_casual = false, rl_cache_source = false;
     std::unique_ptr<Rules> rules, rl_rules;
+    std::deque<fs::path> sources;   // rules files not tried yet, best first
     std::unique_ptr<Worker> worker;
     std::optional<ShareNotice> consent;
     Counts counts;
@@ -248,6 +310,13 @@ struct Session {
     std::optional<uint64_t> notice_at, share_shown_at;
     bool submitted = false;
     bool progress_warning = false;
+    // The list with progress (the F1 menu's Achievements tab, progress.tsv).
+    std::vector<ListEntry> entries;                     // filled on first use: the title language is known only then
+    std::unordered_map<std::string, Tallies> tallies;   // by account
+    std::shared_ptr<const Tracker> tracker;             // null: to be built again
+    std::optional<Saver> saver;                         // from the first write on
+    uint64_t tally_due{}, tally_save_due{}, tracker_asked{};
+    bool tally_changed = false;
 
     Session(fs::path run, const char* app_version)
         : folder(std::move(run) / "achievements"), progress(folder), version(app_version),
@@ -262,10 +331,17 @@ struct Session {
             service.clear();
         }
         const auto override = config_get_str("achievements", "rules");
-        cache_source = !config_has("achievements", "rules");
-        const auto path = cache_source ? folder / "achievements.json"
-                                      : folder.parent_path() / fs::path(std::u8string(override.begin(), override.end()));
-        auto loaded = load_rules(path, !cache_source);
+        cache_source = override.empty();
+        DownloadedRules loaded;
+        if (cache_source) {
+            // A release may ship the rules as data/achievements.json. Not in achievements/: an updater removes what it doesn't know from
+            // a folder of the package, and the players' progress is there. With a service the downloaded copy is the newer one.
+            sources = {folder.parent_path() / "data" / "achievements.json", folder / "achievements.json"};
+            if (!service.empty()) std::swap(sources.front(), sources.back());
+            loaded = next_rules();
+        } else {
+            loaded = load_rules(folder.parent_path() / fs::path(std::u8string(override.begin(), override.end())), true);
+        }
         if (rl_enabled) {
             // Keep the SDK's original rules path and session-local edges when launched through RecompLauncher.
             auto legacy = cache_source ? load_rules(folder.parent_path() / "achievements.json", false) : DownloadedRules{};
@@ -278,6 +354,17 @@ struct Session {
             if (auto text = read_file(folder / "shared.tsv", kHttpLimit)) counts = Counts::from_tsv(*text);
         }
     }
+
+    DownloadedRules next_rules() {
+        DownloadedRules loaded;
+        while (!loaded.rules && !sources.empty()) {
+            loaded = load_rules(sources.front(), false);
+            sources.pop_front();
+        }
+        return loaded;
+    }
+
+    bool other_build(const std::unique_ptr<Rules>& loaded) const { return loaded && !loaded->build().empty() && loaded->build() != build; }
 
     void start_local(std::unique_ptr<Rules> loaded) {
         if (!loaded) return;
@@ -321,16 +408,23 @@ struct Session {
 
     void main_loaded(const std::string& build_id) {
         build = build_id;
-        // A cache from another executable must never be used to sample this one's memory.
-        if (cache_source && rules && !rules->build().empty() && rules->build() != build) {
+        // A cache from another executable must never be used to sample this one's memory. The other file may still be for this one.
+        DownloadedRules other;
+        if (cache_source && other_build(rules)) {
             rules.reset();
+            entries.clear();
+            tracker.reset();
             unlock_sound.reset();
             sound_started = false;
+            do other = next_rules();
+            while (other_build(other.rules));
         }
-        if (rl_cache_source && rl_rules && !rl_rules->build().empty() && rl_rules->build() != build) {
+        if (rl_cache_source && other_build(rl_rules)) {
             rl_rules.reset();
             rl_ach_shutdown();
+            start_rl_copy(other.json);
         }
+        start_local(std::move(other.rules));
         if (service.empty() || worker || !lower_hex(build, 40)) return;
         worker = std::make_unique<Worker>(folder, service, build, version);
         if (share) consent.emplace(folder);
@@ -348,6 +442,12 @@ struct Session {
         save_titles.clear();
     }
 
+    const std::string& titles_in() {
+        // Resolved on first use, not at init: the game profile behind it is cached then, after the host's last config_set.
+        if (language.empty()) language = title_language();
+        return language;
+    }
+
     bool unlock(const std::string& id, bool earlier) {
         using namespace std::chrono;
         const auto seconds = duration_cast<std::chrono::seconds>(system_clock::now().time_since_epoch()).count();
@@ -357,9 +457,7 @@ struct Session {
             return false;
         }
         if (result == Progress::Earn::Added && messages) {
-            // Resolved here, not at init: the game profile behind it is cached on first use, after the host's last config_set.
-            if (language.empty()) language = title_language();
-            const auto& title = rules->title(id.c_str(), language);
+            const auto& title = rules->title(id.c_str(), titles_in());
             if (earlier) save_titles.push_back(title);
             else queue(unlock_message(title, id, counts));
         }
@@ -426,6 +524,7 @@ struct Session {
         const bool changed = account != progress.key();
         if (changed) {
             flush_save();
+            save_tallies();
             if (worker && submitted) worker->submit({});
             submitted = false;
             if (now < account_retry_at) return;
@@ -434,6 +533,8 @@ struct Session {
                 account_retry_at = now + interval;
                 return;
             }
+            tally_due = 0;
+            tracker.reset();
         }
         const auto size = progress.earned().size();
         if (const auto pending = pending_unlocks.find(progress.key()); pending != pending_unlocks.end()) {
@@ -441,7 +542,85 @@ struct Session {
             if (pending->second.empty()) pending_unlocks.erase(pending);
         }
         rules->frame(now, reader, local_unlock, this, &progress.earned());
+        if (size != progress.earned().size()) tracker.reset();
+        // Every check while the list is on screen, else now and then for the file.
+        if (now >= tally_due || (tracker_asked && now - tracker_asked < kTrackerAskedMs)) update_tallies(now, reader);
         submit_report(now, size != progress.earned().size());
+    }
+
+    fs::path tally_path() const { return folder / "accounts" / progress.key() / "progress.tsv"; }
+
+    const std::vector<ListEntry>& list() {
+        if (entries.empty() && rules) entries = rules->list(titles_in());
+        return entries;
+    }
+
+    void update_tallies(uint64_t now, Reader& reader) {
+        tally_due = now + kTallyIntervalMs;
+        if (!tallies.contains(progress.key())) {
+            auto stored = read_tallies(tally_path());
+            if (!stored) return;   // there but unreadable now: try again later
+            tallies.emplace(progress.key(), std::move(*stored));
+            tracker.reset();
+        }
+        const auto values = rules->values(reader, &progress.earned());
+        const auto& items = list();
+        // Without a loaded save every counter reads 0: keep what the last save said.
+        bool playing = false;
+        for (size_t i = 0; i < items.size(); ++i) playing |= !items[i].meta && values[i].value_or(0) != 0;
+        if (playing) {
+            auto& mine = tallies[progress.key()];
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (!values[i]) continue;
+                const auto found = mine.find(items[i].id);
+                const Tally before = found == mine.end() ? Tally{} : found->second;
+                const Tally after{*values[i], std::max(before.best, *values[i])};
+                if (after == before || !valid_id(items[i].id)) continue;
+                mine.insert_or_assign(items[i].id, after);
+                tally_changed = true;
+                tracker.reset();
+            }
+        }
+        if (tally_changed && now >= tally_save_due) {
+            save_tallies();
+            tally_save_due = now + kTallySaveMs;
+        }
+    }
+
+    void save_tallies() {
+        if (!std::exchange(tally_changed, false) || progress.key().empty()) return;
+        if (!saver) saver.emplace();
+        saver->save(tally_path(), tallies[progress.key()]);
+    }
+
+    std::shared_ptr<const Tracker> track(uint64_t now) {
+        tracker_asked = now;
+        if (!rules) return {};
+        if (tracker) return tracker;
+        const auto mine = tallies.find(progress.key());
+        auto rows = std::make_shared<Tracker>();
+        for (const auto& item : list()) {
+            TrackerEntry row{item.id, item.title, item.desc, item.category, item.record, item.spoiler};
+            if (mine != tallies.end()) {
+                if (const auto tally = mine->second.find(item.id); tally != mine->second.end()) {
+                    row.current = tally->second.current;
+                    row.best = tally->second.best;
+                }
+            }
+            if (item.record) {
+                const auto next = std::ranges::upper_bound(item.tiers, row.best);
+                row.tiers = static_cast<uint32_t>(item.tiers.size());
+                row.tiers_done = static_cast<uint32_t>(next - item.tiers.begin());
+                row.done = next == item.tiers.end();
+                row.target = row.done ? item.tiers.back() : *next;
+            } else {
+                row.done = progress.earned().contains(item.id);
+                row.target = item.target;
+            }
+            rows->push_back(std::move(row));
+        }
+        tracker = std::move(rows);
+        return tracker;
     }
 
     void submit_report(uint64_t now, bool earned_more) {
@@ -522,6 +701,7 @@ void shutdown() {
     }
     if (!session) return;
     session->worker.reset();
+    session->save_tallies();
     if (session->rl_rules) rl_ach_shutdown();
 }
 
@@ -546,6 +726,18 @@ Notice overlay_notice() {
 void overlay_notice_drawn(const Notice& text) {
     std::lock_guard lock(g_session_mu);
     if (g_session) g_session->drawn(text, now_ms());
+}
+
+bool has_tracker() {
+    if (!g_active.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(g_session_mu);
+    return g_session && g_session->rules;
+}
+
+std::shared_ptr<const Tracker> tracker() {
+    if (!g_active.load(std::memory_order_acquire)) return {};
+    std::lock_guard lock(g_session_mu);
+    return g_session ? g_session->track(now_ms()) : nullptr;
 }
 
 void save_read() {
