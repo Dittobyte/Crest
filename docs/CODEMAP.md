@@ -343,11 +343,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `overlay_composite.cpp` (285) HDR overlay composite (overlay_composite.h).
 - `overlay_composite.h` (60) HDR overlay composite (overlay.cpp draws ImGui here when the swapchain is HDR).
 - `spatial_upscaler.h` (24) The common face of the spatial upscalers (AMD FSR 1 in fsr1_spatial.h, NVIDIA Image Scaling in nis_spatial.h), so the output pass and the scene upscaler can run either one.
-- `taau.cpp` (219) The built-in temporal upscaler of the NVN2 DLSS API (taau.h).
-- `taau.h` (78) The built-in temporal upscaler behind the NVN2 DLSS API (src/gfx/nvn/api_dlss_replay.cpp): one compute pass per frame, no SDK and no DLL.
+- `taau.cpp` (263) The built-in temporal upscaler of the NVN2 DLSS API (taau.h).
+- `taau.h` (84) The built-in temporal upscaler behind the NVN2 DLSS API (src/gfx/nvn/api_dlss_replay.cpp): one compute pass per frame, no SDK and no DLL.
 - `temporal.cpp` (540) Temporal upscaling: the camera from the G-buffer uniform block, the input pass (motion vectors, depth and colour copies) and the backend call (temporal.h).
-- `temporal.h` (102) Temporal upscaling / anti-aliasing on the HDR scene before the game's tone map: AMD FSR 3.1 (FidelityFX API, temporal_ffx.cpp), NVIDIA DLSS / DLAA (Streamline, temporal_dlss.cpp...
-- `temporal_dlss.cpp` (639) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
+- `temporal.h` (103) Temporal upscaling / anti-aliasing on the HDR scene before the game's tone map: AMD FSR 3.1 (FidelityFX API, temporal_ffx.cpp), NVIDIA DLSS / DLAA (Streamline, temporal_dlss.cpp...
+- `temporal_dlss.cpp` (642) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
 - `temporal_ffx.cpp` (234) AMD FSR 3.1 through the FidelityFX API (temporal.h).
 - `temporal_linux.cpp` (50) The Windows vendor DLLs have no native backend here until L11.
 - `temporal_xess.cpp` (588) Intel XeSS Super Resolution (temporal.h).
@@ -366,7 +366,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `api_device.cpp` (674) NVNdevice, NVNqueue, NVNsync, NVNevent and NVNwindow (S4d).
 - `api_dlss.cpp` (357) NVN2 DLSS entry points (api_dlss.h): the network builder, the network, the evaluation parameters and nvnCommandBufferEvaluateDlss.
 - `api_dlss.h` (112) NVN2 DLSS on the host (api_dlss.cpp: the entry points;
-- `api_dlss_replay.cpp` (870) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
+- `api_dlss_replay.cpp` (1010) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
 - `api_memory.cpp` (571) NVNmemoryPool, NVNbuffer, NVNtexturePool and NVNsamplerPool (family memory).
 - `api_program.cpp` (271) NVNprogram: the host Program object (nvn_core.h) behind the 0xC0-byte guest object, and the entry points that set its stages.
 - `api_sampler.cpp` (322) NVNsamplerBuilder and NVNsampler through the typed thunks: plain data in the guest objects, no host resource.
