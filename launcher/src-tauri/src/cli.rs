@@ -4,6 +4,7 @@
 //! - `--prepare`: Set up from the player's game files (prepare.rs)
 //! - `--status`: whether the game in the folder is set up and current, and where its files are (status.rs)
 //! - `--describe-settings`: the settings of Crest.ini and controls.ini a host can offer (host_settings.rs)
+//! - `--play`: start the set-up game without the window and wait for it, for RecompLauncher's start (prepare.rs play)
 
 use super::Config;
 use std::path::PathBuf;
@@ -17,6 +18,9 @@ pub fn run(args: &[String]) -> Option<i32> {
         crate::status::run
     } else if has("--describe-settings") {
         |_| crate::host_settings::run()
+    } else if crate::prepare::play_wanted(args) {
+        // RecompLauncher's start (recomplauncher.json): the game without the window, with the same standard handles as the modes above
+        crate::prepare::play
     } else {
         return None;
     };
