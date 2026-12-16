@@ -13,9 +13,9 @@
 //!   own on Linux, so ending prepare alone would leave them running); the finished steps are kept for the next run.
 //!
 //! `--jobs N` sets the build processes (0 or missing: this launcher's own Settings, else one fewer than the CPU threads).
-//! Without --prepare the launcher starts as it always has.
+//! `--play` is RecompLauncher's start: the game without a window, see play(). Without either the launcher starts as it always has.
 
-use super::{cpu, dump, jobs_of, nup, nup_dir, paths, settings, setup, Config};
+use super::{cpu, dump, exe_dir, jobs_of, nup, nup_dir, package_tools, paths, settings, setup, Config};
 use crate::cli::{game_arg, launcher_options, value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -317,6 +317,91 @@ pub fn run(args: &[String]) -> i32 {
     out.done("Ready to play")
 }
 
+/// True when the command line asks for headless play: RecompLauncher's `start` (recomplauncher.json), so Play there starts a
+/// program the release ships on every system (the launcher), never the window.
+pub fn play_wanted(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--play")
+}
+
+/// `Crest-launcher --play [game args]`: starts Crest.exe in the package folder as the launcher's Play does (on Linux
+/// through the runner: the launcher's runner setting, else Steam's Proton, umu-run or wine, with STEAM_COMPAT_MOUNTS for the dump),
+/// waits for it and exits with its code. No window, no save backup (RecompLauncher makes its own), no pipeline build. The arguments
+/// after --play go to the game. Returns the exit code.
+pub fn play(args: &[String]) -> i32 {
+    let out = Out(Format::Plain);
+    if package_tools().is_none() {
+        return out.fail(Kind::Setup, "--play runs from the release package (tools/build/fefw_build.py next to the launcher).");
+    }
+    let dir = exe_dir();
+    let mut cfg = Config::default();
+    launcher_options(&mut cfg);
+    // the native Linux game (runner "native") or Crest.exe, as the launcher's Play picks
+    let native = crate::host::native_game(&cfg.runner);
+    let name = crate::host::game_exe_name(native);
+    let exe = dir.join(name);
+    if !exe.is_file() {
+        return out.fail(Kind::Setup, &format!("{name} is not built yet, or an antivirus removed it. Set the game up again."));
+    }
+    let runner = match super::play::runner(&cfg.runner) {
+        Ok(r) => r,
+        Err(e) => return out.fail(Kind::Setup, &e),
+    };
+    let mut cmd = super::play::game_command(&exe, &dir, &dir, &runner, native);
+    cmd.args(args.iter().filter(|a| *a != "--play"));
+    // RecompLauncher's Stop ends the program it started, this one: the game goes with it, or it would play on unseen while
+    // RecompLauncher backs the saves up
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let started = std::time::SystemTime::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return out.fail(Kind::Setup, &format!("{name} could not be started: {e}")),
+    };
+    #[cfg(windows)]
+    end_with_us(&child);
+    let (code, wait_err) = match child.wait() {
+        Ok(s) => (s.code(), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    if code == Some(0) {
+        return 0;
+    }
+    // RecompLauncher shows the last lines printed: why the game stopped, as the launcher's Play page says it
+    let (_, _, message) = super::play::how_it_ended(&dir, started, code, wait_err.as_deref(), name);
+    out.log(&message);
+    code.unwrap_or(1)
+}
+
+/// Puts the game in a job object that ends it when this process ends (the job's last handle closes with it), as RecompLauncher's
+/// Stop ends only the program it started. Best effort: without the job the game keeps running as before.
+#[cfg(windows)]
+fn end_with_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size) != 0 {
+            // the handle stays open for the life of this process on purpose
+            AssignProcessToJobObject(job, child.as_raw_handle() as _);
+        }
+    }
+}
+
 /// What Play does before it starts Crest.exe (Crest.ini points at the game code, the dump, the mods and the caches),
 /// with the paths inside the game folder written relative to it, so the folder can move (settings.rs relative_play_paths).
 fn play_paths(p: &setup::Paths) -> Result<(), String> {
@@ -353,5 +438,13 @@ mod tests {
         assert_eq!(one(Event::Done("Already built")), serde_json::json!({"state": "done", "message": "Already built"}));
         assert_eq!(one(Event::Error(Kind::Input, "No dump\nmore")), serde_json::json!({"state": "error", "kind": "input", "message": "No dump\nmore"}));
         assert_eq!(one(Event::Error(Kind::Cpu, "")), serde_json::json!({"state": "error", "kind": "cpu", "message": NO_REASON}));
+    }
+
+    #[test]
+    fn play_is_its_own_flag() {
+        assert!(play_wanted(&args(&["--play"])));
+        assert!(play_wanted(&args(&["--play", "--windowed"])));
+        assert!(!play_wanted(&args(&["--prepare", "--game=D:/dump"])));
+        assert!(!play_wanted(&args(&["--player"])));
     }
 }
