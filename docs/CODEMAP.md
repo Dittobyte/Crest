@@ -17,12 +17,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## game-build/release
 
-- `fefw_build.py` (1807) First-run game build of the release package: turns the player's own dump into Crest.exe or Crest on their PC.
+- `fefw_build.py` (2063) First-run game build of the release package: turns the player's own dump into Crest.exe or Crest on their PC.
 - `object_cache_test.py` (84) Ported from fefw-recomp #208 (metrist38).
 
 ## game-build/release/tests
 
-- `test_exefs_patches.py` (392) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
+- `test_exefs_patches.py` (619) Tests of Set up's exefs patch handling (fefw_build.py) on a synthetic NSO: patches inside a segment, code caves in the padding after text, mods left out instead of failing Set u...
 - `test_player_target.py` (86) Player build target and SDK stamps, with no toolchain or dump required.
 
 ## game-build/scripts
@@ -71,8 +71,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
 - `main.rs` (1421) Launcher for the fefw recomp (Crest.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
-- `mod_install.rs` (1567) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mods.rs` (844) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
+- `mod_install.rs` (1581) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
+- `mods.rs` (922) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (288) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pad.rs` (157) From Recompia (same author, GPL-3.0-or-later): launcher/src-tauri/src/pad.rs.
 - `pipelines.rs` (395) The pipeline build before play (S1). `Crest.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder) into th...
@@ -80,7 +80,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `prepare.rs` (450) `Crest-launcher.exe --prepare --game <dump folder or .nup> [--json] [--jobs N]`: Set up without a window, for a launcher that hosts Crest (the Dittobyte launcher, RecompLauncher...
 - `saves.rs` (584) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
 - `settings.rs` (489) Reads and edits the runtime's ini files in the run folder: Crest.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its first start).
-- `setup.rs` (1483) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `setup.rs` (1497) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
 - `status.rs` (174) `Crest-launcher.exe --status --game <dump folder or .nup>`: whether the game in the folder is set up and current for this release, and where its files are, for a launcher that h...
 - `std_handles.rs` (53) The standard handles of the launcher's window-less modes (cli.rs).
 - `steam.rs` (574) Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's Game Mode.
@@ -623,8 +623,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_ui.cpp` (100) Short runtime sounds mixed into the game's own audio output (include/nxrt/audio_sink.h).
 - `audio_wav.cpp` (297) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
 - `audio_xaudio2.cpp` (612) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
-- `common.cpp` (562) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
-- `fs.cpp` (1046) fsp-srv (S3c): the file system service of the application.
+- `common.cpp` (599) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
+- `fs.cpp` (1050) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1165) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (72) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
 - `fs_volume.cpp` (893) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
