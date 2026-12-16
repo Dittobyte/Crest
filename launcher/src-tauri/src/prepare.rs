@@ -413,6 +413,10 @@ fn play_paths(p: &setup::Paths) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
     fn plain_lines_are_recomplaunchers_format() {
         assert_eq!(lines_of(Format::Plain, &Event::Progress(0.25, "Lifting")), ["progress 0.250 Lifting"]);
