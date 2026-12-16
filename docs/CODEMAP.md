@@ -493,7 +493,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `handles.cpp` (98) Kernel handle table (include/nxrt/kernel.h).
 - `host_place.cpp` (182) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
 - `kernel_internal.h` (43) Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
-- `kernel_sync.cpp` (792) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
+- `kernel_sync.cpp` (784) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
 - `occupancy.cpp` (329) [kernel] occupancy = <seconds> (diagnostic, off by default;
 - `sched.cpp` (591) Console core model. The application cores of the console (3 on Switch 1, 6 on Switch 2) are as many host processors;
 - `starvation_guard.cpp` (481) Aging for guest threads that the host scheduler leaves ready but never runs (S20, debug note 422).
