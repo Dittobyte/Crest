@@ -170,7 +170,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `game.h` (93) The game boundary (docs/GAME_BOUNDARY.md): everything one title supplies to the game-independent base.
 - `gauge.h` (160) Gauges for long-session monitoring (S34).
 - `gfx.h` (450) Vulkan 1.3 device layer of the graphics shell (S4b).
-- `gfx_tuning.h` (23) Display tuning that the NVN back end reads on the render thread (S10): texture filtering overrides.
+- `gfx_tuning.h` (26) Display tuning that the NVN back end reads on the render thread (S10): texture filtering overrides.
 - `gpu_capture.h` (35) [gfx] renderdoc: one-frame GPU captures through RenderDoc's in-application API (src/gfx/gpu_capture.cpp).
 - `haptic.h` (105) Haptic feedback for the play-mode gamepads (S-haptic).
 - `hipc.h` (64) HIPC message encoding/decoding (the wire format of the Horizon IPC command buffer, thread-local region +0).
@@ -347,7 +347,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `taau.h` (78) The built-in temporal upscaler behind the NVN2 DLSS API (src/gfx/nvn/api_dlss_replay.cpp): one compute pass per frame, no SDK and no DLL.
 - `temporal.cpp` (540) Temporal upscaling: the camera from the G-buffer uniform block, the input pass (motion vectors, depth and colour copies) and the backend call (temporal.h).
 - `temporal.h` (102) Temporal upscaling / anti-aliasing on the HDR scene before the game's tone map: AMD FSR 3.1 (FidelityFX API, temporal_ffx.cpp), NVIDIA DLSS / DLAA (Streamline, temporal_dlss.cpp...
-- `temporal_dlss.cpp` (600) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
+- `temporal_dlss.cpp` (639) NVIDIA DLSS Super Resolution / DLAA through Streamline (temporal.h).
 - `temporal_ffx.cpp` (234) AMD FSR 3.1 through the FidelityFX API (temporal.h).
 - `temporal_linux.cpp` (50) The Windows vendor DLLs have no native backend here until L11.
 - `temporal_xess.cpp` (588) Intel XeSS Super Resolution (temporal.h).
@@ -366,7 +366,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `api_device.cpp` (674) NVNdevice, NVNqueue, NVNsync, NVNevent and NVNwindow (S4d).
 - `api_dlss.cpp` (357) NVN2 DLSS entry points (api_dlss.h): the network builder, the network, the evaluation parameters and nvnCommandBufferEvaluateDlss.
 - `api_dlss.h` (112) NVN2 DLSS on the host (api_dlss.cpp: the entry points;
-- `api_dlss_replay.cpp` (869) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
+- `api_dlss_replay.cpp` (870) The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the host upscaler of [dlss] upscaler, then...
 - `api_memory.cpp` (571) NVNmemoryPool, NVNbuffer, NVNtexturePool and NVNsamplerPool (family memory).
 - `api_program.cpp` (271) NVNprogram: the host Program object (nvn_core.h) behind the 0xC0-byte guest object, and the entry points that set its stages.
 - `api_sampler.cpp` (322) NVNsamplerBuilder and NVNsampler through the typed thunks: plain data in the guest objects, no host resource.
@@ -400,10 +400,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_gpl.cpp` (1402) Pipelines linked from separately compiled parts (S24, VK_EXT_graphics_pipeline_library).
 - `nvn_gpu.cpp` (2131) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
 - `nvn_gpu.h` (74) The boundary between the NVN entry points (host side, api_*.cpp) and the GPU back end (render thread, nvn_gpu*.cpp, nvn_replay.cpp).
-- `nvn_gpu_internal.h` (465) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
+- `nvn_gpu_internal.h` (481) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
 - `nvn_gpu_pool.cpp` (2502) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
 - `nvn_gpu_stub.cpp` (46) GPU boundary without a GPU: for unit tests of the api files (scripts\nvn_unit.ps1 links this file instead of the real back end).
-- `nvn_gpu_texture.cpp` (4783) Texture images of the NVN back end (render thread only).
+- `nvn_gpu_texture.cpp` (5111) Texture images of the NVN back end (render thread only).
 - `nvn_impl.h` (34) Registration of the NVN implementations (S4d).
 - `nvn_loader.cpp` (288) NVN front-end shell (declarations in include/nxrt/nvn.h): nvnBootstrapLoader / nvnDeviceGetProcAddress and a logging stub for every entry point of the generated table.
 - `nvn_mask_clear.cpp` (284) Masked colour clear (declarations in nvn_mask_clear.h): one layout with a fragment push constant range, one pipeline per (format, attachment count, attachment, mask, kind, sampl...
@@ -414,12 +414,12 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_pipeline.h` (324) Pipeline layouts and pipelines of the NVN back end (render thread only).
 - `nvn_pipeline_stats.cpp` (154) [nvn] pipeline_stats: the driver's statistics of chosen pipelines next to the console's register counts (nvn_pipeline_stats.h).
 - `nvn_pipeline_stats.h` (34) [nvn] pipeline_stats (measurement, default empty): what the driver's compiler made of chosen shaders.
-- `nvn_present.cpp` (258) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
+- `nvn_present.cpp` (259) nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
 - `nvn_present_pass.cpp` (251) Present pass (declarations in nvn_present_pass.h): one graphics pipeline with dynamic rendering, a linear and a nearest sampler, and a ring of descriptor sets.
 - `nvn_present_pass.h` (56) Present pass of the NVN-on-Vulkan back end: draws a game's window texture (a VkImageView in SHADER_READ_ONLY_OPTIMAL) onto a destination image (the swapchain image or the headle...
 - `nvn_prewarm.cpp` (1280) Pipeline prewarm (S10). A graphics pipeline is created the first time a draw needs its combination of shaders and baked state, and on the real GPU that costs from a few to a few...
 - `nvn_register.cpp` (52)
-- `nvn_replay.cpp` (7141) The command list interpreter of the NVN back end (render thread).
+- `nvn_replay.cpp` (7148) The command list interpreter of the NVN back end (render thread).
 - `nvn_residency.cpp` (294) Texture residency: the pool feedback marks (nvn_residency.h).
 - `nvn_residency.h` (79) Texture residency ([gfx] residency, #133, #116, #123, #137): which textures the shaders still sample, and the video memory of the ones they stopped sampling given back while thi...
 - `nvn_shaders.cpp` (1964) Also: the reflection of Wonder's runtime/src/nvn/nvn_spirv_reflect.cpp is in this file too (one source file builds it).
