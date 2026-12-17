@@ -34,6 +34,7 @@
 #include "nxrt/boot_timeline.h"
 #include "nxrt/nup.h"
 #include "fs_volume.h"
+#include "../os/nx_os_crest.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -594,8 +595,8 @@ std::shared_ptr<fs::RomfsImage> rom_image() {
     std::stable_sort(romfs_mods.begin(), romfs_mods.end(), [&](const RomfsMod& x, const RomfsMod& y) {
         const std::string nx = mod_name_in_title(x.name), ny = mod_name_in_title(y.name);
         if (prio == "last") {
-            const int c = _stricmp(nx.c_str(), ny.c_str());
-            return c != 0 ? c < 0 : _stricmp(x.name.c_str(), y.name.c_str()) < 0;
+            const int c = nx_os_stricmp(nx.c_str(), ny.c_str());
+            return c != 0 ? c < 0 : nx_os_stricmp(x.name.c_str(), y.name.c_str()) < 0;
         }
         return nx != ny ? nx > ny : x.name > y.name;
     });
@@ -678,8 +679,8 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
             std::stable_sort(mods.begin(), mods.end(), [&](const RomfsMod& x, const RomfsMod& y) {
                 const std::string nx = mod_name_in_title(x.name), ny = mod_name_in_title(y.name);
                 if (prio == "last") {
-                    const int c = _stricmp(nx.c_str(), ny.c_str());
-                    return c != 0 ? c < 0 : _stricmp(x.name.c_str(), y.name.c_str()) < 0;
+                    const int c = nx_os_stricmp(nx.c_str(), ny.c_str());
+                    return c != 0 ? c < 0 : nx_os_stricmp(x.name.c_str(), y.name.c_str()) < 0;
                 }
                 return nx != ny ? nx > ny : x.name > y.name;
             });
