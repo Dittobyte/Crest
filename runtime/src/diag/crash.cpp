@@ -222,9 +222,29 @@ void append_bytes(std::string& out, const char* label, uint64_t addr, uint64_t n
 // (the Continue-load audio crash, a call to 0x0 returning to 0x71002a8ce8: a NULL output receiver). A vtable outside the main
 // module's read-only data, or a slot holding 0 in a readable vtable, points at an object that was freed or overwritten. The return address is the caller's x30: after a tail call (BR) it is the caller's caller, and for a call made by runtime code on the
 // guest's behalf it is that call's site.
+#if !defined(_WIN32)
+// Native Linux builds the report on the shim's reporter thread, where dispatch's per-thread bad-call record is not the faulting
+// thread's: crash_filter copies it here first, on the faulting thread.
+struct ReporterBadCall {
+    bool use = false;   // the report being built is the reporter thread's
+    bool has = false;
+    uint64_t target = 0;
+};
+ReporterBadCall g_reporter_bad_call;
+#endif
+
 void append_bad_call(std::string& out, ::Ctx* gctx) {
     uint64_t target = 0;
+#if !defined(_WIN32)
+    if (g_reporter_bad_call.use) {
+        if (!gctx || !g_reporter_bad_call.has) return;
+        target = g_reporter_bad_call.target;
+    } else if (!gctx || !last_bad_call(&target)) {
+        return;
+    }
+#else
     if (!gctx || !last_bad_call(&target)) return;
+#endif
     appendf(out, "bad call target 0x%llx, returning to 0x%llx; object in x0 and its first word (vtable of a virtual call):\n",
             static_cast<unsigned long long>(target), static_cast<unsigned long long>(lr(gctx)));
     const uint64_t obj = reg(gctx, 0);
@@ -637,7 +657,11 @@ struct CrashRequest {
 };
 CrashRequest g_request{};
 
-void report_linux_crash() { emit(build_report(&g_request.rec, &g_request.ctx, g_request.tid), *g_request.config); }
+void report_linux_crash() {
+    g_reporter_bad_call.use = true;
+    emit(build_report(&g_request.rec, &g_request.ctx, g_request.tid), *g_request.config);
+    g_reporter_bad_call.use = false;
+}
 
 LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
@@ -657,6 +681,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     g_request = {*ep->ExceptionRecord, *ep->ContextRecord, me, config};
+    g_reporter_bad_call.has = last_bad_call(&g_reporter_bad_call.target);
     if (!nx_os_crash_reporter_run()) {
         constexpr char msg[] = "nxrt: Linux crash reporter unavailable or timed out\n";
         nx_os_crash_note(msg, sizeof msg - 1);
