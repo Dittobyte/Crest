@@ -9,6 +9,7 @@
 // the offsets and sizes. Entries are sorted by name (byte order) within a directory.
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -57,7 +58,7 @@ private:
     bool exact_;
     std::set<std::string> stubs_;
     struct Ips {
-        std::wstring host;  // host path of the .ips file (\\?\ long-path form, as the tree scan opens files)
+        std::filesystem::path host;  // host path of the .ips file (on Windows the \\?\ long-path form, as the tree scan opens files)
         std::string mod;
     };
     std::map<std::string, Ips> ips_;

@@ -1241,17 +1241,27 @@ std::pair<size_t, size_t> RomfsExt::add(const std::string& host_dir, const std::
     std::error_code ec;
     std::error_code aec;
     const stdfs::path abs = stdfs::absolute(stdfs::u8path(host_dir), aec);
+#if defined(_WIN32)
     // always the \\?\ form (long_path adds it only to a long root): files deep below a short root still open past MAX_PATH
     std::wstring w = abs.lexically_normal().wstring();
     std::replace(w.begin(), w.end(), L'/', L'\\');
     if (!aec && w.compare(0, 4, L"\\\\?\\") != 0) w = w.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + w.substr(2) : L"\\\\?\\" + w;
     const stdfs::path root = aec ? stdfs::u8path(host_dir) : stdfs::path(w);
+#else
+    // native Linux: no long-path form; host paths are UTF-8 bytes as they are
+    const stdfs::path root = aec ? stdfs::u8path(host_dir) : abs.lexically_normal();
+#endif
     stdfs::recursive_directory_iterator it(root, stdfs::directory_options::skip_permission_denied, ec), end;
     for (; !ec && it != end; it.increment(ec)) {
         std::error_code fec;
         if (!it->is_regular_file(fec)) continue;
         std::string rel;
+#if defined(_WIN32)
         if (!to_utf8(it->path().lexically_relative(root).generic_wstring(), rel) || rel.empty()) continue;
+#else
+        rel = it->path().lexically_relative(root).generic_string();
+        if (rel.empty()) continue;
+#endif
         const std::string path = "/" + rel;
         auto ends = [&](const char* sfx) {
             const size_t n = std::strlen(sfx);
@@ -1263,7 +1273,7 @@ std::pair<size_t, size_t> RomfsExt::add(const std::string& host_dir, const std::
             stubs_.insert(key(path.substr(0, path.size() - 5)));
             stubs++;
         } else if (ends(".ips")) {
-            ips_[key(path.substr(0, path.size() - 4))] = {it->path().wstring(), mod};
+            ips_[key(path.substr(0, path.size() - 4))] = {it->path(), mod};
             patches++;
         }
     }
