@@ -410,7 +410,7 @@ mod tests {
         let inode = fs::metadata(&path).unwrap().ino();
         let denied = fs::read(&path).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
         if denied {
-            let edit = Edit { file: "game".into(), section: "fs".into(), key: "save_dir".into(), value: "other".into() };
+            let edit = Edit { file: "game".into(), section: "fs".into(), key: "save_dir".into(), value: "other".into(), remove: false };
             for result in [ensure_play_paths(&dir, &p), apply(&dir, &[edit])] {
                 let error = result.unwrap_err();
                 assert!(error.contains("cannot read") && error.contains(GAME_INI), "{error}");
