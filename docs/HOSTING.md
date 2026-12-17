@@ -17,7 +17,9 @@ that folder, and its settings, saves and logs stay there too.
 - **A `.nup` that was never unpacked and isn't there:** it is not found (`--prepare` fails with kind `input`, `--status` says
   `no_game`).
 
-RecompLauncher reads `recomplauncher.json` at the top of the zip and runs `--prepare` without `--json`. That use is unchanged.
+RecompLauncher reads `recomplauncher.json` at the top of the zip and runs `--prepare` without `--json`. That use is unchanged. Its Play
+runs the launcher with `--play`, which starts the set-up game without the window, waits for it and exits with its code; on a
+failure the last line it prints says why. A host that starts `Crest.exe` (or the native `Crest`) itself does not need it.
 
 **Start it with stdout redirected** (a pipe or a file), and read stdout and stderr until the process ends. On Windows,
 `Crest-launcher.exe` is a GUI program:

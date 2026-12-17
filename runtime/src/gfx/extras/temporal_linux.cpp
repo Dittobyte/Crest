@@ -11,6 +11,8 @@ bool temporal_dlss_started() { return false; }
 bool temporal_xess_available() { return false; }
 bool temporal_xess_ready() { return false; }
 bool temporal_ffx_available() { return false; }
+void temporal_ffx_version_changed() {}
+bool temporal_ffx_fsr4_gpu() { return false; }   // no FSR DLL here: the FSR Version row stays hidden
 
 TemporalBackend* temporal_dlss(void*, bool) {
     static const auto unavailable = [] {
