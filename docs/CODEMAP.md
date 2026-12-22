@@ -178,7 +178,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `ftrace.h` (47) Frame trace: a tiny zone recorder for frame-time work.
 - `game.h` (103) The game boundary (docs/GAME_BOUNDARY.md): everything one title supplies to the game-independent base.
 - `gauge.h` (160) Gauges for long-session monitoring (S34).
-- `gfx.h` (470) Vulkan 1.3 device layer of the graphics shell (S4b).
+- `gfx.h` (474) Vulkan 1.3 device layer of the graphics shell (S4b).
 - `gfx_tuning.h` (26) Display tuning that the NVN back end reads on the render thread (S10): texture filtering overrides.
 - `gpu_capture.h` (35) [gfx] renderdoc: one-frame GPU captures through RenderDoc's in-application API (src/gfx/gpu_capture.cpp).
 - `haptic.h` (105) Haptic feedback for the play-mode gamepads (S-haptic).
@@ -197,7 +197,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `menu_i18n.h` (15) Runtime menu translation (F1 overlay). Load a key = value table once and translate strings through nxrt::gfx::tr().
 - `mod_api.h` (295) Code mods as DLLs: the interface between the runtime and a mod (services/mods_dll.cpp loads them).
 - `mod_interfaces.h` (77) Named interface tables for code mods (NxModApi version 6, nxrt/mod_api.h).
-- `mod_notice.h` (82) Host-owned player notifications (NxModApi v7 `notice`).
+- `mod_notice.h` (86) Host-owned player notifications (NxModApi v7 `notice`).
 - `mod_nxp.h` (389) The optional NXP v1 host interfaces this runtime answers through get_interface (NxModApi 7): nxp.host, nxp.input, nxp.capture, nxp.render, nxp.notice and nxp.graphics (Trinity i...
 - `mod_panels.h` (34) The code mods' panels (mod API version 5, nxrt/mod_api.h add_panel;
 - `module.h` (159) Module loader and linker: maps an AArch64 ELF64 image (what nx2elf produces from an NSO, or any ET_DYN/ET_EXEC AArch64 ELF) at its base address, applies its dynamic relocations,...
@@ -207,7 +207,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn.h` (88) NVN front-end shell (S4b). The recompiled game finds NVN through `nvnBootstrapLoader(name)` and `nvnDeviceGetProcAddress(device, name)`;
 - `nvn_backend.h` (140) The NVN-on-Vulkan back end (S4d). install_backend() replaces the logging stubs of the NVN shell (nvn.h) with real implementations and starts the render thread that replays the g...
 - `nxmodule.h` (82) Registry of the lifter's module descriptors (NxModule, recomp/include/nxrecomp/ctx.h, ABI version 3).
-- `overlay.h` (122) Dear ImGui overlay on the Vulkan path (S4b): the settings / developer menu of the PC port.
+- `overlay.h` (123) Dear ImGui overlay on the Vulkan path (S4b): the settings / developer menu of the PC port.
 - `pgo.h` (14) Profile-guided builds (docs/PGO.md): writes the LLVM profile counters before the process ends.
 - `platform.h` (92) Platform layer (S4b): SDL3 window, fullscreen, relative (raw) mouse, gamepad hot-plug, Vulkan surface creation.
 - `play.h` (73) Play mode (S8): the PC front end of the recompiled game.
@@ -319,7 +319,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `menu_i18n.cpp` (186) The F1 menu's translation table (declarations in include/nxrt/menu_i18n.h).
 - `nxp_capture_sink.cpp` (85) Binds nxp.capture (nxrt/mod_nxp.h) to the renderer's presented-frame PNG path.
 - `nxp_render_sink.cpp` (30) Binds the renderer to nxp.graphics (nxrt/mod_nxp.h): the output size and kind a plugin reads.
-- `overlay.cpp` (1786) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
+- `overlay.cpp` (1788) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
 - `pad_diag.cpp` (153) Controller diagnostics for the log (declarations in pad_diag.h).
 - `pad_diag.h` (17) What the log says about controllers beyond the pads that were opened, for "no controller connected" reports.
 - `platform.cpp` (795) SDL3 platform layer (declarations in include/nxrt/platform.h): window, fullscreen, raw relative mouse, gamepad hot-plug, Vulkan surface, and the translation of SDL events into n...
@@ -336,7 +336,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `vk_gauges.h` (47) Live-object gauges of the Vulkan layer (leak monitor, see nxrt/gauge.h).
 - `vk_layer_filter.cpp` (295) Overwolf installs Vulkan layers (VK_LAYER_OW_*, ow-graphics-vulkan.dll, ow-graphics-hook64.dll) in the registry.
 - `vk_layer_filter.h` (24) Process-local exclusion of Overwolf's Vulkan layers (see vk_layer_filter.cpp).
-- `vk_renderer.cpp` (1391) Renderer (declarations in include/nxrt/gfx.h): swapchain or offscreen image ring, present modes, frames in flight, GPU timestamps, resize and minimise handling, screenshots, ove...
+- `vk_renderer.cpp` (1404) Renderer (declarations in include/nxrt/gfx.h): swapchain or offscreen image ring, present modes, frames in flight, GPU timestamps, resize and minimise handling, screenshots, ove...
 - `vma_impl.cpp` (9) The one translation unit that holds the VulkanMemoryAllocator implementation (MIT, pinned in cmake/gfx_deps.cmake).
 
 ## runtime/src/gfx/extras
@@ -477,10 +477,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `pad_map.h` (45) Play mode: from a gamepad as SDL reports it to the Switch pad the game expects.
 - `pad_orient.cpp` (101) Play mode pad orientation, see pad_orient.h.
 - `pad_orient.h` (20) Play mode: the pad's orientation from its gyro and accelerometer.
-- `play.cpp` (1619) Play mode: the glue. See include/nxrt/play.h for the start-up order and docs/S8.md for the design.
+- `play.cpp` (1731) Play mode: the glue. See include/nxrt/play.h for the start-up order and docs/S8.md for the design.
 - `play_camlook.cpp` (73) Play mode camera look maths, see play_camlook.h.
 - `play_camlook.h` (39) Play mode: mouse look that moves a camera and not the player's body.
-- `play_config.cpp` (1160) Play mode: factory settings and the settings file (reader and writer).
+- `play_config.cpp` (1180) Play mode: factory settings and the settings file (reader and writer).
 - `play_display.cpp` (108) Display options of play mode: see play_display.h.
 - `play_display.h` (51) Display options of play mode (S10): internal resolution, aspect ratio, field of view, dynamic resolution, filtering and post effects.
 - `play_engine.cpp` (349) Play mode binding engine, see play_engine.h for the rules.
@@ -493,8 +493,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `play_selftest.h` (67) Play mode self-test: a tiny scripted driver for the window, used by the oracles (tools/test/suites/play.toml).
 - `play_tweaks.h` (200) [tweaks] in controls.ini: optional looks the player can change, all off by default (the game's own look).
 - `play_types.cpp` (401) Play mode: names and parsers for contexts, triggers, actions, Switch outputs and inputs.
-- `play_types.h` (382) Play mode (S8): the data model shared by the settings file, the binding engine and the settings page.
-- `play_ui.cpp` (1479) Play mode settings page: the "Controls" window of the F1 overlay.
+- `play_types.h` (391) Play mode (S8): the data model shared by the settings file, the binding engine and the settings page.
+- `play_ui.cpp` (1527) Play mode settings page: the "Controls" window of the F1 overlay.
 - `play_ui.h` (63) Play mode: the settings page (the "Controls" window of the F1 overlay).
 - `play_ui_about.cpp` (112) The About page of the F1 settings menu (play_ui.h draw_about_page): which build this is and where the files in use are.
 - `play_ui_fastboot.cpp` (31) The F1 page's start-up and menu tweaks (S46, play_fastboot.h): a group at the end of the Extras tab.
@@ -661,7 +661,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `logfault.cpp` (474) Log and fatal services (S3c): lm (ILogService / ILogger), fatal:u (fatal service) and fatal:p (private fatal service).
 - `misc.cpp` (1011) Small Horizon services of the title's Service Access Control list (S3c): csrng, ldr:ro, mm:u, hwopus, aoc:u, caps:u, caps:su, mii:u, irs, nfc:user, nfc:mf:u, nfp:user, ectx:aw, ...
 - `mod_interfaces.cpp` (123) Named interface tables for NxModApi version 6: contract in nxrt/mod_interfaces.h, rules in docs/MOD_INTERFACES.md.
-- `mod_notice.cpp` (458) Host-owned notification queue behind NxModApi::notice and nxp.notice.
+- `mod_notice.cpp` (459) Host-owned notification queue behind NxModApi::notice and nxp.notice.
 - `mod_nxp_capture.cpp` (212) nxp.capture v1: request ids, path validation and status around the renderer's existing presented-frame PNG writer.
 - `mod_nxp_graphics.cpp` (198) nxp.graphics v1: read-only graphics capability, presentation state and frame timing.
 - `mod_nxp_host.cpp` (104) nxp.host version 1: this runtime's identity as a versioned interface (NxModApi get_interface).
