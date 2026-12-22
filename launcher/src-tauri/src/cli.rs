@@ -66,6 +66,9 @@ pub fn launcher_options(cfg: &mut Config) {
     {
         cfg.runner = own.runner;
     }
+    // the Setup page's choices for a dump of more than one version: the version, and a patch dump's base game files (dump.rs)
+    cfg.game_build = own.game_build;
+    cfg.base_dump_dir = own.base_dump_dir;
 }
 
 #[cfg(test)]

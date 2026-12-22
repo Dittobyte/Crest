@@ -58,7 +58,13 @@ pub struct Paths {
     /// the checkout; in the release package, the install folder
     pub repo: PathBuf,
     pub exefs: PathBuf,
+    /// a patch dump's base exefs (dump.rs): sdk, subsdk0-2 and rtld come from there; None for a complete dump
+    pub base_exefs: Option<PathBuf>,
+    /// the romfs: a patch dump's base romfs, with `romfs_patch` (the update's changed and added files) laid over it ([fs] romfs_patch)
     pub romfs: PathBuf,
+    pub romfs_patch: Option<PathBuf>,
+    /// main's build ID of the dump (upper-case hex); empty when unknown
+    pub build: String,
     /// the dump's dlc/ folder (add-on content the player dumped), when it holds any
     pub dlc: Option<PathBuf>,
     pub game_dir: PathBuf,
@@ -395,7 +401,8 @@ fn mods_exefs_stamp(p: &Paths) -> u64 {
     h.finish()
 }
 
-/// Inputs to the last `fefw_build.py --check`. The exe path distinguishes targets even when both files have the same timestamp.
+/// Inputs to the last `fefw_build.py --check`. The exe path distinguishes targets even when both files have the same timestamp; `build`
+/// is the dump's version (an exe built for another version is not current).
 #[derive(PartialEq)]
 struct CheckKey {
     exe: PathBuf,
@@ -405,6 +412,7 @@ struct CheckKey {
     native_runtime_time: Option<std::time::SystemTime>,
     mods_stamp: u64,
     ini_time: Option<std::time::SystemTime>,
+    build: String,
 }
 /// The last check's inputs, its answer and its reason (fefw_build.py prints `{"current": .., "reason": ..}`).
 static BUILD_CHECK: Mutex<Option<(CheckKey, bool, String)>> = Mutex::new(None);
@@ -441,6 +449,7 @@ fn package_build_check(p: &Paths) -> (bool, String) {
         native_runtime_time: if p.native { mtime(&p.game_dir.join(crate::host::NATIVE_RUNTIME)) } else { None },
         mods_stamp: mods_exefs_stamp(p),
         ini_time: mtime(&p.in_game(&["Crest.ini"])), // Set up reads [mods] exefs_order
+        build: p.build.clone(),
     };
     if let Some((k, b, why)) = BUILD_CHECK.lock().unwrap().as_ref() {
         if *k == key {
@@ -450,6 +459,7 @@ fn package_build_check(p: &Paths) -> (bool, String) {
     let mut cmd = Command::new(p.python());
     cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
     crate::host::player_target(&mut cmd, p.native);
+    cmd.arg("--exefs").arg(&p.exefs);   // the dump's version: a Crest.exe built for the other one is not current
     // the build for this processor (cpu.rs): a Crest.exe built for the other one is not current, so Set up rebuilds it
     if let Some(v) = crate::cpu::build_variant() {
         cmd.args(["--cpu", v]);
@@ -633,6 +643,7 @@ fn shaders_ok(p: &Paths) -> bool {
         && v["complete"].as_bool() == Some(true)
         && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
         && v["romfs"].as_str() == Some(crate::dump::fwd(&p.romfs).as_str())
+        && v["romfs_patch"].as_str() == p.romfs_patch.as_deref().map(crate::dump::fwd).as_deref()
         && v["intel_shaders"].as_bool().unwrap_or(false) == intel_shaders(p)
 }
 
@@ -1054,6 +1065,9 @@ fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result
         c.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--exefs").arg(&p.exefs).arg("--game").arg(game);
         // The player builder also stages libfefw_rt.so beside the native executable.
         crate::host::player_target(&mut c, p.native);
+        if let Some(b) = &p.base_exefs {
+            c.arg("--base-exefs").arg(b);
+        }
         c.args(["--jobs", &jobs.to_string()]);
         let variant = crate::cpu::build_variant();
         if let Some(v) = variant {
@@ -1093,6 +1107,7 @@ fn corpus_marker(p: &Paths) -> serde_json::Value {
     serde_json::json!({
         "translator_version": SHADER_TRANSLATOR_VERSION,
         "romfs": crate::dump::fwd(&p.romfs),
+        "romfs_patch": p.romfs_patch.as_deref().map(crate::dump::fwd),
         "exefs": crate::dump::fwd(&p.plain_exefs()),
         "main": file_stamp(&p.plain_exefs().join("main")),
         "extractor": file_stamp(&p.extractor()),
@@ -1133,6 +1148,9 @@ fn translate_shaders(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<b
         let _ = fs::remove_file(&marker);
         let mut c = Command::new(p.python());
         c.arg("-I").arg(p.extractor()).arg("--romfs").arg(&p.romfs).arg("--main").arg(p.plain_exefs().join("main"));
+        if let Some(rp) = &p.romfs_patch {
+            c.arg("--romfs-patch").arg(rp);   // the update's own shader files, over the base's (a patch dump: dump.rs)
+        }
         c.arg("--exefs").arg(p.plain_exefs()).arg("--out").arg(p.corpus()).args(["--jobs", &jobs.min(8).to_string(), "--progress"]);
         if !r.run("shaders", "Finding the shaders in your romfs", c, cwd)? {
             return Ok(false);
@@ -1176,7 +1194,8 @@ fn translate_shaders(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<b
         r.log(vec![format!("{crashed} shaders crashed the translator and were left out; the game draws without them (status \"crash\" in {}).",
                            crate::dump::fwd(&p.spirv().join("results.tsv")))]);
     }
-    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::fwd(&p.romfs), "crashed": crashed, "intel_shaders": intel });
+    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::fwd(&p.romfs),
+                                    "romfs_patch": p.romfs_patch.as_deref().map(crate::dump::fwd), "crashed": crashed, "intel_shaders": intel });
     fs::write(p.shader_stamp(), stamp.to_string()).map_err(|e| e.to_string())?;
     // the corpus is only the extractor's output for the translator: several GB the game never reads
     let _ = fs::remove_dir_all(p.corpus());
@@ -1210,6 +1229,9 @@ fn run_steps(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
     if !exefs_ok(p) {
         let mut c = Command::new(&py);
         c.arg("-I").arg("tools/nso/prepare_exefs.py").arg("--exefs").arg(&p.exefs).arg("--out").arg(p.plain_exefs());
+        if let Some(b) = &p.base_exefs {
+            c.arg("--base-exefs").arg(b);
+        }
         if !r.run("exefs", "Reading the game code from your dump", c, repo)? {
             return Ok(false);
         }
@@ -1439,7 +1461,10 @@ mod tests {
         let p = Paths {
             repo: repo.clone(),
             exefs: root.join("dump"),
+            base_exefs: None,
             romfs: root.join("dump"),
+            romfs_patch: None,
+            build: String::new(),
             dlc: None,
             game_dir: game.clone(),
             package: None,
