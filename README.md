@@ -375,6 +375,8 @@ Crest builds on the projects below. Thank you.
   sink and the crash reporter's Linux side it was modelled on, its copy of miniz (MIT), and the Linux port the plan follows.
 - [nup](https://github.com/a55uka/nup) by a55uka: the `.nup` package format the launcher can read.
 - [zbic](https://github.com/kinnay/zbic) by Yannik Marchand (GPLv2; installed by pip at setup, not included here): ZBIC decompression.
+- [Recomp Achievements](https://github.com/elripalda/RecompAchievements) by Ripalda (its own licence, which lets open-source games use it
+  under theirs), with [rcheevos](https://github.com/RetroAchievements/rcheevos) and cJSON inside it (MIT): RecompLauncher achievements.
 - [dav1d](https://code.videolan.org/videolan/dav1d) (BSD-2-Clause), [libvpx](https://chromium.googlesource.com/webm/libvpx) (BSD-3-Clause),
   [Zstandard](https://github.com/facebook/zstd) (BSD), [SDL3](https://github.com/libsdl-org/SDL) (zlib), volk, VulkanMemoryAllocator, Dear ImGui (MIT),
   Vulkan-Headers (Apache-2.0 or MIT).
