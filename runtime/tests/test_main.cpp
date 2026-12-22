@@ -58,6 +58,9 @@ int main(int argc, char** argv) {
     // the environment: the tests that check the private heap set their own value and restore this one.
     nxrt::config_set("memory", "heap_section", "1");
 #endif
+    // The graphics validation oracles count every validation error: [gfx] validation_fixes on (its two fixes are SyncVal/VUID errors
+    // otherwise) unless the environment says otherwise. Players get it once the A/B says so (runtime/docs/config/frame-rate.md).
+    if (!std::getenv("NXRT_GFX_VALIDATION_FIXES")) NXTEST_SETENV("NXRT_GFX_VALIDATION_FIXES", "1");
     if (argc >= 2 && !std::strcmp(argv[1], "--list")) {
         std::set<std::string> groups;
         for (auto& c : cases()) groups.insert(c.group);
