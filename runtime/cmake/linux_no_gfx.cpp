@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <cstdint>
 
-#include "nxrt/extras.h"
 #include "nxrt/gpu_capture.h"
 
-// Core-only builds have no HDR output or screenshot worker. The graphics shell supplies the real functions (L4).
-namespace nxrt::extras {
-
-HdrState hdr_state() { return {}; }
-void hdr_note_layer_luminance(bool, unsigned, unsigned) {}
-
-}  // namespace nxrt::extras
-
+// Core-only builds have no screenshot worker. The graphics shell supplies the real functions (L4); the display settings and HDR state
+// come from src/gfx/extras/extras_state.cpp, which the core build also compiles (linux.cmake).
 namespace nxrt::gfx {
 
 void wait_screenshot_writes() {}

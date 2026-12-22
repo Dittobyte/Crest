@@ -60,7 +60,11 @@ set_target_properties(nxrt_miniz PROPERTIES POSITION_INDEPENDENT_CODE ON)
 function(nxrt_linux_target tgt)
     # Called after NXRT_BUILD_GFX is declared. The graphics shell supplies these symbols when built (L4).
     if(NOT NXRT_BUILD_GFX)
-        target_sources(${tgt} PRIVATE "${PROJECT_SOURCE_DIR}/cmake/linux_no_gfx.cpp")
+        # The display settings and render status are plain state with no GPU behind them: the core build takes the real files, so the
+        # mod API's graphics and render interfaces (services/mod_nxp_graphics.cpp, mod_nxp_render.cpp) and their tests work in it too.
+        target_sources(${tgt} PRIVATE "${PROJECT_SOURCE_DIR}/cmake/linux_no_gfx.cpp" "${PROJECT_SOURCE_DIR}/src/gfx/extras/extras_state.cpp"
+                                      "${PROJECT_SOURCE_DIR}/src/gfx/extras/hdr_math.cpp" "${PROJECT_SOURCE_DIR}/src/gfx/render_status.cpp")
+        target_include_directories(${tgt} PRIVATE "${PROJECT_SOURCE_DIR}/src/gfx")
     endif()
     # `<windows.h>` and the other Win32 SDK headers resolve to src/os/compat/, which forward to the shim. Only on this target, so the
     # Windows build keeps the real SDK headers.
