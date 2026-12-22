@@ -32,7 +32,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `build_fefw.ps1` (42) Configure + build Crest.exe into game-build\fefw\build\<config> (runtime sources are compiled in;
 - `build_fefw.sh` (25)
 - `make-release-linux.sh` (172)
-- `make-release.ps1` (258) Packs the player zip: no game code or data in it.
+- `make-release.ps1` (276) Packs the player zip: no game code or data in it.
 
 ## launcher
 
@@ -49,7 +49,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `gameart.js` (349) The launcher drawn with the game's own menu art, read from the player's own game files when the launcher starts (Settings, Launcher, "Use the game's assets").
 - `host.js` (6) The WebKitGTK launcher on Linux (the Windows one is WebView2).
 - `i18n.js` (98)
-- `main.js` (167)
+- `main.js` (170)
 - `menu.js` (443) Game-menu behaviour for the launcher: a cursor that follows the focus, the arrow keys and a controller to move it, confirm and back, tabs on Q / E (L / R on a pad), the help box...
 - `rusttext.js` (168)
 - `settings-schema.js` (194) Settings schema. Every key is described in runtime/docs/CONFIG.md.
@@ -72,10 +72,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `ini.rs` (281) A careful line editor for the runtime's ini files (Crest.ini, controls.ini).
 - `layout.rs` (216) Each supported update of the game keeps its own saves, save backups and mods: the newest update (1.2.0) uses the plain folders (`save`, `save-backups`, `mods`), an older one the...
 - `locale.rs` (112) Language packs: plain data files next to the launcher, `<launcher folder>/locales/<code>.json`.
-- `main.rs` (1469) Launcher for the fefw recomp (Crest.exe).
+- `main.rs` (1545) Launcher for the fefw recomp (Crest.exe).
 - `mod_browse.rs` (872) The Mods page's Browse tab: mods from GameBanana's public apiv11 for Fire Emblem: Fortune's Weave (game 26274), and optionally a curated JSON list (the launcher's `mods_registry...
 - `mod_install.rs` (1681) Installing a mod from an archive (.zip, .7z) or a folder into mods/, for the Mods page.
-- `mods.rs` (1002) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
+- `mods.rs` (1011) The launcher's Mods page: the installed mods as the game finds them, their parts, their RomFS clashes, and the changes a player makes to them (switch a part on or off, change wh...
 - `nup.rs` (288) Reads a `.nup` package (https://github.com/a55uka/nup, format 1) and unpacks it into the folder layout the rest of the launcher expects: `<out>/base/{exefs,romfs}`, `<out>/updat...
 - `pad.rs` (157) From Recompia (same author, GPL-3.0-or-later): launcher/src-tauri/src/pad.rs.
 - `pipelines.rs` (395) The pipeline build before play (S1). `Crest.exe --build-pipelines` builds every pipeline the player's own earlier sessions recorded (pipeline_keys.bin in the run folder) into th...
@@ -87,12 +87,13 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `status.rs` (174) `Crest-launcher.exe --status --game <dump folder or .nup>`: whether the game in the folder is set up and current for this release, and where its files are, for a launcher that h...
 - `std_handles.rs` (53) The standard handles of the launcher's window-less modes (cli.rs).
 - `steam.rs` (574) Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's Game Mode.
+- `trinity.rs` (707) Trinity Core (XiØN's shared plugin layer, github.com/XiONDiGiTaL/Trinity) as a bundled code mod with updates.
 - `update.rs` (793) Updates of the release package from inside the launcher: asks GitHub for the latest release, downloads its package for this platform (the -win64.zip, or the -linux-x64.tar.gz) w...
 
 ## launcher/src/locales
 
-- `en.js` (704) English: the source text. Every key here is the fallback for the other packs.
-- `zh.js` (699) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
+- `en.js` (773) English: the source text. Every key here is the fallback for the other packs.
+- `zh.js` (768) 简体中文。键与 en.js 一一对应；缺的键回退英文，不会显示原始 key。
 
 ## launcher/src/pages
 
@@ -101,6 +102,11 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `play.js` (212)
 - `settings.js` (553)
 - `setup.js` (371)
+- `trinity.js` (92) The launcher's Trinity page (ours; see ../trinity/README.md).
+
+## launcher/src/trinity
+
+- `trinity-ui.js` (227) The launcher's Trinity page (Crest's own, from XiØN's Trinity launcher surface, github.com/XiONDiGiTaL/Trinity, MIT: see LICENSE in this folder).
 
 ## recomp/include/nxrecomp
 
@@ -658,7 +664,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `mod_notice.cpp` (458) Host-owned notification queue behind NxModApi::notice and nxp.notice.
 - `mod_nxp_capture.cpp` (212) nxp.capture v1: request ids, path validation and status around the renderer's existing presented-frame PNG writer.
 - `mod_nxp_graphics.cpp` (198) nxp.graphics v1: read-only graphics capability, presentation state and frame timing.
-- `mod_nxp_host.cpp` (103) nxp.host version 1: this runtime's identity as a versioned interface (NxModApi get_interface).
+- `mod_nxp_host.cpp` (104) nxp.host version 1: this runtime's identity as a versioned interface (NxModApi get_interface).
 - `mod_nxp_input.cpp` (160) nxp.input v1: exclusive, idempotent, recoverable ownership of player input.
 - `mod_nxp_render.cpp` (162) nxp.render v1: host-owned frame effects. A plugin sets parameters;
 - `mods_dll.cpp` (912) Code mods as DLLs (nxrt/mod_api.h): every *.dll in the exefs/ folder of an installed mod (installed_mods(), common.cpp) is loaded when play mode starts;
