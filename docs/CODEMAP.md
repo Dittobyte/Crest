@@ -410,7 +410,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_bc1.cpp` (89) BC1 encoding for [gfx] astc_bc = bc1 (nvn_texdata.h): opaque ASTC textures are stored as BC1 (4 bits a texel) instead of BC7 (8 bits).
 - `nvn_checkpoints.cpp` (348) [gfx] gpu_checkpoints (default off): NVIDIA's diagnostic checkpoints (VK_NV_device_diagnostic_checkpoints) for device losses.
 - `nvn_checkpoints.h` (20)
-- `nvn_cmd.h` (283) Recorded commands (S4d). A command buffer appends records to a CmdList;
+- `nvn_cmd.h` (291) Recorded commands (S4d). A command buffer appends records to a CmdList;
 - `nvn_cmd_handles.cpp` (225) NVNcommandHandle table and the command-memory lifetime rule.
 - `nvn_cmdlist_pool.cpp` (109) Reused record storage of command lists (nvn_cmdlist_pool.h).
 - `nvn_cmdlist_pool.h` (23) Reused record storage of command lists (`[nvn] cmdlist_reuse`, off by default).
@@ -447,7 +447,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_present_pass.h` (56) Present pass of the NVN-on-Vulkan back end: draws a game's window texture (a VkImageView in SHADER_READ_ONLY_OPTIMAL) onto a destination image (the swapchain image or the headle...
 - `nvn_prewarm.cpp` (1280) Pipeline prewarm (S10). A graphics pipeline is created the first time a draw needs its combination of shaders and baked state, and on the real GPU that costs from a few to a few...
 - `nvn_register.cpp` (52)
-- `nvn_replay.cpp` (7162) The command list interpreter of the NVN back end (render thread).
+- `nvn_replay.cpp` (7163) The command list interpreter of the NVN back end (render thread).
 - `nvn_residency.cpp` (300) Texture residency: the pool feedback marks (nvn_residency.h).
 - `nvn_residency.h` (79) Texture residency ([gfx] residency, #133, #116, #123, #137): which textures the shaders still sample, and the video memory of the ones they stopped sampling given back while thi...
 - `nvn_shaders.cpp` (1964) Also: the reflection of Wonder's runtime/src/nvn/nvn_spirv_reflect.cpp is in this file too (one source file builds it).
