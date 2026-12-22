@@ -673,9 +673,12 @@ fn play(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), String> 
         eprintln!("{line}");
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
-    // the bundled Trinity Core (trinity.rs): installed or brought up to the bundled version before the game reads its mods
-    if let Err(e) = trinity::ensure_installed(&exe_dir(), &p.mods()) {
-        eprintln!("[trinity] {e}");
+    // the bundled Trinity Core (trinity.rs): installed or brought up to the bundled version before the game reads its mods. It is a
+    // Windows DLL: the native Linux game loads only .so code mods, so it is not installed there
+    if !p.native {
+        if let Err(e) = trinity::ensure_installed(&exe_dir(), &p.mods()) {
+            eprintln!("[trinity] {e}");
+        }
     }
     play::set_auto_backup(!cfg.no_save_backups);
     if cfg.build_pipelines {
@@ -1019,7 +1022,7 @@ async fn trinity_status(app: AppHandle, state: State<'_, Arc<setup::Shared>>) ->
     let mods = p.mods();
     let mods_dir = mods.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mods".into());
     // mods/ is the newest update's folder only once the layout before has been changed (flipped): until then nothing is installed
-    let may = mods_may_change(&app, &state).is_ok() && flipped(p.game_dir.clone()).is_ok();
+    let may = !p.native && mods_may_change(&app, &state).is_ok() && flipped(p.game_dir.clone()).is_ok();
     tauri::async_runtime::spawn_blocking(move || {
         let message = if may { trinity::ensure_installed(&exe_dir(), &mods)? } else { None };
         let all = trinity::find_all(&mods);
@@ -1043,6 +1046,9 @@ async fn trinity_update(app: AppHandle, state: State<'_, Arc<setup::Shared>>) ->
     let p = paths(&load_config(&app))?;
     if !setup::complete(&p) {
         return Err("Set up is not finished: open Setup and press Set up first.".into());
+    }
+    if p.native {
+        return Err("Trinity Core is a Windows DLL: the native Linux game does not load it. Run the game through Proton or Wine to use it.".into());
     }
     let dir = flipped(p.game_dir.clone())?;
     let mods = p.mods();
