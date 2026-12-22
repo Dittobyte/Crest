@@ -162,7 +162,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `abi.h` (30) The generated-code ABI as the runtime sees it.
 - `achievements.h` (47)
-- `audio_sink.h` (189) Host audio output for the audio services (S3c).
+- `audio_post.h` (63) Player output processing on the final mix, after the game's own DSP and the master volume: night mode (less dynamic range), headphone crossfeed, left/right balance, speaker leve...
+- `audio_sink.h` (202) Host audio output for the audio services (S3c).
 - `boot_gpu.h` (15) [boot] gpu_thread (C1, a shorter start): the graphics device, the renderer and the NVN back end are made on their own thread while the main thread loads and links the game's mod...
 - `boot_timeline.h` (13) Start-up timeline (M4): the moments of a start, in seconds since the log began, gathered into one log line at the first presented frame, with the longest step named.
 - `config.h` (70) Configuration: an ini file plus environment-variable switches.
@@ -319,7 +320,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `menu_i18n.cpp` (186) The F1 menu's translation table (declarations in include/nxrt/menu_i18n.h).
 - `nxp_capture_sink.cpp` (85) Binds nxp.capture (nxrt/mod_nxp.h) to the renderer's presented-frame PNG path.
 - `nxp_render_sink.cpp` (30) Binds the renderer to nxp.graphics (nxrt/mod_nxp.h): the output size and kind a plugin reads.
-- `overlay.cpp` (1788) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
+- `overlay.cpp` (1807) Dear ImGui overlay (declarations in include/nxrt/overlay.h).
 - `pad_diag.cpp` (153) Controller diagnostics for the log (declarations in pad_diag.h).
 - `pad_diag.h` (17) What the log says about controllers beyond the pads that were opened, for "no controller connected" reports.
 - `platform.cpp` (795) SDL3 platform layer (declarations in include/nxrt/platform.h): window, fullscreen, raw relative mouse, gamepad hot-plug, Vulkan surface, and the translation of SDL events into n...
@@ -477,7 +478,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `pad_map.h` (45) Play mode: from a gamepad as SDL reports it to the Switch pad the game expects.
 - `pad_orient.cpp` (101) Play mode pad orientation, see pad_orient.h.
 - `pad_orient.h` (20) Play mode: the pad's orientation from its gyro and accelerometer.
-- `play.cpp` (1731) Play mode: the glue. See include/nxrt/play.h for the start-up order and docs/S8.md for the design.
+- `play.cpp` (1735) Play mode: the glue. See include/nxrt/play.h for the start-up order and docs/S8.md for the design.
 - `play_camlook.cpp` (73) Play mode camera look maths, see play_camlook.h.
 - `play_camlook.h` (39) Play mode: mouse look that moves a camera and not the player's body.
 - `play_config.cpp` (1180) Play mode: factory settings and the settings file (reader and writer).
@@ -494,7 +495,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `play_tweaks.h` (200) [tweaks] in controls.ini: optional looks the player can change, all off by default (the game's own look).
 - `play_types.cpp` (401) Play mode: names and parsers for contexts, triggers, actions, Switch outputs and inputs.
 - `play_types.h` (391) Play mode (S8): the data model shared by the settings file, the binding engine and the settings page.
-- `play_ui.cpp` (1527) Play mode settings page: the "Controls" window of the F1 overlay.
+- `play_ui.cpp` (1540) Play mode settings page: the "Controls" window of the F1 overlay.
 - `play_ui.h` (63) Play mode: the settings page (the "Controls" window of the F1 overlay).
 - `play_ui_about.cpp` (112) The About page of the F1 settings menu (play_ui.h draw_about_page): which build this is and where the files in use are.
 - `play_ui_fastboot.cpp` (31) The F1 page's start-up and menu tweaks (S46, play_fastboot.h): a group at the end of the Extras tab.
@@ -639,16 +640,17 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `album.cpp` (230) caps:su (IScreenShotApplicationService): the photos the game saves are written as PNG files into the album folder ([album] dir, default "album" next to the exe).
 - `am.cpp` (1459) appletOE and appletAE (S3c): the applet manager as the one application sees it.
 - `audio.cpp` (643) audren:u (S3c): the audio renderer service.
-- `audio_devices.cpp` (112) Lists the active render endpoints (IMMDeviceEnumerator) for [audio] device and for the start-up log of the XAudio2 sink.
+- `audio_devices.cpp` (113) Lists the active render endpoints (IMMDeviceEnumerator) for [audio] device and for the start-up log of the XAudio2 sink.
 - `audio_gap_fade.h` (76) Fades over gaps in the output ([audio] gap_fades, off by default;
 - `audio_out.cpp` (745) audout:u and audin:u (S3c): the output and capture devices an application opens for PCM streams.
 - `audio_paced.cpp` (129) The paced sink: a simulated output device.
+- `audio_post.cpp` (284) Player output processing on the final mix: night mode, headphone crossfeed, balance, speaker levels and the speaker test (see include/nxrt/audio_post.h).
 - `audio_sdl3.cpp` (243) After Recompia (Dittobyte/Recompia, runtime/src/services/audio_sdl3.cpp at cc422cb3).
-- `audio_sink.cpp` (301) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
-- `audio_spatial.cpp` (524) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
+- `audio_sink.cpp` (332) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
+- `audio_spatial.cpp` (583) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
 - `audio_ui.cpp` (100) Short runtime sounds mixed into the game's own audio output (include/nxrt/audio_sink.h).
-- `audio_wav.cpp` (297) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
-- `audio_xaudio2.cpp` (612) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
+- `audio_wav.cpp` (298) 16-bit PCM WAV writer (WavWriter) and the tee sink behind [audio] wav_dump (include/nxrt/audio_sink.h).
+- `audio_xaudio2.cpp` (658) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (629) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
 - `fs.cpp` (1196) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1304) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
@@ -695,7 +697,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `generator.h` (713) Our own command generator. It walks our session's state (state.h) and builds one frame's records (cmd.h) directly, in the order the Ryujinx.Audio port's CommandGenerator builds ...
 - `graph.h` (279) Our own update of the mix graph. It reads the splitter part of the game's update (splitter states and their destination lists), updates each mix's volumes, destination and effec...
 - `limiter.h` (75) Our own audio renderer: the limiter (peak detector and gain smoother with attack/release coefficients, plus a look-ahead delay) for 1, 2, 4 or 6 channels.
-- `manager.h` (200) Our audio renderer manager ([audio] renderer = native or shadow): hands out the session ids, opens one output device per session slot through the host driver (6 channels when it...
+- `manager.h` (206) Our audio renderer manager ([audio] renderer = native or shadow): hands out the session ids, opens one output device per session slot through the host driver (6 channels when it...
 - `mix.h` (171) Our own audio renderer: the per-buffer mixing steps of the console DSP.
 - `port_bridge.h` (399) The Ryujinx.Audio port's command lists on our DSP: each port command becomes one of our records (cmd.h) and our DSP (bridge.h) runs it, or, with `shadow`, runs it on private cop...
 - `port_shadow.h` (236) [audio] renderer = shadow: each game session gets one of our sessions and one of the Ryujinx.Audio port's, fed the same updates and rendered in step on our audio thread (manager...
@@ -795,7 +797,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `Census.cpp` (115) Implementation of the [audio] census (see Census.h).
 - `Census.h` (21) [audio] census: a log of which renderer features the title uses, counted from the DSP command lists the renderer runs.
-- `HostAudioDevice.cpp` (132) Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
+- `HostAudioDevice.cpp` (156) Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
 - `HostAudioDevice.h` (65) Host output for the audio renderer: an IHardwareDevice that plays the renderer's PCM16 on the host audio sink (nxrt::audio::sink()).
 - `IHardwareDevice.h` (37) Port of Ryujinx.Audio/Integration/IHardwareDevice.cs (Ryubing fork, MIT): the output device a DeviceSinkCommand writes PCM16 to.
 - `IHardwareDeviceDriver.h` (30) Port of the output side of Ryujinx.Audio/Integration/IHardwareDeviceDriver.cs (Ryubing fork, MIT).
