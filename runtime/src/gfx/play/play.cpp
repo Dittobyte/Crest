@@ -620,7 +620,11 @@ void shot_done(bool ok, const std::string& path) {   // the renderer's completio
     }
     const std::filesystem::path f(std::u8string(path.begin(), path.end()));
     const std::u8string name = f.filename().u8string();
+#if defined(_WIN32)
     const std::string shown = "screenshots\\" + std::string(name.begin(), name.end());
+#else
+    const std::string shown = "screenshots/" + std::string(name.begin(), name.end());
+#endif
     if (ok) nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelSuccess, ("Screenshot saved: " + shown).c_str());
     else nxrt::modnotice::post(nxrt::modnotice::kHostOwner, nxrt::modnotice::kLevelWarning, "The screenshot could not be saved (the log says why).");
 }
