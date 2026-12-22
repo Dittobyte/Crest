@@ -1695,6 +1695,7 @@ mod tests {
             game_dir: root.join("play"),
             package: None,
             lighting_edit: false,
+            native: false,
         };
         let old = mk(FIRST_BUILD, None);
         let new = mk("BDE67CF40E0FE77113188F3AA9D01DD545C6B536", Some(root.join("patch_romfs")));

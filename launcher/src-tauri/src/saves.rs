@@ -787,7 +787,7 @@ mod tests {
     fn linux_131072_folder(name: &str) -> PathBuf {
         let g = tmp(name);
         main_131072(&g);
-        put(&g.join("Crest.ini"), &format!("[fs]\nsave_dir = save\nexefs = {}\n", crate::dump::game_path(&g.join("exefs"))));
+        put(&g.join("Crest.ini"), &format!("[fs]\nsave_dir = save\nexefs = {}\n", crate::dump::game_path(&g.join("exefs"), false)));
         for b in ["save", "save-backups", "mods"] {
             put(&g.join(format!("{b}.layout")), "flipped");
         }
@@ -891,7 +891,7 @@ mod tests {
         assert_eq!(backups_dir(&g), g.join("save-backups-131072"));
         assert_eq!(crate::mods::mods_root(&g), g.join("mods-131072"));
         // Play writes absolute paths; on Linux as the game sees them under Wine (Z:/home/...): still 131072's folders
-        let abs = crate::dump::game_path(&g.join("exefs"));
+        let abs = crate::dump::game_path(&g.join("exefs"), false);
         put(&g.join("Crest.ini"), &format!("[fs]\nsave_dir = save\nexefs = {abs}\n"));
         assert_eq!(save_root(&g), Some(g.join("save-131072")));
         assert_eq!(backups_dir(&g), g.join("save-backups-131072"));
