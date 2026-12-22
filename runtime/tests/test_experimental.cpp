@@ -75,6 +75,7 @@ NXTEST(config_remove_takes_the_key_out_of_the_file_and_the_values) {
     std::filesystem::remove(path, ec);
 }
 
+#if defined(_WIN32)   // holds the file with a Windows share mode; POSIX opens take no such lock
 // An ini that is there but cannot be read (another program holds it without read sharing) is left as it is: the write and the removal fail
 // instead of replacing every setting in it with the one key written (outside review, Dec 2026). A file not there yet is still created.
 NXTEST(config_write_and_remove_leave_an_unreadable_ini_alone) {
@@ -111,6 +112,7 @@ NXTEST(config_write_and_remove_leave_an_unreadable_ini_alone) {
     config_clear();
     std::filesystem::remove(path, ec);
 }
+#endif
 
 NXTEST(manifest_entries_are_complete) {
     size_t n = 0;

@@ -335,6 +335,7 @@ NXTEST(journal_crash_after_folder_recreate_keeps_new_files) {
     CHECK_EQ(v.entry_type("/d/b", &type), rc::kPathNotFound);
 }
 
+#if defined(_WIN32)   // holds the file with a Windows share mode; POSIX opens take no such lock
 // A delete the commit could not do (the file held open by another program) is not counted as done: the marker stays and the next
 // commit finishes it, instead of the deleted file coming back (outside review, Dec 2026).
 NXTEST(journal_failed_delete_keeps_the_commit) {
@@ -357,6 +358,7 @@ NXTEST(journal_failed_delete_keeps_the_commit) {
     CHECK(!stdfs::exists(t.p / "save.commit"));
     CHECK_EQ(read_all(v, "/g"), std::string("G2"));
 }
+#endif
 
 // A file the marker moves that is neither in the work folder nor in the committed one is lost: the marker is not removed as finished.
 // The marker's other steps still run (a later commit may replace the marker, and what it had left undone would be lost).
