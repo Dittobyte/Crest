@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <string>
 
 #include "../linux/audio_sdl3.h"
 #include "nxrt/config.h"
@@ -26,9 +27,11 @@ bool Sdl3Volume::put(SDL_AudioStream* stream, const int16_t* pcm, uint32_t frame
     if (volume <= 1.0f) limiter = {};
     if (!frames) return true;
     const size_t samples = static_cast<size_t>(frames) * channels;
-    if (volume > 1.0f) {
+    const bool processed = post_active();   // night mode, crossfeed, balance, levels: after the boost, as the XAudio2 sink does
+    if (volume > 1.0f || processed) {
         scratch.assign(pcm, pcm + samples);
-        apply_boost(scratch.data(), frames, channels, volume, rate, limiter);
+        if (volume > 1.0f) apply_boost(scratch.data(), frames, channels, volume, rate, limiter);
+        if (processed) apply_post_s16(scratch.data(), frames, channels, rate, post);
         pcm = scratch.data();
     }
     return SDL_PutAudioStreamData(stream, pcm, static_cast<int>(samples * sizeof(*pcm)));
@@ -169,6 +172,8 @@ private:
         watching_ = SDL_AddEventWatch(device_event, this);
         const char* name = physical ? SDL_GetAudioDeviceName(physical) : nullptr;
         NXLOG_I("audio", "SDL3: opened %u Hz, %u channels, %s", rate_, channels_, name ? name : "system default");
+        set_output_roles(roles_for(channels_), channels_);   // the speaker test's list and the overlay's output line
+        set_output_status(std::string("SDL3, ") + (channels_ == 6 ? "5.1" : "stereo") + ", " + (name ? name : "default device"));
         return true;
     }
 
@@ -204,6 +209,7 @@ private:
         empty_ = true;
         volume_.limiter = {};
         volume_.stream_gain = -1.0f;
+        volume_.post = PostState{};
     }
 
     void close_locked() {

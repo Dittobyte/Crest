@@ -2,7 +2,7 @@
 
 Part of the [configuration reference](../CONFIG.md), which has the lookup order, the ini and environment variable rules, and what the Kind column means. A key keeps its ini section whatever topic it is listed under.
 
-These settings are read at start. Achievement checks default to on as an exception to the off-by-default rule. With usable rules, the default interval costs a few hundred guest reads per second.
+RecompLauncher's achievements are a separate system with their own switch, `[fefw] achievements` ([game-options.md](game-options.md)). These settings are read at start. Achievement checks default to on as an exception to the off-by-default rule. With usable rules, the default interval costs a few hundred guest reads per second.
 
 | Section | Key | Kind | Default | Environment variable | Read by | Meaning |
 |---|---|---|---|---|---|---|

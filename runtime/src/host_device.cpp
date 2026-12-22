@@ -52,20 +52,25 @@ bool detect(std::string* why) {
     char env[16] = {};
     const DWORD n = GetEnvironmentVariableA("SteamDeck", env, sizeof env);
     if (n > 0 && n < sizeof env && lower_trimmed(std::string(env, n)) == "1") return *why = "Steam's SteamDeck=1", true;
-    const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family");
-    if (host_board_is_handheld(product, family)) return *why = "board " + product + " / " + family, true;
-    *why = "not a known handheld (board '" + product + "' / '" + family + "')";
+    const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family"),
+                      version = smbios("SystemVersion", "product_version");
+    if (host_board_is_handheld(product, family, version)) return *why = "board " + product + " / " + family + " / " + version, true;
+    *why = "not a known handheld (board '" + product + "' / '" + family + "' / '" + version + "')";
     return false;
 }
 
 }  // namespace
 
 // Steam Deck LCD / OLED by product name. Lenovo's Legion Go models put SKU codes in the product name (83E1, 83N1, 83N6, ...) and
-// the model in the family: "Legion Go 8APU1" (Legion Go), "Legion Go S 8APU1" (Go S), "Legion Go 8AHP2" (Legion Go 2). ASUS ROG Ally /
-// Ally X: product "ROG Ally X RC72LA_RC72LA", family "ROG Ally" (from fefw-recomp #325, metrist38, via Obelisk #307).
-bool host_board_is_handheld(const std::string& product, const std::string& family) {
-    return product == "jupiter" || product == "galileo" || family.rfind("legion go", 0) == 0 || product.rfind("rog ally", 0) == 0 ||
-           family.rfind("rog ally", 0) == 0;
+// the model in the family or the version: "Legion Go S 8APU1" (Go S, family), "Legion Go 8APU1" (Legion Go, version: the Linux kernel's
+// panel orientation quirk), "Legion Go 8ASP2" / "8AHP2" (Legion Go 2). ASUS ROG Ally / Ally X: product "ROG Ally X RC72LA_RC72LA",
+// family "ROG Ally" (from fefw-recomp #325, metrist38, via Obelisk #307); ROG Xbox Ally: product "ROG Xbox Ally X RC73XA_RC73XA"; MSI Claw:
+// product "Claw 8 AI+ A2VM", "Claw A8 BZ2EM" (Obelisk #436).
+bool host_board_is_handheld(const std::string& product, const std::string& family, const std::string& version) {
+    const auto starts = [](const std::string& s, const char* with) { return s.rfind(with, 0) == 0; };
+    return product == "jupiter" || product == "galileo" || starts(family, "legion go") || starts(version, "legion go") ||
+           starts(product, "rog ally") || starts(family, "rog ally") || starts(product, "rog xbox ally") || starts(family, "rog xbox ally") ||
+           starts(product, "claw ");
 }
 
 bool host_is_wine() {

@@ -382,6 +382,7 @@ uint64_t language_code_u64(Language l) {
 }
 
 std::string romfs_dir() { return config_get_str("fs", "romfs", "game/romfs"); }
+std::string romfs_patch_dir() { return config_get_str("fs", "romfs_patch", ""); }
 
 std::string save_dir() {
     std::string d = config_get_str("fs", "save_dir", "");
@@ -402,7 +403,7 @@ bool is_hex_id(const std::string& s) {
     return s.size() == 16 && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
 }
 // A mod's own on / off switches: <mod>/mod.ini with the lines "romfs = on|off" and "exefs = on|off" (also 1 / 0, true / false, yes /
-// no). A missing file or line means on. The game's mod menu writes it (mods_set); tools/build's Set up reads the exefs line too.
+// no; spaces ignored, quotes around the value too). A missing file or line means on. The game's mod menu writes it (mods_set); tools/build's Set up reads the exefs line too.
 void read_mod_state(const std::filesystem::path& dir, bool* romfs_on, bool* exefs_on) {
     *romfs_on = *exefs_on = true;
     std::ifstream f(dir / "mod.ini");
@@ -418,6 +419,10 @@ void read_mod_state(const std::filesystem::path& dir, bool* romfs_on, bool* exef
             if (ch == '=' && !value) value = true;
             else if (!std::isspace(static_cast<unsigned char>(ch))) (value ? v : k) += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         }
+        // one pair of matching quotes around the value is dropped ("off" is off), as Set up (fefw_build.py mod_ini_value) and the
+        // launcher (mods.rs read_state) read it; shared cases: runtime/tests/data/mod_ini_switches.txt
+        if (v.size() >= 2 && v.front() == v.back() && (v.front() == '"' || v.front() == '\'')) v = v.substr(1, v.size() - 2);
+        if (!value) continue;   // a line without '=' ("exefs # later") changes nothing, as the launcher and Set up skip it
         const bool off = v == "off" || v == "0" || v == "false" || v == "no";
         if (k == "romfs") *romfs_on = !off;
         if (k == "exefs") *exefs_on = !off;

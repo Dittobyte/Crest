@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Texture residency: the pool feedback marks (nvn_residency.h).
 #include "nvn_residency.h"
+#include "nvn_gpu.h"
 
 #include <algorithm>
 #include <cctype>

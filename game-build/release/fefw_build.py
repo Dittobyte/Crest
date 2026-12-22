@@ -10,7 +10,8 @@ bundled Zig what this processor has. The target and variant are part of the buil
 for Proton/Wine; pass --target linux to build native Crest.
 
 The package ships no game code. This script
-  1. verifies the dump's ExeFS against dump_hashes.json (the supported build: sha256 of every module + main's build ID) and writes
+  1. verifies the dump's ExeFS against dump_hashes.json (the supported builds: sha256 of every module + main's build ID; a patch
+     dump of an update, main and main.npdm only, takes the other modules from a dump of its base build: --base-exefs) and writes
      <game>/exefs: the same NSOs with main uncompressed (the console's main is ZBIC-compressed; tools/build/nso_unpack.py),
   2. lifts the six NSOs with the bundled lifter (recomp/nxrecomp) into <game>/build/lift,
   3. compiles the generated C++ with the bundled Zig (zig c++, for Windows or native Linux) into <game>/build/objcache, in parallel; an object
@@ -18,13 +19,20 @@ The package ships no game code. This script
   4. links sdk/fefw_stub.cpp and the lifted objects against sdk/fefw_rt.lib (Windows) or sdk/libfefw_rt.so (Linux),
   5. deletes the generated sources and other build files, keeping the lifted code's objects (all of build/ with --keep), and
      records the result in <game>/build/done.json (Windows) or <game>/build/done-linux.json (native Linux).
+A build for another version of main than the finished one moves the finished files to build/versions/<build ID>/ (native Linux:
+build/versions-linux/<build ID>/) once it is linked, and a later build of that version with the same tools puts them back instead of
+building again (shelve_other, unshelve).
 
 The build stamp (state.json for the shared work in progress, and the target's finished record) is the dump (main build ID,
 module hashes) plus tool_stamp(): everything in this package that goes into the executable (lifter sources, main.sites, compile
 flags and processor variant, the SDK files and runtime library). A release that changes any of them makes an older stamp stale:
 Set up then lifts and links again (the old executable stays until the new one is linked over it) and compiles the units whose
 inputs changed (object_key: the unit's source, the headers, the flags, Zig's
-version). Deleting <game>/build/objcache makes the next build compile everything. --check compares the selected target's finished
+version). A module (main, sdk, ...) whose lifter inputs and compile inputs are those of the last finished build for the same
+target is neither lifted nor compiled again (lift_keys, kept_objects): a mod that only touches main leaves the other five as they
+are, and a release that changes the runtime alone only links. FEFW_BUILD_ALWAYS_LIFT=1 in the environment, or no finished record
+(the launcher's Rebuild moves it aside), lifts everything anyway. Deleting <game>/build/objcache makes the
+next build compile everything. --check compares the selected target's finished
 record with this package's tools only (no dump check, well under a second) and prints one JSON line {"current": bool, "reason": text};
 exit 0 current, 3 not.
 
@@ -58,14 +66,79 @@ TARGET = WINDOWS_TRIPLE
 FORMAT = 2          # bump when the build layout or the stamp changes: older builds (partial or done) are then started over
 # the lifter as game-build/scripts/make-release.ps1 ships it: paths under RECOMP, the same in the zip (tools/build/recomp/...)
 # and in the repo (recomp/...)
-LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fefw/config.py', 'games/fefw/hot.txt',
-          'games/fefw/inline.txt']
-SITES = 'games/fefw/main.sites'
+# builds/: each supported build's hook sites and hot lists (recomp/games/fefw/config.py BUILDS)
+LIFTER = ['nxrecomp', 'include/nxrecomp', 'games/fefw/CMakeLists.txt', 'games/fefw/config.py', 'games/fefw/builds']
+
+
+FIRST_BUILD = 'DB93B0125F4850601D61C3EDDE012F8EB2ECFE77'   # update 131072: its build keeps the folders it always had (build_paths)
+
+
+def hash_builds():
+    """The supported dumps in dump_hashes.json, oldest first: [{version, main_build_id (20 bytes, lower-case hex), sha256 {file: hash},
+    main_plain_sha256, base}]. `base` names the build whose files a dump of this one may take: a patch dump (the update's exefs with
+    main and main.npdm only) takes the other modules from a dump of the base build, and they must hash to that build's values. A
+    dump_hashes.json of one build (releases up to 0.4) is read as a list of one. [] when the file cannot be read."""
+    try:
+        with open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8') as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return d.get('builds') or ([d] if 'main_build_id' in d else [])
+
+
+def hash_build(bid):
+    """The dump_hashes.json entry of main's build ID `bid` (any case, 20 bytes or more), or None."""
+    b = (bid or '')[:40].lower()
+    return next((e for e in hash_builds() if e['main_build_id'][:40].lower() == b), None)
+
+
+def select_build(bid):
+    """Set up builds the game for main's build `bid`: the sites (recomp/games/fefw/builds/<id>/main.sites) and fefw_hle.cpp's
+    addresses (fefw_hle_build.h) are that build's."""
+    global MAIN_BUILD, SITES
+    MAIN_BUILD = bid[:40].upper()
+    SITES = 'games/fefw/builds/%s/main.sites' % MAIN_BUILD
+
+
+def mods_dir(game, bid=None):
+    """The mods folder of main's build `bid` (default: the selected one, select_build): the newest supported update's mods are in
+    <game>/mods, an older update's in <game>/mods-<version> (mods-131072), so each version keeps its own. An unknown build counts as the
+    newest. The launcher moves the folder of the layout before (mods held 131072's mods) once (launcher/src-tauri/src/layout.rs) and
+    sets [fs] mods to the same folder. A `bid` that is not main's (an sdk or subsdk module's: collect_module_patches) means the selected
+    main build: the mods are the version's, whatever module they patch."""
+    b = (bid or '')[:40].upper()
+    if not b or not hash_build(b):
+        b = (MAIN_BUILD or '')[:40].upper()
+    builds = hash_builds()
+    e = hash_build(b)
+    if not e or not builds or builds[-1]['main_build_id'][:40].upper() == b:
+        return os.path.join(game, 'mods')
+    return os.path.join(game, 'mods-' + e['version'].split()[-1].replace(' ', '_'))
+
+
+def build_paths(game, bid):
+    """Where a build of main `bid` keeps its compiled objects, and where the finished files of a build that is not the active one
+    wait (Set up for another version moves them there, and back when that version is built again with the same tools):
+    131072's objects stay in build/objcache, another version's go to build/objcache-<version>; build/versions/<id>/ holds a
+    shelved Crest.exe, exefs/, Crest.sites and done.json. The native Linux build (Crest, done-linux.json) has its own shelf,
+    build/versions-linux/<id>/: each target sets its own finished build aside."""
+    b = bid[:40].upper()
+    e = hash_build(b)
+    tag = (e['version'].split()[-1] if e else b[:8]).replace(' ', '_')
+    build = os.path.join(game, 'build')
+    shelves = 'versions-linux' if TARGET == LINUX_TRIPLE else 'versions'
+    return (os.path.join(build, 'objcache' if b == FIRST_BUILD else 'objcache-' + tag), os.path.join(build, shelves, b))
+
+
+MAIN_BUILD = SITES = None
+select_build((hash_builds() or [{'main_build_id': FIRST_BUILD}])[0]['main_build_id'])
 # what the link takes from sdk/ besides the lifted objects and fefw_rt.lib (stamped on its own, as 'runtime')
-SDK_FILES = ['fefw_stub.cpp', 'fefw_rt_api.h', 'fefw_fma.c', 'fefw.rc', 'fefw.manifest', 'fefw.ico', 'fefw_hle.cpp', 'zstd']
+SDK_FILES = ['fefw_stub.cpp', 'fefw_rt_api.h', 'fefw_fma.c', 'fefw.rc', 'fefw.manifest', 'fefw.ico', 'fefw_hle.cpp', 'fefw_hle_build.h',
+             'zstd']
 LINUX_SDK_FILES = [f for f in SDK_FILES if f not in ('fefw.rc', 'fefw.manifest', 'fefw.ico')] + ['fefw_pgo_posix.cpp']
-# fefw_hle.cpp: native routines the lifted code calls (GameConfig.inline_replace); zstd/: zstd 1.5.7's decoder sources (lib/zstd.h,
-# lib/common, lib/decompress; BSD), which fefw_hle.cpp uses. Both are compiled into fefw.exe at the link step.
+# fefw_hle.cpp: native routines the lifted code calls (GameConfig.inline_replace), with the addresses of main per build in
+# fefw_hle_build.h; zstd/: zstd 1.5.7's decoder sources (lib/zstd.h, lib/common, lib/decompress; BSD), which fefw_hle.cpp uses. Both are
+# compiled into fefw.exe at the link step.
 
 # name, NSO file, guest base, NxModule.index, translation units (as recomp/games/fefw/CMakeLists.txt)
 MODULES = [
@@ -292,7 +365,7 @@ def tree_hash(root, rels):
 
 
 # The launcher's SHADER_TRANSLATOR_VERSION (launcher/src-tauri/src/setup.rs): keep the two equal.
-SHADER_TRANSLATOR_VERSION = 5
+SHADER_TRANSLATOR_VERSION = 6
 
 
 def tool_stamp(variant, patch_stamp=None, sites_stamp=None):
@@ -359,7 +432,7 @@ def pick_variant(want):
                   "an AMD FX of 2011 or newer)." % ', '.join(f.replace('cx16', 'CMPXCHG16B').replace('sse4_2', 'SSE4.2').upper() for f in missing))
 
 
-def check(game, variant):
+def check(game, variant, want_bid=None):
     """Whether the executable and its finished build record match the target, tools and processor: (current, reason)."""
     exe = exe_name()
     if not os.path.isfile(os.path.join(game, exe)):
@@ -373,7 +446,14 @@ def check(game, variant):
         return False, 'the build target changed (Set up builds %s)' % exe
     try:
         load_tune(game, quiet=True)
-        bid = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))['main_build_id']
+        bid = done.get('main_build_id') or ''
+        if not hash_build(bid):
+            return False, '%s was built for a version this release does not support' % exe
+        select_build(bid)
+        if want_bid and want_bid[:40].lower() != bid[:40].lower():
+            e = hash_build(want_bid)
+            return False, 'the game files are %s, %s is built for %s' % (e['version'] if e else 'another version', exe,
+                                                                                   hash_build(bid)['version'])
         rules_by_mod = {}
         found, left_out, _ = collect_exefs_patches(game, bid, None, rules_by_mod)
         if module_patches(game):         # as main() adds them; the build IDs come from the NSOs the last Set up put in <game>/exefs
@@ -407,7 +487,9 @@ def check(game, variant):
     if changed:
         return False, 'this release changes ' + ', '.join(changed)
     shaders = read_json(os.path.join(game, 'shader_cache', 'setup.json'))
-    if isinstance(shaders, dict) and shaders.get('translator_version') != SHADER_TRANSLATOR_VERSION:
+    # an unfinished stamp (translate_shaders marks the shaders {"complete": false} while it works) has no translator_version: the
+    # translation is only resumed, as when the stamp was deleted at that point before the per-version records, so the exe stays
+    if isinstance(shaders, dict) and 'translator_version' in shaders and shaders['translator_version'] != SHADER_TRANSLATOR_VERSION:
         return False, 'this release changes the shader translator (shaders are translated again)'
     return True, '%s matches this release' % exe
 
@@ -429,30 +511,85 @@ def write_json(path, value):
     os.replace(tmp, path)
 
 
-def verify(exefs):
-    want = json.load(open(os.path.join(HERE, 'dump_hashes.json'), encoding='utf-8'))
-    missing = [n for n in want['sha256'] if not os.path.isfile(os.path.join(exefs, n))]
-    if missing:
-        raise Fail('The game files folder %s is missing %s. Pick the exefs of a complete dump.' % (exefs, ', '.join(missing)))
-    with open(os.path.join(exefs, 'main'), 'rb') as f:
+def nso_build_id(path):
+    """main's build ID in an NSO header (20 bytes at 0x40, lower-case hex), or None when the file is missing or not a decrypted NSO."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(0x60)
+    except OSError:
+        return None
+    return head[0x40:0x54].hex() if len(head) == 0x60 and head[:4] == b'NSO0' else None
+
+
+def verify(exefs, base_exefs=None):
+    """The dump's ExeFS against dump_hashes.json: main's build ID picks the entry; each file the entry lists must be in `exefs` and
+    hash to its value. A patch dump (an entry with a base: the update's exefs with main and main.npdm) takes every other module from
+    `exefs` if it is there, else from `base_exefs` (a dump of the base build); either way it must hash to the base build's value,
+    so a borrowed file is checked, never trusted. -> the entry, with 'sha256' holding every file's expected hash and 'files' the
+    path each one is read from."""
+    builds = hash_builds()
+    if not builds:
+        raise Fail('dump_hashes.json is missing or unreadable. Extract the release zip again.')
+    supported = ', '.join('%s (build ID %s)' % (b['version'], b['main_build_id']) for b in builds)
+    main = os.path.join(exefs, 'main')
+    if not os.path.isfile(main):
+        raise Fail('The game files folder %s has no main. Pick the exefs of your dump.' % exefs)
+    with open(main, 'rb') as f:
         head = f.read(0x60)
     if head[:4] != b'NSO0':
         raise Fail('exefs/main is not a decrypted NSO. Extract the game files with your own keys first (decrypted exefs and romfs).')
     bid = head[0x40:0x54].hex()
-    if bid != want['main_build_id']:
-        raise Fail('This is a different version of the game (main build ID %s). This release supports %s (build ID %s).'
-                   % (bid, want['version'], want['main_build_id']))
+    entry = hash_build(bid)
+    if not entry:
+        raise Fail('This is a different version of the game (main build ID %s). This release supports %s.' % (bid, supported))
+    want = dict(entry, sha256=dict(entry['sha256']), files={})
+    own = list(entry['sha256'])
+    missing = [n for n in own if not os.path.isfile(os.path.join(exefs, n))]
+    if missing:
+        raise Fail('The game files folder %s is missing %s. Pick the exefs of a complete dump.' % (exefs, ', '.join(missing)))
+    for n in own:
+        want['files'][n] = os.path.join(exefs, n)
+    if entry.get('base'):
+        base = hash_build(entry['base'])
+        if not base:
+            raise Fail('dump_hashes.json names a base build it does not list (%s). Extract the release zip again.' % entry['base'])
+        for n, h in base['sha256'].items():
+            if n in want['sha256']:
+                continue
+            here = os.path.join(exefs, n)
+            there = os.path.join(base_exefs, n) if base_exefs else None
+            src = here if os.path.isfile(here) else there if there and os.path.isfile(there) else None
+            if not src:
+                raise Fail('%s\'s game files hold only the files the update changed, and %s is not there. Pick the dump of %s as the '
+                           'base game files (its exefs has %s).' % (entry['version'], n, base['version'], n))
+            want['sha256'][n] = h
+            want['files'][n] = src
     names = list(want['sha256'])
     for i, n in enumerate(names):
         progress('verify', i, len(names), 'Checking your game files: %s' % n)
-        got = sha256(os.path.join(exefs, n))
+        src = want['files'][n]
+        got = sha256(src)
         if n == 'main' and got == want.get('main_plain_sha256'):
             continue                     # a dump tool that already wrote main uncompressed
         if got != want['sha256'][n]:
-            raise Fail('exefs/%s does not match the supported %s dump (sha256 %s). Re-dump the game, or check that the update %s is installed.'
-                       % (n, want['version'], got, want['version']))
+            ver = want['version'] if n in entry['sha256'] else hash_build(entry['base'])['version']
+            raise Fail('%s does not match the supported %s dump (sha256 %s). Re-dump the game, or check that the update %s is installed.'
+                       % (src, ver, got, ver))
     progress('verify', len(names), len(names), 'Game files match %s' % want['version'])
     return want
+
+
+def gather_exefs(want, exefs, out):
+    """The ExeFS Set up reads from then on: `exefs` itself when every file is there, else `out` with each file copied from where
+    verify() found it (a patch dump with the base build's modules beside it). Copied, never linked: the dump stays as it is."""
+    here = os.path.normcase(os.path.abspath(exefs))
+    if all(os.path.normcase(os.path.dirname(os.path.abspath(p))) == here for p in want['files'].values()):
+        return exefs
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    for n, src in want['files'].items():
+        shutil.copyfile(src, os.path.join(out, n))
+    return out
 
 
 def write_exefs(exefs, out):
@@ -924,9 +1061,10 @@ def parse_pchtxt(text, where, build_id, rules='recomp', notes=None):
 
 def mod_exefs_on(d):
     """The exefs switch of the mod's mod.ini (the game's mod menu writes it; runtime/src/services/common.cpp read_mod_state): a line
-    "exefs = off" (or 0, false, no) leaves the mod's exefs patches out. A missing file or line means on."""
+    "exefs = off" (or 0, false, no) leaves the mod's exefs patches out. A missing file or line means on. Spaces inside the value are
+    ignored as the game and the launcher ignore them (runtime/tests/data/mod_ini_switches.txt holds the cases all three share)."""
     v = mod_ini_value(d, 'exefs')
-    return v is None or v not in ('off', '0', 'false', 'no')
+    return v is None or ''.join(v.split()) not in ('off', '0', 'false', 'no')
 
 
 def exefs_files(ex):
@@ -953,7 +1091,7 @@ def collect_exefs_patches(game, build_id, notes=None, rules_by_mod=None):
     of mod name -> emulator / recomp) when given."""
     default = patch_rules(game)
     found, left_out, unused = [], {}, []
-    for name, d in find_mod_dirs(os.path.join(game, 'mods')):
+    for name, d in find_mod_dirs(mods_dir(game, build_id)):
         ex = os.path.join(d, 'exefs')
         if not os.path.isdir(ex) or not mod_exefs_on(d):
             continue
@@ -1466,7 +1604,7 @@ WARNED_SITES = set()   # (file:line) of the sites of an unknown kind already rep
 def collect_mod_sites(game, build_id):
     """The hook sites the installed mods add to main: [(file:line, kind, guest address)], in mod order."""
     found = []
-    for name, d in find_mod_dirs(os.path.join(game, 'mods'), include_off=True):
+    for name, d in find_mod_dirs(mods_dir(game, build_id), include_off=True):
         ex = os.path.join(d, 'exefs')
         if not os.path.isdir(ex):        # exefs = off and a switched-off folder do not count here (see above)
             continue
@@ -1624,6 +1762,7 @@ def write_sites(main_path, mod_sites, build):
             lines.append('%s 0x%x   # %s' % (kind, addr, where))
     out = os.path.join(build, 'main.sites')
     with open(out, 'w', encoding='utf-8') as f:
+        # the lifter keeps the sites after this line out of what every unit shares (recomp/nxrecomp/program.py MOD_SITES_MARK)
         f.write(own.rstrip('\n') + '\n\n# ---- added by mods (exefs/*.sites)\n' + ''.join(l + '\n' for l in lines))
     progress('verify', 1, 1, 'Hook sites from mods: %d (%s)' % (len(lines), ', '.join(sorted({w.rsplit(':', 1)[0] for w, _, _ in mod_sites}))))
     return out
@@ -1686,10 +1825,7 @@ class Runner:
                 self.cancelled = True
                 with self.lock:
                     for p in list(self.procs):
-                        try:
-                            p.kill()
-                        except OSError:
-                            pass
+                        kill_tree(p)         # with the lifter's workers, which keep the output pipe open
             time.sleep(0.3)
 
     def check(self):
@@ -1697,23 +1833,82 @@ class Runner:
             self.cancelled = True
             raise Cancelled()
 
-    def run(self, cmd, env=None, cwd=None, on_line=None):
+    def run(self, cmd, env=None, cwd=None, on_line=None, idle=None):
+        """(exit code, last 30 lines). idle: seconds the process may print nothing; past that it is killed (with what it started)
+        and the exit code is STALLED."""
         self.check()
         p = popen(cmd, env=env, cwd=cwd)
         with self.lock:
             self.procs.add(p)
         tail = []
+        last = [time.monotonic()]
+        stalled = [False]
+        done = threading.Event()
+        if idle:
+            def watch():
+                while not done.wait(5):
+                    if time.monotonic() - last[0] > idle:
+                        stalled[0] = True
+                        kill_tree(p)
+                        return
+            threading.Thread(target=watch, daemon=True).start()
         for raw in p.stdout:
+            last[0] = time.monotonic()
             line = raw.decode('utf-8', 'replace').rstrip()
             tail.append(line)
             del tail[:-30]
             if on_line:
                 on_line(line)
         rc = p.wait()
+        done.set()
         with self.lock:
             self.procs.discard(p)
         self.check()
-        return rc, '\n'.join(tail)
+        return (STALLED if stalled[0] else rc), '\n'.join(tail)
+
+
+STALLED = 'stalled'
+
+
+def descendants(pid):
+    """pid's children, their children and so on (Linux /proc; [] where it cannot be read). The tools stay in the launcher's process
+    group, whose Pause signals the whole group (launcher/src-tauri/src/setup.rs kill_tree)."""
+    out, todo = [], [pid]
+    while todo:
+        q = todo.pop()
+        try:
+            tasks = os.listdir('/proc/%d/task' % q)
+        except OSError:
+            continue
+        for t in tasks:
+            try:
+                with open('/proc/%d/task/%s/children' % (q, t)) as f:
+                    kids = [int(x) for x in f.read().split()]
+            except (OSError, ValueError):
+                continue
+            out += kids
+            todo += kids
+    return out
+
+
+def kill_tree(p):
+    """Kill process p and the processes it started (the lifter's worker pool, which would keep the output pipe open)."""
+    try:
+        if WINDOWS:
+            subprocess.run(['taskkill', '/F', '/T', '/PID', str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, timeout=60, **NO_WINDOW)
+        else:
+            for pid in reversed(descendants(p.pid)):
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        p.kill()
+    except OSError:
+        pass
 
 
 # ---- LayeredExeFS (mods/<name>/exefs/main, sdk, ...: whole files) ----------------------------------------------------------------
@@ -1744,7 +1939,7 @@ def layered_picks(game, rules_by_mod):
     patch main by IPS / pchtxt only) are skipped."""
     picks = {}
     lower = {n.lower(): n for n in LAYERED_FILES}  # the first mod by name (code-point order, the UTF-8 byte order Eden sorts by) wins
-    for name, d in sorted(find_mod_dirs(os.path.join(game, 'mods')), key=lambda t: mod_sort_key(t[0])):   # name bytes, as Eden, whatever exefs_order
+    for name, d in sorted(find_mod_dirs(mods_dir(game)), key=lambda t: mod_sort_key(t[0])):   # name bytes, as Eden, whatever exefs_order
         ex = os.path.join(d, 'exefs')
         if not os.path.isdir(ex) or not mod_exefs_on(d):
             continue
@@ -2185,30 +2380,49 @@ def write_plain_ranges(path, written, module='main'):
     return path
 
 
-def lift(runner, exefs, gen, jobs, sites, plain_ranges=None, layout=None, entries=None):
+LIFT_INPUT_FLAGS = ('--sites', '--plain', '--layout', '--entries')
+LIFT_IDLE = 900     # seconds without a line from the lifter before it counts as stalled: discovery and the text phase print every
+                    # tenth of their work; the single-process analysis before them prints nothing until it ends
+LIFT_TRIES = 3
+
+
+def lift_args(name, exefs, out, jobs, sites, plain_ranges=None, layout=None, entries=None):
+    """The lifter's arguments for module `name` (lift; lift_keys hashes the same list, so an argument added here is in both)."""
+    if not isinstance(plain_ranges, dict):
+        plain_ranges = {'main': plain_ranges} if plain_ranges else {}
+    _, nso, base, index, shards = next(m for m in MODULES if m[0] == name)
+    args = ['lift', os.path.join(exefs, nso), out, '--name', name, '--base', hex(base), '--shards', str(module_shards(name, shards)),
+            '--jobs', str(jobs), '--game', 'fefw', '--index', str(index)]
+    if name == 'main':
+        args += ['--sites', sites]
+    if plain_ranges.get(name):
+        args += ['--plain', plain_ranges[name]]
+        if layout:
+            args += ['--layout', layout]
+    if (entries or {}).get(name):
+        args += ['--entries', entries[name]]
+    return args
+
+
+def hashed_args(args):
+    """args with each input file named after a LIFT_INPUT_FLAGS flag replaced by the hash of its contents."""
+    return [sha256(a) if i and args[i - 1] in LIFT_INPUT_FLAGS and os.path.isfile(a) else a for i, a in enumerate(args)]
+
+
+def lift(runner, exefs, gen, jobs, sites, plain_ranges=None, layout=None, entries=None, kept=()):
     """One lifter process per module (the lifter itself runs `jobs` worker processes); main with the site list `sites`; each module
     with the ranges the mods patched in it (`plain_ranges`: {module name: path} from write_plain_ranges, or main's path alone), and
     with [mods] cross_file_jumps Eden's module layout (`layout`: path, write_emulator_file_layout) and the entries found in mod code (`entries`:
-    {module name: path}, write_mod_entries) when there are any."""
-    if not isinstance(plain_ranges, dict):
-        plain_ranges = {'main': plain_ranges} if plain_ranges else {}
+    {module name: path}, write_mod_entries) when there are any. The modules in `kept` (kept_objects) are left out."""
     for k, (name, nso, base, index, shards) in enumerate(MODULES):
+        if name in kept:
+            continue
         out = os.path.join(gen, name)
         marker = os.path.join(out, '.lifted')
-        args = ['lift', os.path.join(exefs, nso), out, '--name', name, '--base', hex(base), '--shards', str(module_shards(name, shards)),
-                '--jobs', str(jobs), '--game', 'fefw', '--index', str(index)]
-        if name == 'main':
-            args += ['--sites', sites]
-        if plain_ranges.get(name):
-            args += ['--plain', plain_ranges[name]]
-            if layout:
-                args += ['--layout', layout]
-        if (entries or {}).get(name):
-            args += ['--entries', entries[name]]
+        args = lift_args(name, exefs, out, jobs, sites, plain_ranges, layout, entries)
         # the marker holds what the module was lifted from: the arguments, with each input file's contents hashed (the Set up stamp
         # does not cover the files Set up itself writes, such as the mod entries of [mods] cross_file_jumps); any change lifts it again
-        key = json.dumps([sha256(a) if i and args[i - 1] in ('--sites', '--plain', '--layout', '--entries') and os.path.isfile(a) else a
-                          for i, a in enumerate(args)])
+        key = json.dumps(hashed_args(args))
         if os.path.isfile(marker):
             with open(marker, encoding='utf-8') as f:
                 if f.read() == key:
@@ -2218,7 +2432,19 @@ def lift(runner, exefs, gen, jobs, sites, plain_ranges=None, layout=None, entrie
             shutil.rmtree(out)
         os.makedirs(out)
         cmd = [sys.executable, '-I', os.path.abspath(__file__), '--lift-one', json.dumps(args)]
-        rc, tail = runner.run(cmd, cwd=RECOMP)
+        # the lifter's process pool has been seen to stop making progress at random on one PC (the same input lifts in seconds
+        # when started again, and the output does not depend on the run): a lift that prints nothing for LIFT_IDLE seconds
+        # is stopped and started again, LIFT_TRIES times in all
+        for attempt in range(LIFT_TRIES):
+            rc, tail = runner.run(cmd, cwd=RECOMP, idle=LIFT_IDLE)
+            if rc != STALLED:
+                break
+            progress('lift', k, len(MODULES), 'Translating %s stopped making progress: starting it again (%d of %d)'
+                     % (name, attempt + 2, LIFT_TRIES))
+            shutil.rmtree(out, ignore_errors=True)
+            os.makedirs(out, exist_ok=True)
+        if rc == STALLED:
+            raise Fail('Translating %s stopped making progress %d times. Close other programs and press Set up again.' % (name, LIFT_TRIES))
         if rc != 0:
             raise Fail('Translating %s failed (exit %d):\n%s' % (name, rc, tail))
         with open(marker, 'w', encoding='utf-8') as f:
@@ -2311,10 +2537,93 @@ def prune_objects(cache, objects):
                     pass
 
 
-def compile_all(runner, gen, cache, jobs, env, variant):
-    """Compile every unit that has no object in the cache yet -> {module: [object paths]} for link."""
+# A release that changes only the runtime or the files of the link step (tool_stamp: 'runtime', 'sdk') leaves the lifted code as it
+# was, and a mod's hook sites or patches change only the modules they are in (mostly main), yet Set up used to lift all six
+# modules again just to find their objects already in the cache (the generated sources are deleted after each build). So a finished
+# build records per module what its objects were made from in <objcache>/units.json (units-linux.json for
+# native Linux), and a later build neither lifts nor compiles
+# the modules whose inputs are the same; when that is all of them it goes straight to the link.
+UNITS_FORMAT = 2
+
+
+def lift_keys(exefs, sites, plain_ranges=None, layout=None, entries=None):
+    """{module: everything the lifter's output for it depends on, as one hash}: the lifter with its headers and game files (LIFTER),
+    this script (which writes the lifter's arguments and input files), the Python and capstone that run it, NXRECOMP_* settings in
+    the environment, main's build ID (the game config picks its lists by it for every module: Config.for_input), and the module's own
+    lifter arguments (lift_args) with its NSO as lifted (after the mods' patches) and every input file hashed. Output folders and
+    the job count do not change the output and are left out."""
+    try:
+        from importlib import metadata
+        capstone = metadata.version('capstone')
+    except Exception:                    # not installed or unreadable: the lifter fails on its own if it needs it
+        capstone = None
+    main_nso = os.path.join(exefs, 'main')
+    build_id = None
+    if os.path.isfile(main_nso):
+        with open(main_nso, 'rb') as f:
+            build_id = f.read(0x60)[0x40:].hex()
+    common = [UNITS_FORMAT, tree_hash(RECOMP, LIFTER), sha256(os.path.abspath(__file__)), list(sys.version_info[:3]), capstone,
+              sorted((k, v) for k, v in os.environ.items() if k.upper().startswith('NXRECOMP')), build_id]
+    keys = {}
+    for name, nso, _, _, _ in MODULES:
+        args = hashed_args(lift_args(name, exefs, '', 0, sites, plain_ranges, layout, entries))
+        nso_path = os.path.join(exefs, nso)
+        args[1] = sha256(nso_path) if os.path.isfile(nso_path) else None
+        keys[name] = hashlib.sha256(json.dumps(common + [args]).encode()).hexdigest()
+    return keys
+
+
+def units_name():
+    """The record of one target (the targets share <game>/build/objcache: their objects differ by key, so each keeps its own)."""
+    return 'units-linux.json' if TARGET == LINUX_TRIPLE else 'units.json'
+
+
+def kept_objects(cache, keys, shared):
+    """{module: [object paths]} for the modules the last finished build lifted from the same inputs (lift_keys) and compiled with
+    the same compiler, flags and headers (compile_inputs), and whose objects are all still intact. The others are lifted and compiled."""
+    rec = read_json(os.path.join(cache, units_name()))
+    if not isinstance(rec, dict) or rec.get('format') != UNITS_FORMAT or rec.get('shared') != shared or not isinstance(rec.get('modules'), dict):
+        return {}
+    objects = {}
+    for name, _, _, _, _ in MODULES:
+        d = os.path.join(cache, name)
+        m = rec['modules'].get(name)
+        if not isinstance(m, dict) or m.get('lift') != keys[name] or not os.path.isdir(d):
+            continue
+        names = m.get('objects')
+        if names and isinstance(names, list) and set(names) <= {os.path.basename(p) for p in cached_objects(d).values()}:
+            objects[name] = [os.path.join(d, n) for n in names]
+    return objects
+
+
+def modules_to_keep(build, cache, keys, shared):
+    """kept_objects, or nothing when this build is to lift everything: FEFW_BUILD_ALWAYS_LIFT, or no finished record of the target
+    (done_name(); the launcher's "Rebuild the game code" moves it aside). The record goes then too: the launcher puts the finished
+    record back when such a build is paused or fails, and the next one must not keep the modules the player wanted lifted again."""
+    always = os.environ.get('FEFW_BUILD_ALWAYS_LIFT', '').strip() not in ('', '0')
+    if not always and os.path.isfile(os.path.join(build, done_name())):
+        return kept_objects(cache, keys, shared)
+    try:
+        os.remove(os.path.join(cache, units_name()))
+    except OSError:                      # there is none, or an antivirus holds it: this build lifts everything all the same
+        pass
+    return {}
+
+
+def write_units(cache, keys, shared, objects):
+    """Record what the objects of a finished build were made from (kept_objects)."""
+    write_json(os.path.join(cache, units_name()), {'format': UNITS_FORMAT, 'shared': shared, 'modules': {
+        n: {'lift': keys[n], 'objects': sorted(os.path.basename(p) for p in ps)} for n, ps in objects.items()}})
+
+
+def compile_all(runner, gen, cache, jobs, env, variant, kept=None):
+    """Compile every unit that has no object in the cache yet -> {module: [object paths]} for link. The modules in `kept`
+    (kept_objects) were not lifted: their objects are taken as they are."""
+    kept = kept or {}
     units = []
     for name, _, _, _, shards in MODULES:
+        if name in kept:
+            continue
         d = os.path.join(gen, name)
         for f in sorted(os.listdir(d)):
             if f.endswith('.cpp'):
@@ -2323,11 +2632,13 @@ def compile_all(runner, gen, cache, jobs, env, variant):
     shared = compile_inputs(runner, env, variant)
     headers, cached = {}, {}
     for name, _, _, _, _ in MODULES:
+        if name in kept:
+            continue
         d = os.path.join(cache, name)
         os.makedirs(d, exist_ok=True)
         cached[name] = cached_objects(d)
         headers[name] = module_headers(os.path.join(gen, name))
-    objects = {name: [] for name, _, _, _, _ in MODULES}
+    objects = {name: list(kept.get(name, ())) for name, _, _, _, _ in MODULES}
     todo = []
     for name, src in units:
         unit = os.path.basename(src)[:-4]
@@ -2436,7 +2747,7 @@ def clear_high_entropy_va(exe):
         f.write(dc.to_bytes(2, 'little'))
 
 
-def link(runner, objects, obj, game, env, variant):
+def link(runner, objects, obj, game, env, variant, before_replace=None):
     """Link the lifted code's objects (compile_all) and the SDK; the archives and other objects go to obj."""
     exe = exe_name()
     linux = TARGET == LINUX_TRIPLE
@@ -2469,7 +2780,7 @@ def link(runner, objects, obj, game, env, variant):
         cmd = [ZIG, lang, '-target', TARGET, '-mcpu=' + CPU_VARIANTS[variant]['mcpu'], '-O2', '-g0', '-w', '-DZSTD_DISABLE_ASM',
                '-DZSTD_LEGACY_SUPPORT=0', '-I', zdir, '-I', os.path.join(RECOMP, 'include')] + pie
         if lang == 'c++':
-            cmd += ['-std=c++20', '-fno-exceptions', '-fno-rtti']
+            cmd += ['-std=c++20', '-fno-exceptions', '-fno-rtti', '-DFEFW_BUILD_' + MAIN_BUILD]   # fefw_hle_build.h: main's addresses
             if variant == 'compat' and TUNE['fast_fma'] and not TUNE['cpu']:
                 cmd += ['-DNX_FAST_FMA']   # fefw_hle.cpp's culling tests: fused multiply-adds as the lifted code of this build does them
         rc, tail = runner.run(cmd + ['-c', src, '-o', o], env=env)
@@ -2490,7 +2801,8 @@ def link(runner, objects, obj, game, env, variant):
     else:
         platform_sources = [os.path.join(SDK, 'fefw.rc')]
     cmd = ([ZIG, 'c++', '-target', TARGET, '-mcpu=x86_64+cx16', '-O1', '-fno-exceptions', '-fno-rtti', '-I', SDK,
-            '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs']] + (['-DFEFW_PGO_GEN'] if PGO['gen'] and not linux else []) + pie +
+            '-DFEFW_CPU_NEEDS=' + CPU_VARIANTS[variant]['needs'], '-DFEFW_BUILD_' + MAIN_BUILD] +
+           (['-DFEFW_PGO_GEN'] if PGO['gen'] and not linux else []) + pie +
            [os.path.join(SDK, 'fefw_stub.cpp')] + platform_sources +
            extra + libs + ([PGO['gen']] if PGO['gen'] else []) + [os.path.join(SDK, runtime_lib()), '-o', tmp])
     if linux:
@@ -2511,19 +2823,79 @@ def link(runner, objects, obj, game, env, variant):
             replace_retry(tmp_rt, dst_rt)
     else:
         clear_high_entropy_va(tmp)
+    if before_replace:
+        before_replace()               # the other version's finished build is set aside only now (shelve_other)
     dst = os.path.join(game, exe)
     replace_retry(tmp, dst)
     progress('link', 1, 1, '%s built' % exe)
     return dst
 
 
+def shelved():
+    """In <game>: with build/<done_name()>, the finished build of one version for the selected target. exefs/ and Crest.sites are
+    shared by the two targets; they move with the target's build that is set aside (the other target's build of that version is
+    then out of date, and Set up for it says so)."""
+    return [exe_name(), 'Crest.sites', 'exefs']
+
+
+def shelve_other(game, bid):
+    """A build for another version than the finished one, about to put its files in place (link, unshelve): the finished build's
+    Crest.exe, exefs/, Crest.sites and done.json move to build/versions/<its build ID>/ (replacing an older shelved
+    build of it), so this version overwrites none of them and switching back needs no new build (unshelve). It happens only then, so
+    a build that is cancelled or fails leaves the finished one playable. A file that cannot be moved (the game running, an antivirus
+    holding it) puts back what was moved and stops Set up. Nothing happens when there is no finished build or it is this version's."""
+    done_p = os.path.join(game, 'build', done_name())
+    done = read_json(done_p)
+    if not isinstance(done, dict) or not done.get('main_build_id') or done['main_build_id'][:40].lower() == bid[:40].lower():
+        return
+    _, shelf = build_paths(game, done['main_build_id'])
+    shutil.rmtree(shelf, ignore_errors=True)
+    os.makedirs(shelf)
+    moved = []
+    try:
+        for n in shelved() + [os.path.join('build', done_name())]:
+            src = os.path.join(game, n)
+            if os.path.exists(src):
+                replace_retry(src, os.path.join(shelf, os.path.basename(n)))
+                moved.append(n)
+    except OSError as err:
+        for n in reversed(moved):
+            os.replace(os.path.join(shelf, os.path.basename(n)), os.path.join(game, n))
+        raise Fail('Could not set aside the finished build of the other version (%s). Close the game and run Set up again.' % err)
+    e = hash_build(done['main_build_id'])
+    progress('link', 0, 1, 'Note: the build for %s is kept in %s' % (e['version'] if e else done['main_build_id'], shelf))
+
+
+def unshelve(game, shelf, stamp):
+    """The shelved build of this version back in place when it was built from the same dump with the same tools (stamp) and its
+    Crest.exe is the one it recorded; the finished build of the other version is shelved first. -> whether it was put back
+    (nothing else to build then)."""
+    done = read_json(os.path.join(shelf, done_name()))
+    exe = os.path.join(shelf, exe_name())
+    if not isinstance(done, dict) or any(done.get(k) != v for k, v in stamp.items()) or not os.path.isfile(exe):
+        return False
+    if sha256(exe) != done.get('exe_sha256'):
+        return False
+    shelve_other(game, stamp['main_build_id'])
+    if os.path.isdir(os.path.join(game, 'exefs')):       # left by a build that never finished: made from the dump again any time
+        shutil.rmtree(os.path.join(game, 'exefs'))
+    for n in shelved():
+        if os.path.exists(os.path.join(shelf, n)):
+            replace_retry(os.path.join(shelf, n), os.path.join(game, n))
+    replace_retry(os.path.join(shelf, done_name()), os.path.join(game, 'build', done_name()))
+    shutil.rmtree(shelf, ignore_errors=True)
+    return True
+
+
 def main():
     global TARGET
     ap = argparse.ArgumentParser()
     ap.add_argument('--exefs')
+    ap.add_argument('--base-exefs', help='the exefs of a dump of the base build, for a patch dump (the update\'s main and main.npdm only)')
     ap.add_argument('--game')
     ap.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
-    ap.add_argument('--keep', action='store_true', help='keep the generated sources and all build files')
+    ap.add_argument('--keep', action='store_true', help='keep the generated sources and all build files (of the modules this build lifts: all of them with '
+                    'FEFW_BUILD_ALWAYS_LIFT=1)')
     ap.add_argument('--check', action='store_true', help="only say whether the selected target's build record matches these tools")
     ap.add_argument('--cpu', default='auto', help='the build for the processor: fma, compat or auto (CPU_VARIANTS)')
     if LINUX:
@@ -2540,6 +2912,7 @@ def main():
     PGO['use'] = os.path.abspath(a.pgo_use) if a.pgo_use else None
     PGO['mcpu'] = a.mcpu
     if a.lift_one:                       # child process: one lifter run (keeps the lifter's own pool out of this process)
+        sys.stdout.reconfigure(line_buffering=True)   # each line reaches Runner.run's stall watch as it is printed (a pipe buffers)
         sys.path.insert(0, RECOMP)
         from nxrecomp.__main__ import main as nx_main
         return nx_main(json.loads(a.lift_one)) or 0
@@ -2548,7 +2921,8 @@ def main():
             ap.error('--check needs --game')
         variant, why = pick_variant(a.cpu)
         try:
-            current, reason = check(os.path.abspath(a.game), variant) if variant else (False, why)
+            want_bid = nso_build_id(os.path.join(a.exefs, 'main')) if a.exefs else None
+            current, reason = check(os.path.abspath(a.game), variant, want_bid) if variant else (False, why)
         except OSError as e:                 # a tool file that cannot be read: Set up then runs and names it
             current, reason = False, 'cannot read the build tools: %s' % e
         print(json.dumps({'current': current, 'reason': reason}), flush=True)
@@ -2584,7 +2958,10 @@ def main():
         if variant == 'compat':
             progress('verify', 0, 1, 'Building the compatible version of the game (for processors without FMA3)')
         load_tune(game)
-        want = verify(a.exefs)
+        want = verify(a.exefs, a.base_exefs)
+        select_build(want['main_build_id'])
+        a.exefs = gather_exefs(want, a.exefs, os.path.join(build, 'dump_exefs'))
+        cache_dir, shelf = build_paths(game, want['main_build_id'])
         # the NSOs are written, patched and lifted in build/exefs and move to <game>/exefs only once Crest.exe is linked: a
         # cancelled or failed build leaves the old Crest.exe with the main it was built from (upstream 5cf14f7)
         plain = os.path.join(build, 'exefs')
@@ -2638,10 +3015,13 @@ def main():
                 progress('verify', 0, 1, 'Note: %s' % n)
                 patch_notes.append(n)
         sites = write_sites(os.path.join(plain, 'main'), mod_sites, build)
-        stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],
+        stamp = {'format': FORMAT, 'main_build_id': want['main_build_id'], 'sha256': want['sha256'],   # sha256: every module, borrowed ones too
                  'tools': tool_stamp(variant, exefs_patch_stamp(stamp_patches, stamp_left, stamp_rules, bss_patches(game),
                                                                 cross_file_jumps_on(game)),
                                      mod_sites_stamp(mod_sites))}
+        if unshelve(game, shelf, stamp):
+            progress('finish', 1, 1, '%s for %s is ready: the earlier build with these tools was kept' % (exe_name(), want['version']))
+            return 0
         state_p = os.path.join(build, 'state.json')
         # lift/ and obj/ are shared, so the state must stay shared too: switching targets changes the stamp and drops the old work.
         # A different dump or tool stamp also drops the .lifted markers so the lifter does not skip changed inputs.
@@ -2656,16 +3036,30 @@ def main():
         env['ZIG_LOCAL_CACHE_DIR'] = os.path.join(build, 'zig-cache')
         gen, obj = os.path.join(build, 'lift'), os.path.join(build, 'obj')
         t = time.time()
-        lift(runner, plain, gen, a.jobs, sites, plain_ranges, layout_path, entry_paths)
-        times['lift'] = round(time.time() - t, 1)
-        t = time.time()
         # a profile-guided build's objects are not kept: the key does not cover the profile's contents
-        cache = os.path.join(obj if PGO['gen'] or PGO['use'] else build, 'objcache')
-        objects = compile_all(runner, gen, cache, a.jobs, env, variant)
-        times['compile'] = round(time.time() - t, 1)
+        pgo = bool(PGO['gen'] or PGO['use'])
+        cache = os.path.join(obj, 'objcache') if pgo else cache_dir
+        # a module with the same code as in the last finished build (lift_keys), compiled the same way: its objects are linked as they are
+        units_keys = lift_keys(plain, sites, plain_ranges, layout_path, entry_paths)
+        shared = compile_inputs(runner, env, variant)
+        kept = {} if pgo else modules_to_keep(build, cache, units_keys, shared)
+        if len(kept) == len(MODULES):
+            objects = kept
+            progress('lift', len(MODULES), len(MODULES), 'The game code is unchanged since the last build: nothing to translate or compile')
+            times['lift'] = times['compile'] = 0.0
+        else:
+            if kept:
+                print('Unchanged since the last build, not translated or compiled again: %s' % ', '.join(kept), flush=True)
+            lift(runner, plain, gen, a.jobs, sites, plain_ranges, layout_path, entry_paths, kept)
+            times['lift'] = round(time.time() - t, 1)
+            t = time.time()
+            objects = compile_all(runner, gen, cache, a.jobs, env, variant, kept)
+            times['compile'] = round(time.time() - t, 1)
         t = time.time()
-        exe = link(runner, objects, obj, game, env, variant)
+        exe = link(runner, objects, obj, game, env, variant, lambda: shelve_other(game, want['main_build_id']))
         prune_objects(cache, objects)
+        if not pgo:
+            write_units(cache, units_keys, shared, objects)
         # ExeFS and Crest.sites stay shared. Each target records its patch stamp, so changes to the patch set make the other build stale too.
         live = os.path.join(game, 'exefs')
         os.makedirs(live, exist_ok=True)
@@ -2677,7 +3071,7 @@ def main():
         times['link'] = round(time.time() - t, 1)
         if not a.keep:
             progress('finish', 0, 1, 'Removing the build files')
-            for d in ('lift', 'obj', 'zig-cache'):
+            for d in ('lift', 'obj', 'zig-cache', 'dump_exefs'):
                 shutil.rmtree(os.path.join(build, d), ignore_errors=True)
         done = dict(stamp, exe_sha256=sha256(exe), seconds=times, finished=time.strftime('%Y-%m-%d %H:%M:%S'))
         write_json(os.path.join(build, done_name()), done)

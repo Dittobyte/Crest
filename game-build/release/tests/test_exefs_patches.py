@@ -25,6 +25,19 @@ TEXT = (0x0000, 0x12F0)                  # memory offset, size: the padding afte
 RO = (0x2000, 0x100)
 DATA = (0x3000, 0x80)
 
+_BUILD = None
+
+
+def setUpModule():
+    """The tests' main is a build dump_hashes.json does not know: its mods are in <game>/mods (mods_dir)."""
+    global _BUILD
+    _BUILD = fb.MAIN_BUILD
+    fb.select_build(BID)
+
+
+def tearDownModule():
+    fb.select_build(_BUILD)
+
 
 def make_nso():
     """A plain NSO: header, then text, rodata and data back to back in the file, each filled with its own byte."""
@@ -1286,6 +1299,24 @@ class CrossFileJumps(unittest.TestCase):
         p = [('m', 'm/exefs/p.ips', [(0x10, b'\x01')])]
         self.assertEqual(fb.exefs_patch_stamp(p, {}, 'emulator'), fb.exefs_patch_stamp(p, {}, 'emulator', True, True))
         self.assertNotEqual(fb.exefs_patch_stamp(p, {}, 'emulator'), fb.exefs_patch_stamp(p, {}, 'emulator', True, False))
+
+
+class ModIniSwitches(unittest.TestCase):
+    """The exefs switch of mod.ini, on the cases the game (common.cpp read_mod_state) and the launcher (mods.rs read_state) are
+    tested against too: runtime/tests/data/mod_ini_switches.txt."""
+
+    def test_shared_cases(self):
+        with open(os.path.join(ROOT, 'runtime', 'tests', 'data', 'mod_ini_switches.txt'), encoding='utf-8') as f:
+            cases = [l.rstrip('\n').split('\t', 2) for l in f if l.strip() and not l.startswith('#')]
+        self.assertGreaterEqual(len(cases), 10)
+        d = tempfile.mkdtemp()
+        try:
+            for _romfs, exefs, line in cases:
+                with open(os.path.join(d, 'mod.ini'), 'w', encoding='utf-8') as f:
+                    f.write(line + '\n')
+                self.assertEqual(fb.mod_exefs_on(d), exefs == 'on', line)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == '__main__':

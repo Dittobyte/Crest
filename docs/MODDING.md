@@ -4,7 +4,10 @@ This guide is for people who make mods for Fire Emblem: Fortune's Weave and want
 data mods, code patches and code mods (DLLs): where they go, how the game loads them, what a code mod can do, and the limits.
 Players who only want to install mods need the [README](../README.md#mods).
 
-The game must be at update 131072 (main build ID `DB93B0125F4850601D61C3EDDE012F8EB2ECFE77`).
+Two versions of the game are supported: update **1.2.0** (main build ID `BDE67CF40E0FE77113188F3AA9D01DD545C6B536`) and update
+**131072** (main build ID `DB93B0125F4850601D61C3EDDE012F8EB2ECFE77`). See [Two game versions](#two-game-versions).
+
+Each version has its own mods folder: `mods` for 1.2.0, `mods-131072` for 131072 ([2](#2-mod-folders)).
 
 ## Contents
 1. [How Crest runs the game](#1-how-crest-runs-the-game)
@@ -29,7 +32,7 @@ What that means for mods:
   has to run again. The launcher tells them when.
 - **Data mods and DLL code mods need no rebuild.** They are read at each start.
 - **Guest memory is at the same addresses as on the console.** A game pointer can be used directly from a DLL. The modules sit
-  at fixed addresses:
+  at fixed addresses, the same on both game versions:
 
   | Module | Address |
   |---|---|
@@ -45,9 +48,30 @@ What that means for mods:
 Mods made for Eden and the other yuzu-family emulators, and for the fefw-recomp and EmblemWeave PC ports, are meant to work
 here unchanged. The DLL interface is shared with those two ports, so a code mod can target all three.
 
+### Two game versions
+
+The player's dump decides the version; with both, Set up asks which to build. What differs for mods:
+- **Main's code moved in 1.2.0.** Most functions are unchanged but sit at other addresses, and some of the game's objects grew.
+  An address, offset or byte check written for one version is wrong on the other.
+- **Each version has its own mods folder** ([2](#2-mod-folders)). Mods are never copied between them, so players install a mod
+  once for each version they play.
+- **Code patches and sites are matched by build ID.** One mod folder can carry a patch for each version side by side
+  (`DB93B012....ips` and `BDE67CF4....ips`, or two `.pchtxt` files with different `@nsobid-` lines, or two `.sites` files); the
+  one for the other version is skipped. A patch for only one version simply does nothing on the other.
+- **The other code files didn't change.** Update 1.2.0 brings a new `main` only; a dump of just the files 1.2.0 changed is used
+  with the player's 131072 `sdk`, `subsdk0`..`subsdk2` and `rtld`. Patches for those files carry their own build IDs, so the same
+  one applies on both versions.
+- **Data files:** 1.2.0 changed about 3,000 RomFS files. Data mods are laid over the version's own files, so a replacement file
+  made from 131072's copy can undo 1.2.0's changes to it. `romfs_ext/` patches and `edit_file` edits apply to the file as it is
+  on that version.
+- **DLLs** load on both versions. There is no build ID in `NxModApi`: check a few bytes at known addresses in `nxmod_init` (and
+  `nxmod_early` for file edits, [5.2](#52-start-up)) and pick that version's addresses, or decline.
+- **1.2.0's add-on content** isn't out yet and isn't supported yet.
+
 ## 2. Mod folders
 
-Mods go in the `mods` folder next to the launcher, in the layout emulators use:
+Mods go in the `mods` folder next to the launcher for update 1.2.0, or `mods-131072` for update 131072 (the launcher's
+**Open mods folder** opens the one for the version set up). They use the layout emulators use:
 
 ```
 mods/
@@ -58,6 +82,9 @@ mods/
     exefs/        code patches (.ips, .ips32, .pchtxt), hook sites (.sites), code mods (.dll)
     mod.ini       optional: which parts are on, and how its code patches are read
 ```
+
+Below, `mods/` means the folder for the version being played. Coming from Crest 0.1.x, whose `mods` folder held 131072's mods, the
+launcher moves that folder to `mods-131072` once (an existing `mods-131072` is left alone, and nothing is deleted).
 
 - Any folder up to four levels below `mods/` that holds `romfs/`, `romfslite/`, `romfs_ext/` or `exefs/` is a mod. So `mods/<name>/`,
   `mods/contents/<title id>/<name>/` and pack folders such as `mods/My Pack/<name>/` all work. A mod's own subfolders are not
@@ -124,8 +151,9 @@ When a change takes effect:
 Patches go in `exefs/`, as for an emulator.
 
 - **Patches are matched by build ID, as on Eden.** An `.ips` or `.ips32` file counts when its file name, up to the first dot,
-  is the build ID of one of the game's code files: `main` (`DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips`, optionally followed
-  by zeros up to 64 digits; `<id>.v2.ips` counts too), `sdk`, `subsdk0`..`subsdk2` or `rtld`. A `.pchtxt` counts when its last
+  is the build ID of one of the game's code files: `main` (`BDE67CF40E0FE77113188F3AA9D01DD545C6B536.ips` on 1.2.0,
+  `DB93B0125F4850601D61C3EDDE012F8EB2ECFE77.ips` on 131072, optionally followed by zeros up to 64 digits; `<id>.v2.ips` counts
+  too), `sdk`, `subsdk0`..`subsdk2` or `rtld`. A `.pchtxt` counts when its last
   `@nsobid-` line matches one of them. Patches for other game versions are skipped. Everything below applies to each file, with
   that file's own offsets; code caves and `.bss` values work in every file. Mods read with `patch_rules = recomp` (below) patch
   `main` only, as fefw-recomp and EmblemWeave do. Some `sdk` functions are replaced by Crest's own code (graphics,
@@ -193,7 +221,7 @@ the game's log note each case. Malformed lines (a title line in a block, odd-len
 written as Eden would.
 
 A mod is **left out whole**, with a note in Set up's output and the game's log, when one of its patches:
-- touches an instruction Crest hooks (any site in `recomp/games/fefw/main.sites`, or one another mod adds),
+- touches an instruction Crest hooks (any site in `recomp/games/fefw/builds/<build ID>/main.sites` for the game's build, or one another mod adds),
 - writes inside a code file but outside its code, read-only data, data or cave padding (for example into its zeroed memory),
 - writes cave padding another mod already wrote,
 - or can't be read or parsed.
@@ -260,7 +288,7 @@ Each mod gets its own copy of the `NxModApi` table, so `log` can name it.
 
 ### 5.3 Versions
 The table only grows. Check `api->version` against the version you need, and `api->size` before reading a later member. The
-current version is **6**.
+current version is **7**.
 
 For a mod that also runs on fefw-recomp and EmblemWeave, use versions 1 to 3 plus panels, and ask for anything newer by name
 with `get_interface` ([5.5](#55-named-interfaces)).
@@ -285,6 +313,7 @@ with `get_interface` ([5.5](#55-named-interfaces)).
 | 4 | `open_list(c, item, list)` | Opens a list screen in the game's own style from a game menu item's confirm handler: up to 3 tabs, a label, value and help line per row, callbacks for left/right/confirm/back. Your confirm callback answers 3 to close the list or 13 to keep it open and redraw; the menu item's own handler then answers the game 9 ("opened a screen") |
 | 5 | `add_panel(title, fn, user)`, `panel_visible()` | A settings panel in the Mods window (F8) and the in-game menu's Mods tab, drawn with `NxModUi` widgets: text, checkbox, sliders, button, separator, tree, tooltip |
 | 6 | `get_interface(api, name, version)` | Named interface tables ([5.5](#55-named-interfaces)) |
+| 7 | `notice(api, level, text)` | A short message on screen that goes away by itself (top right). Levels as `log`, plus 4 for success; 0 (error) shows 8 s and goes first, the others 3 to 6 s. Any thread. Up to 512 bytes and 4 lines; at most 8 waiting per mod. The same as EmblemWeave's and Trinity's version 7 |
 
 `open_list` and `add_panel` share one slot in the table. The runtime tells them apart by the first argument, so panels written for
 EmblemWeave work here too.
@@ -307,6 +336,14 @@ Crest answers:
 |---|---|---|
 | `nxp.nxmod` | 1 | The `NxModApi` table itself |
 | `crest.list` | 1 | `open_list` (the list screen), as `NxModListApi`. NULL on the other ports |
+| `nxp.host` | 1 | Which runtime this is (id `obelisk-chamber`, the one Trinity knows this line by; name `Crest`), its versions, what it offers, and the language the game runs in (`en-US`, `ja-JP`, ...) |
+| `nxp.notice` | 1 | The same on-screen messages as `notice`, for plugins built on Trinity |
+| `nxp.input` | 1 | Take the player's input for your own screen (`hold` / `release`; the game gets none meanwhile), and read the pad and keyboard |
+| `nxp.capture` | 1 | Save the next frame shown as a PNG; returns an id you can ask the status of. Offered from the first frame on, not in `nxmod_early` |
+| `nxp.render` | 1 | Set contrast, saturation, black level and gamma for the whole picture while your mod wants them; clearing gives the player's own settings back. Exposure, shadows and highlights are refused here |
+| `nxp.graphics` | 1 | Read the output size, SDR or HDR, the upscaler, whether frame generation is on, and recent frame times |
+
+The `nxp.*` tables' layouts are Trinity's (`include/nxp/nxp.h`); details in `runtime/docs/MOD_INTERFACES.md`.
 
 `nxp.ui`, `nxp.settings`, `nxp.files` and `nxp.frame` are names shared between the PC ports of this game. Crest does
 not answer them itself; Trinity, a plugin layer that runs on all of these ports, provides them on top of `nxp.nxmod`.
@@ -316,7 +353,7 @@ not answer them itself; Trinity, a plugin layer that runs on all of these ports,
 A **site** is an instruction in main where the compiled game calls into the runtime, so hooks can run there. You can only hook an
 address that is a site: a hook registered anywhere else never runs (the log warns, and the launcher shows it).
 
-Crest's own sites are in `recomp/games/fefw/main.sites`, with comments saying what each one is for. A mod that needs
+Crest's own sites are in `recomp/games/fefw/builds/<build ID>/main.sites` (one folder per supported build of main), with comments saying what each one is for. A mod that needs
 other places adds its own sites.
 
 ### 6.1 The three kinds
@@ -347,7 +384,8 @@ entryhook 0x7101234560      # (placeholder address)
 ```
 
 - Only `inline`, `midhook` and `entryhook`, in lower case. Other kinds are skipped with a warning.
-- The `@nsobid` line is required and takes a space, unlike the `@nsobid-` of a pchtxt. Files for another build are skipped.
+- The `@nsobid` line is required and takes a space, unlike the `@nsobid-` of a pchtxt. Files for another build are skipped, so a
+  mod for both versions ships one `.sites` file for each, with that version's addresses (the example above is for 131072).
 - Addresses are absolute guest addresses in main, in hex, on an instruction (a multiple of 4).
 - A file without `@nsobid`, or a line that isn't `<kind> <hex address>`, stops Set up with a message naming the file and line,
   even in a file for another game version. For this version, an address outside main's code stops Set up too.
@@ -428,10 +466,13 @@ directly rather than through `NxModApi`.
 
 ## 9. What mods can't do yet
 
-- **Graphics:** there is no render or post-processing interface. A mod can't read the depth buffer, add a pass or capture the
-  frame.
-- **Audio and input:** no interface. A mod polls the keyboard itself or hooks the game's own input code.
-- **Other modules:** sites and patches work only in main, not in `sdk` or `subsdk*`.
+- **Graphics:** a mod can set the picture controls (`nxp.render`) and save a frame (`nxp.capture`), but can't read the depth
+  buffer or add its own pass.
+- **Audio:** no interface. Input: `nxp.input` lends the player's input and reads pad and keyboard, but has no mouse movement.
+- **Other modules:** hook sites work only in main. Code patches work in `sdk`, `subsdk0`..`subsdk2` and `rtld` too
+  ([4](#4-code-patches-ips-and-pchtxt)), but new code files (`subsdk3`..`subsdk9`, as exlaunch plugins use) are not loaded.
+- **Cheats:** emulator cheat files (`cheats/` folders) are not read.
+- **Mods on the SD card:** mods go in `mods/`; `sdmc/atmosphere/contents` is not searched.
 - **Hot reload:** DLLs load once per start; sites and patches need Set up.
 - **Threads:** a mod may create its own threads, but may call game functions only on the thread and `Ctx` a hook or `on_frame`
   gives it.
@@ -444,7 +485,7 @@ These go in `Crest.ini`. The defaults suit almost every mod.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `[fs] mods` | `mods` | The mods folder for data mods and DLLs. Set up and the launcher always use the `mods` folder next to the launcher, so code patches and sites in a folder set here by hand are not applied |
+| `[fs] mods` | `mods` | The mods folder for data mods and DLLs. The launcher sets it to `mods` for update 1.2.0 and `mods-131072` for update 131072. Set up always uses that folder next to the launcher, so code patches and sites in a folder set here by hand are not applied |
 | `[fs] mod_priority` | `first` | Which data mod wins a clash: the one sorting first by name bytes, as on Eden. `last`: the one sorting last ignoring case |
 | `[fs] mod_name_case` | `ignore` | Being tested. `exact` matches file names exactly, as Eden does (a wrongly cased folder then becomes a separate folder the game never opens) |
 | `[fs] dll_mods` | `true` | Load code mods |
