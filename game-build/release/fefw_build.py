@@ -483,7 +483,9 @@ def check(game, variant, want_bid=None):
     if changed:
         return False, 'this release changes ' + ', '.join(changed)
     shaders = read_json(os.path.join(game, 'shader_cache', 'setup.json'))
-    if isinstance(shaders, dict) and shaders.get('translator_version') != SHADER_TRANSLATOR_VERSION:
+    # an unfinished stamp (translate_shaders marks the shaders {"complete": false} while it works) has no translator_version: the
+    # translation is only resumed, as when the stamp was deleted at that point before the per-version records, so the exe stays
+    if isinstance(shaders, dict) and 'translator_version' in shaders and shaders['translator_version'] != SHADER_TRANSLATOR_VERSION:
         return False, 'this release changes the shader translator (shaders are translated again)'
     return True, '%s matches this release' % exe
 
