@@ -9,15 +9,16 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `fefw_build_pipelines.h` (74) `Crest.exe --build-pipelines` (S1): the lines it prints and the status file it keeps, for the launcher (launcher/src-tauri/src/ pipelines.rs reads the file) and for a person at ...
 - `fefw_cpu.h` (118) The CPU features the game needs, checked before any game code runs (fefw_main.cpp check_cpu_or_exit, first thing).
 - `fefw_fma.c` (247) fma and fmaf for the compatible build of fefw.exe (processors without FMA3: tools/build/fefw_build.py, variant "compat").
-- `fefw_hle.cpp` (2049) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
-- `fefw_main.cpp` (895) Crest.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process.
+- `fefw_hle.cpp` (2050) Native routines that the lifted game code calls in place of a lifted guest function (GameConfig.inline_replace bodies;
+- `fefw_hle_build.h` (56) The addresses of main that fefw_hle.cpp uses, for each supported build of main (recomp/games/fefw/config.py BUILDS).
+- `fefw_main.cpp` (917) Crest.exe: Fire Emblem: Fortune's Weave (Switch 2, 04007EF01F8AE000, update 131072) as a native Windows process.
 - `fefw_pgo_posix.cpp` (19) Linked into the instrumented Linux player.
 - `fefw_rt_api.h` (36) The one call between fefw.exe (linked on the player's PC: the lifted game libraries + fefw_stub.cpp) and fefw_rt.dll (the runtime, shipped prebuilt with no game code).
 - `fefw_stub.cpp` (42) fefw.exe of the release package: built on the player's PC (tools/build/fefw_build.py, bundled Zig) from this file and the six libraries lifted out of their own dump.
 
 ## game-build/release
 
-- `fefw_build.py` (2698) First-run game build of the release package: turns the player's own dump into Crest.exe or Crest on their PC.
+- `fefw_build.py` (2712) First-run game build of the release package: turns the player's own dump into Crest.exe or Crest on their PC.
 - `object_cache_test.py` (84) Ported from fefw-recomp #208 (metrist38).
 
 ## game-build/release/tests
@@ -30,7 +31,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `build_fefw.ps1` (42) Configure + build Crest.exe into game-build\fefw\build\<config> (runtime sources are compiled in;
 - `build_fefw.sh` (25)
 - `make-release-linux.sh` (172)
-- `make-release.ps1` (257) Packs the player zip: no game code or data in it.
+- `make-release.ps1` (258) Packs the player zip: no game code or data in it.
 
 ## launcher
 
@@ -80,7 +81,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `prepare.rs` (454) `Crest-launcher.exe --prepare --game <dump folder or .nup> [--json] [--jobs N]`: Set up without a window, for a launcher that hosts Crest (the Dittobyte launcher, RecompLauncher...
 - `saves.rs` (584) Save backups: copies of the game's save folder in `save-backups/` of the run folder, made by the launcher before Play when something changed (the first Play, a new launcher vers...
 - `settings.rs` (489) Reads and edits the runtime's ini files in the run folder: Crest.ini (every key: runtime/docs/CONFIG.md) and controls.ini (the play-mode file the game writes on its first start).
-- `setup.rs` (1503) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
+- `setup.rs` (1513) First-run setup from a source checkout. The repository ships no game code: every step runs one of the repository's own scripts on the player's PC, against the player's own dump,...
 - `status.rs` (174) `Crest-launcher.exe --status --game <dump folder or .nup>`: whether the game in the folder is set up and current for this release, and where its files are, for a launcher that h...
 - `std_handles.rs` (53) The standard handles of the launcher's window-less modes (cli.rs).
 - `steam.rs` (574) Linux: adds the selected game to Steam (userdata/<account>/config/shortcuts.vdf) for Big Picture and the Steam Deck's Game Mode.
@@ -115,7 +116,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 - `__init__.py` (0)
 - `__main__.py` (92) python -m nxrecomp <command> ...   (see README.md) lift   <input> <outdir> [--game NAME] [--kind nso/nx_elf/static_elf] [--base 0x..] [--name N] [--jobs J] [--shards S] [--patch...
-- `config.py` (89) The per-game configuration seam. Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass under recomp/games/<name>/config.py (and is sele...
+- `config.py` (97) The per-game configuration seam. Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass under recomp/games/<name>/config.py (and is sele...
 - `eh.py` (455) Unwind data of a module: .eh_frame CIEs and FDEs, the CFA programs run to rows, and the C++ LSDA (call sites, landing pads, action and type tables).
 - `ehtables.py` (73) Emit the NxEh unwind tables (nxrecomp/ctx.h) of a module: CFI rows and saved-register lists of every FDE, plus the C++ LSDA call sites, action records and type tables.
 - `funcs.py` (185) The list of every function of a loaded module (a Switch NSO, or a static AArch64 ELF), with start and end offsets, the evidence for each boundary, and the names the module's own...
@@ -167,7 +168,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `fault_guard.h` (26) After Recompia (Dittobyte/Recompia, runtime/include/nxrt/fault_guard.h at cc422cb3): the shared guarded call by featureJosh (Recompia ea1e04ee, "Runtime: one guarded call for Wi...
 - `frame_limiter.h` (102) Frame limiter for the low-latency design: begin_frame() waits for the frame's scheduled start BEFORE the caller samples input, so input is read as late as possible and the displ...
 - `ftrace.h` (47) Frame trace: a tiny zone recorder for frame-time work.
-- `game.h` (93) The game boundary (docs/GAME_BOUNDARY.md): everything one title supplies to the game-independent base.
+- `game.h` (103) The game boundary (docs/GAME_BOUNDARY.md): everything one title supplies to the game-independent base.
 - `gauge.h` (160) Gauges for long-session monitoring (S34).
 - `gfx.h` (456) Vulkan 1.3 device layer of the graphics shell (S4b).
 - `gfx_tuning.h` (26) Display tuning that the NVN back end reads on the render thread (S10): texture filtering overrides.
