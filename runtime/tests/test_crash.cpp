@@ -421,6 +421,7 @@ NXTEST_CHILD(crash_trap_vcall) {
     return 3;
 }
 
+#if defined(_WIN32)
 // The exception code the heap raises when it finds itself damaged; the handler's heap-corruption path writes no minidump.
 NXTEST_CHILD(crash_heap) {
     nxrt::CrashOptions o;
@@ -430,6 +431,7 @@ NXTEST_CHILD(crash_heap) {
     RaiseException(0xC0000374u, 0, 0, nullptr);
     return 3;
 }
+#endif
 
 NXTEST_CHILD(crash_stackoverflow) {
     nxrt::CrashOptions o;
@@ -530,7 +532,8 @@ NXTEST(guest_heap_fault_reports_protection_and_owner) {
     mem::shutdown();
 }
 
-// [diag] minidump = small: the child's report gets a minidump beside it (<report without extension>.dmp); off (the default) writes none.
+#if defined(_WIN32)
+// [diag] minidump = small (Windows only: native Linux writes none): the child's report gets a minidump beside it (<report without extension>.dmp); off (the default) writes none.
 namespace {
 std::string dump_path_of(const std::string& report) { return nxrt::minidump_base(report, "_crash") + ".dmp"; }
 
@@ -592,3 +595,4 @@ NXTEST(child_crash_writes_no_minidump_by_default) {
     remove_temp(report);
     remove_temp(log);
 }
+#endif

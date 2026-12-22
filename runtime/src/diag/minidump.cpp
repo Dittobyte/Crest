@@ -7,9 +7,11 @@
 #include "nxrt/diag.h"
 
 #include <windows.h>
+#if defined(_WIN32)
 // dbghelp.h after windows.h; the library is already linked for the symboliser (symbols.cpp)
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
+#endif
 
 #include <atomic>
 #include <cctype>
@@ -33,6 +35,7 @@ bool g_on = false;
 // purpose: the crashing thread may hold it, and the dump suspends every other thread while it runs.
 std::atomic<bool> g_busy{false};
 
+#if defined(_WIN32)
 struct Job {
     const char* base;
     EXCEPTION_POINTERS* ep;
@@ -82,9 +85,17 @@ DWORD WINAPI write_job(LPVOID arg) {
     return 0;
 }
 
+#endif
+
 void read_mode() {
     std::string v = config_get_str("diag", "minidump", "off");
     for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+#if !defined(_WIN32)
+    // Native Linux: minidumps are a Windows format (dbghelp); the switch is read only to say so. The text reports are unchanged.
+    if (!(v.empty() || v == "off" || v == "0" || v == "false"))
+        NXLOG_W("crash", "[diag] minidump = %s: Windows only, no minidumps on native Linux", v.c_str());
+    return;
+#endif
     if (v == "small") {
         g_on = true;
         NXLOG_I("crash", "[diag] minidump = small: on; each crash and freeze also writes a minidump beside its report (<report>.dmp, the "
@@ -117,6 +128,10 @@ std::string minidump_base(const std::string& report_path, const char* exe_suffix
 
 bool minidump_write(const char* base, void* exception_pointers, unsigned long tid, const char* log_tag) {
     if (!base || !*base || !minidump_enabled()) return false;
+#if !defined(_WIN32)
+    (void)exception_pointers; (void)tid; (void)log_tag;
+    return false;
+#else
     bool expected = false;
     if (!g_busy.compare_exchange_strong(expected, true)) {
         NXLOG_E(log_tag ? log_tag : "crash", "minidump: skipped (%s.dmp): another dump is being written or did not finish", base);
@@ -143,6 +158,7 @@ bool minidump_write(const char* base, void* exception_pointers, unsigned long ti
     log_flush();
     if (done) g_busy = false;   // a writer still running keeps the flag: no second dump on top of it
     return done && job.ok;
+#endif
 }
 
 }  // namespace nxrt
