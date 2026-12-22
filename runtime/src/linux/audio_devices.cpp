@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "audio_sdl3.h"
 #include "nxrt/log.h"
@@ -85,7 +86,15 @@ std::vector<OutputDevice> list_output_devices() {
     for (const Device& d : playback_devices()) {
         // SDL exposes the current default's name, not its physical id. If names collide, mark the first match.
         const bool is_default = !marked_default && !default_name.empty() && d.name == default_name;
-        out.push_back({std::to_wstring(d.id), d.name.empty() ? "Audio device" : d.name, is_default});
+        // id_utf8 is what the menus store in [audio] device: the name, since SDL3's numeric ids only hold for this run (the name
+        // is matched again at the next start, as the menus of older versions stored it).
+        const std::string name = d.name.empty() ? "Audio device" : d.name;
+        OutputDevice o;
+        o.id = std::to_wstring(d.id);
+        o.id_utf8 = name;
+        o.name = name;
+        o.is_default = is_default;
+        out.push_back(std::move(o));
         marked_default |= is_default;
     }
     return out;

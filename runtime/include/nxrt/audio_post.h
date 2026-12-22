@@ -3,9 +3,9 @@
 // crossfeed, left/right balance, speaker levels and the speaker test. Every option is off by default, and with all of them off the
 // output is not touched (post_active() is false and the sinks skip the call), so the game's mix stays exact.
 //
-// The XAudio2 sink calls apply_post_s16 on its 16-bit frames (before Mono Audio); the spatial sink calls apply_post on its float objects
-// (the game's channels and the positional bus together). Settings come from [audio] keys (docs/config/audio.md) and change live:
-// post_reload() reads them again (Recomp Options calls it after each change).
+// The XAudio2 sink calls apply_post_s16 on its 16-bit frames (after Mono Audio; on Linux the SDL3 sink does the same, after its boost);
+// the spatial sink calls apply_post on its float objects (the game's channels and the positional bus together). Settings come from
+// [audio] keys (docs/config/audio.md) and change live: post_reload() reads them again (Recomp Options calls it after each change).
 #pragma once
 #include <cstdint>
 #include <string>

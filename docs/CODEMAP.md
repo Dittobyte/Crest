@@ -535,8 +535,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/linux
 
-- `audio_devices.cpp` (104)
-- `audio_sdl3.h` (23)
+- `audio_devices.cpp` (113)
+- `audio_sdl3.h` (25)
 - `movie_mf.cpp` (11)
 - `unmapped.cpp` (19)
 
@@ -644,8 +644,8 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_gap_fade.h` (76) Fades over gaps in the output ([audio] gap_fades, off by default;
 - `audio_out.cpp` (745) audout:u and audin:u (S3c): the output and capture devices an application opens for PCM streams.
 - `audio_paced.cpp` (129) The paced sink: a simulated output device.
-- `audio_post.cpp` (284) Player output processing on the final mix: night mode, headphone crossfeed, balance, speaker levels and the speaker test (see include/nxrt/audio_post.h).
-- `audio_sdl3.cpp` (243) After Recompia (Dittobyte/Recompia, runtime/src/services/audio_sdl3.cpp at cc422cb3).
+- `audio_post.cpp` (285) Player output processing on the final mix: night mode, headphone crossfeed, balance, speaker levels and the speaker test (see include/nxrt/audio_post.h).
+- `audio_sdl3.cpp` (249) After Recompia (Dittobyte/Recompia, runtime/src/services/audio_sdl3.cpp at cc422cb3).
 - `audio_sink.cpp` (332) The active host audio sink (include/nxrt/audio_sink.h): a NullSink until replaced.
 - `audio_spatial.cpp` (583) Spatial audio sink ([audio] spatial = true, off by default): plays the game's mix through the Windows spatial audio API (ISpatialAudioClient), so the spatial sound format the pl...
 - `audio_ui.cpp` (100) Short runtime sounds mixed into the game's own audio output (include/nxrt/audio_sink.h).

@@ -3,6 +3,7 @@
 
 #include <SDL3/SDL_audio.h>
 
+#include "nxrt/audio_post.h"
 #include "nxrt/audio_sink.h"
 
 namespace nxrt::audio {
@@ -18,6 +19,7 @@ struct Sdl3Volume {
     BoostLimiter limiter;
     std::vector<int16_t> scratch;
     float stream_gain = -1.0f;
+    PostState post;   // [audio] night_mode, crossfeed, balance, levels (audio_post.h)
 };
 
 }  // namespace nxrt::audio
