@@ -1528,7 +1528,10 @@ mod tests {
         let run = root.join("separate run");
         let p = Paths {
             exefs: root.join("dump/exefs"),
+            base_exefs: None,
             romfs: root.join("dump/romfs"),
+            romfs_patch: None,
+            build: String::new(),
             repo: root,
             dlc: None,
             game_dir: run.clone(),
