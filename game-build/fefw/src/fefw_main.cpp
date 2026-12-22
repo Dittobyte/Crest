@@ -106,6 +106,22 @@ GameModule kModules[6] = {{"rtld"}, {"main"}, {"subsdk0"}, {"subsdk1"}, {"subsdk
 std::unique_ptr<nxrt::gfx::Device> g_gfx_device;
 std::unique_ptr<nxrt::gfx::Renderer> g_gfx_renderer;
 
+// Replaces an environment variable for the rest of the process (diag/config.cpp reads the environment before the ini).
+void set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+// The game executable's file name, for messages.
+#if defined(_WIN32)
+constexpr const char kExeName[] = "Crest.exe";
+#else
+constexpr const char kExeName[] = "Crest";
+#endif
+
 #if !defined(_WIN32)
 void show_error(const char* title, const char* message) {
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message, nullptr)) {
@@ -720,7 +736,7 @@ void version_saves(const MainBuild& b) {
     }
     const std::string mine = base + b.save_suffix;
     // the environment wins over the ini (diag/config.cpp lookup): with NXRT_FS_SAVE_DIR set, that is what has to change
-    if (const char* e = std::getenv("NXRT_FS_SAVE_DIR"); e && *e) _putenv_s("NXRT_FS_SAVE_DIR", mine.c_str());
+    if (const char* e = std::getenv("NXRT_FS_SAVE_DIR"); e && *e) set_env("NXRT_FS_SAVE_DIR", mine.c_str());
     else nxrt::config_set("fs", "save_dir", mine.c_str());
     std::error_code ec;
     const auto has_files = [&](const std::string& d) {
@@ -836,9 +852,9 @@ int fefw_run(int argc, char** argv) {
     // Crest.exe's game code is one build's: another main would run that build's code with the other's addresses and data
     if (!g_lifted_build.empty() && !main_bid.empty() && main_bid.compare(0, 40, g_lifted_build) != 0) {
         const MainBuild* lb = main_build_of(g_lifted_build);
-        const std::string msg = std::string("Crest.exe was built from the game code of update ") + (lb ? lb->version : g_lifted_build.c_str()) +
+        const std::string msg = std::string(kExeName) + " was built from the game code of update " + (lb ? lb->version : g_lifted_build.c_str()) +
                                 ", but the game files it is pointed at are update " + (mb ? mb->version : "(unknown)") + " (main build ID " +
-                                main_bid + ").\n\nRun Set up again in the launcher: it builds Crest.exe for the game files you picked.";
+                                main_bid + ").\n\nRun Set up again in the launcher: it builds " + kExeName + " for the game files you picked.";
         die("%s", msg.c_str());
     }
     // the complete RomFS (base and update merged): 252,686 files in update 131072. Dumps well short of it crash at boot (#64: 157,847 is
@@ -849,7 +865,7 @@ int fefw_run(int argc, char** argv) {
     if ((!mb || !mb->romfs_patch) && !nxrt::services::romfs_patch_dir().empty()) {
         NXLOG_W("boot", "[fs] romfs_patch = %s is not used: main is update %s, which has no update RomFS", nxrt::services::romfs_patch_dir().c_str(),
                 mb ? mb->version : "(unknown)");
-        if (const char* e = std::getenv("NXRT_FS_ROMFS_PATCH"); e && *e) _putenv_s("NXRT_FS_ROMFS_PATCH", "");
+        if (const char* e = std::getenv("NXRT_FS_ROMFS_PATCH"); e && *e) set_env("NXRT_FS_ROMFS_PATCH", "");
         nxrt::config_set("fs", "romfs_patch", "");
     }
     log_dlc(mb);
