@@ -343,7 +343,14 @@ Crest builds on the projects below. Thank you.
   their own hook sites), **Abubakar-ux** (the frame rate counter with frame generation), and everyone who filed issues and helped test.
 
 **Techniques from other ports and mods** (the idea and its findings; our own code, written here)
-- **[EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave)** (XiØN): prompt fonts read through the RomFS, and the `.pchtxt` rules.
+- **[EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave)** (XiØN): prompt fonts read through the RomFS, the `.pchtxt` rules, and
+  mod API version 7's on-screen notices and the shared `nxp.host`, `nxp.notice`, `nxp.input`, `nxp.capture`, `nxp.render` and
+  `nxp.graphics` interfaces (EmblemWeave 2edf96c, GPL-3.0-or-later).
+- The continued **[fefw-recomp](https://github.com/metrist38/fefw-recomp)** (metrist38): the launcher's mod manager, browser and
+  installer, `-mcx16` for the whole runtime, and the idea of an output size that follows a small screen.
+- **Eden** and **Eglantine** (GPL-3.0-or-later): how mods are loaded, read and matched (behaviour only, no code taken).
+  **sigmabeta** (Eder Bastos): the FSR 4 device features on RDNA 4 and the residency feedback barrier. **Ryujinx** TextureScaling:
+  the idea behind host-side dynamic resolution (`[nvn] dynres_host`).
 - **Mi-Kel** ([EmblemWeave #71](https://github.com/XiONDiGiTaL/EmblemWeave/pull/71)): the code mods' panels (the Mods window on
   F8 and the menu's Mods tab, `add_panel`, `panel_visible`, the `NxModUi` widgets). Ported from that pull request (GPL-3.0, as here)
   with the same interface, so a mod's panel works in both runtimes.
@@ -373,6 +380,8 @@ Crest builds on the projects below. Thank you.
 - [Recompia](https://github.com/Dittobyte/Recompia) (GPL-3.0-or-later): the POSIX shim behind the native Linux build (`runtime/src/os`,
   taken at `cc422cb3`; by mishap, featureJosh, Copexit, mikeydoom, BrendoAlmeida, drako, Exonot, Pedro and Piktrip), the SDL3 audio
   sink and the crash reporter's Linux side it was modelled on, its copy of miniz (MIT), and the Linux port the plan follows.
+- [Trinity](https://github.com/XiONDiGiTaL/Trinity) (XiØN, MIT): the launcher's Trinity page and the bundled Trinity Core, the shared
+  plugin layer for EmblemWeave, fefw-recomp and Obelisk Chamber (`launcher/src/trinity/`, `plugins/TrinityCore/`).
 - [nup](https://github.com/a55uka/nup) by a55uka: the `.nup` package format the launcher can read.
 - [zbic](https://github.com/kinnay/zbic) by Yannik Marchand (GPLv2; installed by pip at setup, not included here): ZBIC decompression.
 - [Recomp Achievements](https://github.com/elripalda/RecompAchievements) by Ripalda (its own licence, which lets open-source games use it
