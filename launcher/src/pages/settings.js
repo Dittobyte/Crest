@@ -23,18 +23,20 @@ const VENDOR_NAMES = { nvidia: 'NVIDIA', amd: 'AMD', intel: 'Intel' };
 
 const aoOn = (x) => !['0', 'false', 'off', 'no'].includes(String(x).trim().toLowerCase());
 const sameNum = (a, b) => Number(a) === Number(b);
+const sameRatio = (a, b) => String(a).trim().toLowerCase() === b || sameNum(a, b);   // a number, or the word handheld
 /** The preset the Picture fields hold now ('' = Custom). */
 const presetOf = (m) => {
-  const hit = PRESETS.find(([, , v]) => sameNum(m.render_ratio, v.render_ratio) && sameNum(m.shadow_size, v.shadow_size)
+  const hit = PRESETS.find(([, , v]) => sameRatio(m.render_ratio, v.render_ratio) && sameNum(m.shadow_size, v.shadow_size)
     && String(m.quality).trim().toLowerCase() === v.quality
     && DETAIL_KEYS.every((k) => String(m[k]).trim().toLowerCase() === v[k]) && aoOn(m.ambient_occlusion) === (v.ambient_occlusion === '1'));
   return hit ? hit[0] : '';
 };
 
-/** An [fefw] output value as a size (console: the docked 1440p; window: unknown until the game starts). */
+/** An [fefw] output value as a size (screen: this monitor; console: the docked 1440p; window: unknown until the game starts). */
 function outputSize(v) {
   const o = String(v).trim().toLowerCase();
   const named = { console: [2560, 1440], '720p': [1280, 720], '1080p': [1920, 1080], '1440p': [2560, 1440], '2160p': [3840, 2160], '4k': [3840, 2160] };
+  if (o === 'screen') return monitorSize();
   if (named[o]) return named[o];
   const m = /^(\d+)\s*x\s*(\d+)$/.exec(o);
   return m ? [parseInt(m[1], 10), parseInt(m[2], 10)] : null;
@@ -151,7 +153,7 @@ export async function render(el, ctx) {
       if (f.id === 'output' && monitor) {
         const v = `${monitor[0]}x${monitor[1]}`;
         const label = t('settings.output.monitor', { size: `${monitor[0]} x ${monitor[1]}`, shape: shapeOf(monitor[0], monitor[1]) });
-        const same = opts.find(([o]) => o !== '--' && String(outputSize(o)) === String(monitor) && o !== 'console');
+        const same = opts.find(([o]) => o !== '--' && String(outputSize(o)) === String(monitor) && o !== 'console' && o !== 'screen');
         if (same) mark[same[0]] = t('settings.output.thisMonitor');
         else opts = [...opts, [v, label]];
       }
@@ -200,6 +202,7 @@ export async function render(el, ctx) {
     output: () => {
       const v = String(model.output).trim().toLowerCase();
       if (v === 'window') return { text: t('settings.note.window') };
+      if (v === 'screen' && !model.ultrawide) return null; // fitted to 16:9 then, not stretched
       const size = outputSize(v);
       if (!size) return null;
       const [w, h] = size;
@@ -216,7 +219,7 @@ export async function render(el, ctx) {
     },
     ultrawide: () => {
       const size = outputSize(model.output);
-      if (model.ultrawide || !size || !isWide(size[0], size[1])) return null;
+      if (model.ultrawide || String(model.output).trim().toLowerCase() === 'screen' || !size || !isWide(size[0], size[1])) return null;
       return { text: t('settings.note.wideOff', { shape: shapeOf(size[0], size[1]) }), warn: true };
     },
   };

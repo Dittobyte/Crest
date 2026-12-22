@@ -8,6 +8,7 @@ mod cpu;
 mod diag;
 mod diskspace;
 mod dump;
+mod handheld;
 mod host;
 mod host_settings;
 mod ini;

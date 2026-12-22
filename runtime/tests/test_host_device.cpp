@@ -26,5 +26,18 @@ NXTEST(rog_ally_by_product_or_family) {   // from fefw-recomp #325 (metrist38), 
 NXTEST(desktops_and_laptops_are_not_handhelds) {
     CHECK(!nxrt::host_board_is_handheld("ms-7e12", "to be filled by o.e.m."));
     CHECK(!nxrt::host_board_is_handheld("82wq", "legion pro 7 16irx8h"));   // a Legion laptop is not a Legion Go
+}
+
+NXTEST(legion_go_by_version) {   // the Legion Go names its model in the version (Obelisk #436)
+    CHECK(nxrt::host_board_is_handheld("83e1", "", "legion go 8apu1"));
+    CHECK(nxrt::host_board_is_handheld("83n0", "legion go 8asp2"));   // Legion Go 2
+    CHECK(!nxrt::host_board_is_handheld("82wq", "legion pro 7 16irx8h", "legion pro 7 16irx8h"));
+}
+
+NXTEST(rog_xbox_ally_and_msi_claw_by_product) {   // Obelisk #436
+    CHECK(nxrt::host_board_is_handheld("rog xbox ally x rc73xa_rc73xa", ""));
+    CHECK(nxrt::host_board_is_handheld("claw 8 ai+ a2vm", ""));
+    CHECK(nxrt::host_board_is_handheld("claw a8 bz2em", ""));
+    CHECK(!nxrt::host_board_is_handheld("vector gp68hx 13vh", "vector", "rev:1.0"));
     CHECK(!nxrt::host_board_is_handheld("", ""));
 }
