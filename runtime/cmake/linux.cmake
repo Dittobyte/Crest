@@ -19,6 +19,9 @@ set(NXRT_LINUX_EXCLUDES
     # Windows-only by design
     "src/os/sync.cpp"                       # unused guest-address sync table (plan 2.3); Windows keeps it
     "tests/test_sync.cpp"                   # its test group
+    "src/core/entry_patch.cpp"              # Windows-only PE mod swap (Obelisk #422)
+    "src/core/mod_swap.cpp"                 # Windows-only PE mod swap (Obelisk #422)
+    "tests/test_mod_swap.cpp"               # its test group
     "src/media/movie_mf.cpp"                # Media Foundation; the AV1 path (movie_vdec) plays the movies
     "tests/test_movie_mf.cpp"
     "src/services/audio_xaudio2.cpp"        # XAudio2 sink; Linux: the SDL3 sink (L7)

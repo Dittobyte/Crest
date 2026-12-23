@@ -184,7 +184,7 @@ pub fn last_run(game_dir: &Path) -> Option<LastRun> {
             };
     }
     // Crest.exe, or the native Crest on Linux
-    run.rebuilt = ["Crest.exe", "Crest"].iter().filter_map(|n| mtime(&game_dir.join(n))).any(|m| m > written);
+    run.rebuilt = ["Crest.exe", "Crest"].iter().filter_map(|n| crate::setup::built_at(game_dir, &game_dir.join(n))).any(|m| m > written);
     Some(run)
 }
 
@@ -1033,6 +1033,14 @@ mod tests {
         fs::write(g.join(STATUS_FILE), status(1)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1100));
         fs::write(g.join("Crest.exe"), b"MZ").unwrap();
+        assert!(last_run(&g).unwrap().rebuilt);
+        // and once more without a new exe (a mod swap)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(g.join(STATUS_FILE), status(1)).unwrap();
+        assert!(!last_run(&g).unwrap().rebuilt);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::create_dir_all(g.join("build")).unwrap();
+        fs::write(g.join("build/done.json"), b"{}").unwrap();
         assert!(last_run(&g).unwrap().rebuilt);
         let _ = fs::remove_dir_all(&g);
     }
