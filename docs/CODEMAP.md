@@ -200,7 +200,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `log.h` (63) Leveled logging to a file (and optionally stderr).
 - `lowlat.h` (108) Low-latency modes (S14): NVIDIA Reflex through VK_NV_low_latency2 and AMD Anti-Lag 2 through VK_AMD_anti_lag.
 - `memguard.h` (43) Memory guard: a background thread polls the process's private commit (PrivateUsage);
-- `memory.h` (133) Guest address space on the host. Guest pointers are host pointers (identity map): the loader reserves each module's image at the address it was lifted for;
+- `memory.h` (140) Guest address space on the host. Guest pointers are host pointers (identity map): the loader reserves each module's image at the address it was lifted for;
 - `menu_i18n.h` (15) Runtime menu translation (F1 overlay). Load a key = value table once and translate strings through nxrt::gfx::tr().
 - `mod_api.h` (295) Code mods as DLLs: the interface between the runtime and a mod (services/mods_dll.cpp loads them).
 - `mod_interfaces.h` (77) Named interface tables for code mods (NxModApi version 6, nxrt/mod_api.h).
@@ -240,6 +240,13 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `vblank_lock.h` (79) [latency] vblank_lock: the frame limiter paced to the display's measured refresh, at a fixed phase against its vblank.
 - `video_codec.h` (47) Host implementation of the Switch 2 SDK's hardware video decoders (nn::codec Vp9Decoder / Vp8Decoder, the decoder image pools) and of the sync objects their output is fenced wit...
 - `write_watch.h` (152) Page write tracking of guest memory (S38).
+
+## runtime/include/nxrt/os
+
+- `file.h` (44) nxrt::os files: handle-based I/O with UTF-8 paths and explicit offsets (ReadFile/WriteFile with OVERLAPPED offsets / pread, pwrite), so concurrent readers need no seek lock.
+- `proc.h` (17) nxrt::os processes: this process's id, whether another one still runs, and a lock shared between processes.
+- `thread.h` (10) nxrt::os threads: so far only the calling thread's system id.
+- `time.h` (12) nxrt::os time: a monotonic tick counter (QueryPerformanceCounter / clock_gettime(CLOCK_MONOTONIC) in ns) and a plain sleep.
 
 ## runtime/src
 
@@ -425,7 +432,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_cmdlist_pool.h` (23) Reused record storage of command lists (`[nvn] cmdlist_reuse`, off by default).
 - `nvn_cmdq.cpp` (810) Deferred Vulkan command recording on a worker thread: [nvn] replay_threads (nvn_cmdq.h).
 - `nvn_cmdq.h` (47)
-- `nvn_core.h` (368) Host objects of the NVN back end (S4d). Design (see docs/S4d.md): * The game allocates every NVN object.
+- `nvn_core.h` (369) Host objects of the NVN back end (S4d). Design (see docs/S4d.md): * The game allocates every NVN object.
 - `nvn_decoded.h` (204) The "plain data" NVN objects: builders, state objects, samplers and texture views.
 - `nvn_enums.cpp` (399) NVN enum values -> Vulkan enum values (S4d).
 - `nvn_enums.h` (54) NVN enum values -> Vulkan enum values (S4d).
@@ -435,10 +442,10 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_framegen.h` (35) The HUD-less colour of frame generation (FSR 3 and DLSS-G;
 - `nvn_framegen_select.h` (123) The rule that picks the HUD-less capture target of frame generation (nvn_framegen.cpp): what makes a colour target a candidate, and which of the frame's candidates the capture k...
 - `nvn_gpl.cpp` (1402) Pipelines linked from separately compiled parts (S24, VK_EXT_graphics_pipeline_library).
-- `nvn_gpu.cpp` (2131) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
+- `nvn_gpu.cpp` (2137) The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory), the timeline semaphore, deferred destruction, barrier...
 - `nvn_gpu.h` (74) The boundary between the NVN entry points (host side, api_*.cpp) and the GPU back end (render thread, nvn_gpu*.cpp, nvn_replay.cpp).
-- `nvn_gpu_internal.h` (481) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
-- `nvn_gpu_pool.cpp` (2502) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
+- `nvn_gpu_internal.h` (485) Internal interfaces of the Vulkan side of the NVN back end (render thread only).
+- `nvn_gpu_pool.cpp` (2588) Memory pools as Vulkan memory. A pool's storage is the game's own memory (a view of the runtime's pagefile-backed heap);
 - `nvn_gpu_stub.cpp` (46) GPU boundary without a GPU: for unit tests of the api files (scripts\nvn_unit.ps1 links this file instead of the real back end).
 - `nvn_gpu_texture.cpp` (5135) Texture images of the NVN back end (render thread only).
 - `nvn_impl.h` (34) Registration of the NVN implementations (S4d).
@@ -446,7 +453,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `nvn_mask_clear.cpp` (284) Masked colour clear (declarations in nvn_mask_clear.h): one layout with a fragment push constant range, one pipeline per (format, attachment count, attachment, mask, kind, sampl...
 - `nvn_mask_clear.h` (67) Masked colour clear of the NVN-on-Vulkan back end (src/gfx/nvn/nvn_mask_clear.cpp).
 - `nvn_mirror_cap.h` (36) S38: how much video memory the device-local pool copies ([nvn] pool_mirror) may take.
-- `nvn_objects.cpp` (173) Guest/host object binding and the memory pool registry (GPU address -> pool).
+- `nvn_objects.cpp` (183) Guest/host object binding and the memory pool registry (GPU address -> pool).
 - `nvn_pipeline.cpp` (2387) Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h).
 - `nvn_pipeline.h` (324) Pipeline layouts and pipelines of the NVN back end (render thread only).
 - `nvn_pipeline_stats.cpp` (154) [nvn] pipeline_stats: the driver's statistics of chosen pipelines next to the console's register counts (nvn_pipeline_stats.h).
@@ -530,14 +537,14 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `handles.cpp` (98) Kernel handle table (include/nxrt/kernel.h).
 - `host_place.cpp` (182) Placement of the runtime's own busy host threads next to the console core model (notes/threads.md).
 - `kernel_internal.h` (43) Internal to src/kernel: state shared by thread.cpp, kernel_sync.cpp and svc_thread.cpp.
-- `kernel_sync.cpp` (784) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
+- `kernel_sync.cpp` (793) Kernel-level synchronisation with the semantics of the Horizon SVCs: ArbitrateLock/Unlock (guest mutex words), WaitProcessWideKeyAtomic/SignalProcessWideKey (condition variables...
 - `occupancy.cpp` (329) [kernel] occupancy = <seconds> (diagnostic, off by default;
 - `sched.cpp` (591) Console core model. The application cores of the console (3 on Switch 1, 6 on Switch 2) are as many host processors;
 - `starvation_guard.cpp` (481) Aging for guest threads that the host scheduler leaves ready but never runs (S20, debug note 422).
 - `svc.cpp` (303) SVC table and dispatcher (see include/nxrt/svc.h).
 - `svc_info.cpp` (283) Info SVCs (include/nxrt/svc.h): GetInfo 0x29, GetSystemInfo 0x6F, GetResourceLimitLimitValue 0x30, GetResourceLimitCurrentValue 0x31, GetResourceLimitPeakValue 0x37, GetProcessI...
 - `svc_ipc.cpp` (40) IPC SVCs: ConnectToNamedPort (0x1F), SendSyncRequest (0x21), SendSyncRequestWithUserBuffer (0x22).
-- `svc_memory.cpp` (843) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
+- `svc_memory.cpp` (931) Memory SVC group (include/nxrt/svc.h): heap, MapMemory/UnmapMemory, QueryMemory, permission and attribute calls, shared, transfer and physical memory views in the alias region.
 - `svc_thread.cpp` (280) Thread, event, synchronisation, time and diagnostic SVCs.
 - `thread.cpp` (288) Guest threads: one Win32 thread per guest thread, a TLS region per thread (TPIDRRO_EL0) and a static TLS block (TPIDR_EL0).
 - `thread_diag.cpp` (217) [kernel] thread_log (diagnostic, off by default): how a game sizes its thread pools.
@@ -567,7 +574,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 
 ## runtime/src/mem
 
-- `memory.cpp` (1281) Guest address space on the host (layout and contract: include/nxrt/memory.h).
+- `memory.cpp` (1290) Guest address space on the host (layout and contract: include/nxrt/memory.h).
 - `unmapped.cpp` (724) Reads (and writes) of guest addresses nothing is mapped at: [memory] unmapped_access = zero (default) answers them the way the yuzu family of emulators (yuzu, Eden, Citron, Suyu...
 - `write_watch.cpp` (1410) Page write tracking by page protection (include/nxrt/write_watch.h).
 
@@ -644,6 +651,21 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `winsock2.h` (135) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 - `ws2tcpip.h` (8) From Recompia's POSIX shim (Dittobyte/Recompia, runtime/src/os at cc422cb3, GPL-3.0-or-later), trimmed to Linux x86-64 for Crest.
 
+## runtime/src/os/posix
+
+- `file.cpp` (124) nxrt::os files on Linux: open(2) with O_CLOEXEC, pread/pwrite looped over short transfers and EINTR, fsync, statx for the times.
+- `proc.cpp` (46) nxrt::os processes on Linux: kill(pid, 0) for liveness, flock(2) on a file in the temp folder for the lock.
+- `thread.cpp` (12) nxrt::os threads on Linux.
+- `time.cpp` (28) nxrt::os time on Linux: clock_gettime(CLOCK_MONOTONIC) in nanoseconds and nanosleep.
+
+## runtime/src/os/win
+
+- `file.cpp` (138) nxrt::os files on Windows: CreateFileW with shared read/write/delete, positional ReadFile/WriteFile through an OVERLAPPED that carries only the offset (synchronous handles compl...
+- `proc.cpp` (38) nxrt::os processes on Windows: OpenProcess for liveness, a named mutex for the lock.
+- `thread.cpp` (11) nxrt::os threads on Windows.
+- `time.cpp` (21) nxrt::os time on Windows: QueryPerformanceCounter and Sleep.
+- `win_util.h` (18) Windows-only helpers of the nxrt::os implementation: UTF-8 to UTF-16.
+
 ## runtime/src/services
 
 - `acc.cpp` (319) acc:u0 (nn::account::IAccountServiceForApplication) and acc:u1 (the same answers for the system side), with the interfaces they return: IProfile (nn::account::profile), IManager...
@@ -663,9 +685,13 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `audio_xaudio2.cpp` (658) XAudio2 host sink (S3c): an AudioSink that plays the guest's interleaved int16 PCM on the output device chosen by [audio] device (the default device unless it names another one).
 - `common.cpp` (629) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
 - `fs.cpp` (1196) fsp-srv (S3c): the file system service of the application.
-- `fs_romfs.cpp` (1304) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
+- `fs_romfs.cpp` (1316) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
+- `fs_romfs.cpp` (1316) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
+- `fs_romfs.cpp` (1316) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (112) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
-- `fs_volume.cpp` (967) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
+- `fs_volume.cpp` (949) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
+- `fs_volume.cpp` (949) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
+- `fs_volume.cpp` (949) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
 - `fs_volume.h` (107) Host-folder file systems for fsp-srv (S3c): the volume behind an IFileSystem.
 - `hid.cpp` (1422) hid service (IHidServer, S3c): the applet resource, the shared memory the SDK reads controller state from, the sampling that fills it from nxrt::hid::input_source(), and the com...
 - `hid_shm.h` (169) HID shared memory (S3c): the 0x40000-byte block the guest reads controller state from, and the sampling hooks of the hid service.
