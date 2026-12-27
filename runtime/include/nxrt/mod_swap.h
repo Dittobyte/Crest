@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Mod swap: the functions a mod changes come from a small DLL that Set up builds when the mods change, instead of a new
-// ObeliskChamber.exe (recomp/nxrecomp/delta.py picks and lifts them, game-build/release/fefw_build.py builds the DLL). At start, once
+// Crest.exe (recomp/nxrecomp/delta.py picks and lifts them, game-build/release/fefw_build.py builds the DLL). At start, once
 // the lifted modules are registered and before any guest code runs, the DLL's pointers to the exe's functions are filled and each
 // replaced function gets a jump to its new copy (entry_patch.h). All of it or none: a half-applied mod would run some of its hooks and not
 // others. Doing this at game start with only the changed functions is xc2-recomp's idea (PR 215, MIT; no code taken).

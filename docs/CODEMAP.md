@@ -207,7 +207,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `mod_notice.h` (86) Host-owned player notifications (NxModApi v7 `notice`).
 - `mod_nxp.h` (389) The optional NXP v1 host interfaces this runtime answers through get_interface (NxModApi 7): nxp.host, nxp.input, nxp.capture, nxp.render, nxp.notice and nxp.graphics (Trinity i...
 - `mod_panels.h` (34) The code mods' panels (mod API version 5, nxrt/mod_api.h add_panel;
-- `mod_swap.h` (41) Mod swap: the functions a mod changes come from a small DLL that Set up builds when the mods change, instead of a new ObeliskChamber.exe (recomp/nxrecomp/delta.py picks and lift...
+- `mod_swap.h` (41) Mod swap: the functions a mod changes come from a small DLL that Set up builds when the mods change, instead of a new Crest.exe (recomp/nxrecomp/delta.py picks and lifts them, g...
 - `module.h` (159) Module loader and linker: maps an AArch64 ELF64 image (what nx2elf produces from an NSO, or any ET_DYN/ET_EXEC AArch64 ELF) at its base address, applies its dynamic relocations,...
 - `movie.h` (41) Host implementation of Nintendo's multimedia library (the `movie::` API of the SDK, a port of Android's stagefright) on Windows Media Foundation.
 - `movie_vdec.h` (20) movie::VideoDecoder of the Switch 2 movie library on the host (src/media/movie_vdec.cpp): AV1 through dav1d into the player's CPU frames, for a title with game::Info::movie_vide...
@@ -686,11 +686,7 @@ Start here before searching the tree. The lifted game code is not in the repo an
 - `common.cpp` (629) Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
 - `fs.cpp` (1196) fsp-srv (S3c): the file system service of the application.
 - `fs_romfs.cpp` (1316) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
-- `fs_romfs.cpp` (1316) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
-- `fs_romfs.cpp` (1316) Adapted from yuzu src/core/file_sys/fsmitm_romfsbuild.cpp (GPL-2.0-or-later;
 - `fs_romfs.h` (112) A RomFS image synthesised from a host folder: the byte-addressed storage nn::fs::MountRom reads (fsp-srv OpenDataStorageByCurrentProcess returns it as an IStorage;
-- `fs_volume.cpp` (949) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
-- `fs_volume.cpp` (949) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
 - `fs_volume.cpp` (949) Host-folder volumes for fsp-srv; see fs_volume.h for the model.
 - `fs_volume.h` (107) Host-folder file systems for fsp-srv (S3c): the volume behind an IFileSystem.
 - `hid.cpp` (1422) hid service (IHidServer, S3c): the applet resource, the shared memory the SDK reads controller state from, the sampling that fills it from nxrt::hid::input_source(), and the com...

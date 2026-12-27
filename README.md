@@ -343,14 +343,21 @@ Crest builds on the projects below. Thank you.
   their own hook sites), **Abubakar-ux** (the frame rate counter with frame generation), and everyone who filed issues and helped test.
 
 **Techniques from other ports and mods** (the idea and its findings; our own code, written here)
-- **[EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave)** (XiØN): prompt fonts read through the RomFS, the `.pchtxt` rules, and
+- **[EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave)** (XiØN): prompt fonts read through the RomFS, the `.pchtxt` rules,
   mod API version 7's on-screen notices and the shared `nxp.host`, `nxp.notice`, `nxp.input`, `nxp.capture`, `nxp.render` and
-  `nxp.graphics` interfaces (EmblemWeave 2edf96c, GPL-3.0-or-later).
+  `nxp.graphics` interfaces (EmblemWeave 2edf96c, GPL-3.0-or-later), and Kefu Chai's finding for keeping the on-screen keyboard
+  running while other events wake the window's thread (EmblemWeave b37b5024, GPL-3.0-or-later).
 - The continued **[fefw-recomp](https://github.com/metrist38/fefw-recomp)** (metrist38): the launcher's mod manager, browser and
   installer, `-mcx16` for the whole runtime, and the idea of an output size that follows a small screen.
 - **Eden** and **Eglantine** (GPL-3.0-or-later): how mods are loaded, read and matched (behaviour only, no code taken).
-  **sigmabeta** (Eder Bastos): the FSR 4 device features on RDNA 4 and the residency feedback barrier. **Ryujinx** TextureScaling:
-  the idea behind host-side dynamic resolution (`[nvn] dynres_host`).
+  **sigmabeta** (Eder Bastos): the FSR 4 device features on RDNA 4, the residency feedback barrier, and the Windows/Linux file layer
+  (`nxrt::os`) that save data and game files go through. **Ryujinx** TextureScaling: the idea behind host-side dynamic resolution
+  (`[nvn] dynres_host`).
+- **xc2-recomp** (PR 215): lifting only the functions a mod changes into a DLL that is swapped in at game start; **N64: Recompiled**
+  (N64ModernRuntime): jumping over a compiled function's start; **MinHook**: jump blocks near the code. The ideas behind mod swap
+  (`"mod_swap"` in `build_options.json`), no code.
+- The **Super Ultrawide 32:9** mod for this game (no licence stated, so ideas only): moving the HUD's panes where their global matrix
+  is built (`[fefw] ultrawide_hud`), and a checklist of ultrawide places to look at. No code or tables taken.
 - **Mi-Kel** ([EmblemWeave #71](https://github.com/XiONDiGiTaL/EmblemWeave/pull/71)): the code mods' panels (the Mods window on
   F8 and the menu's Mods tab, `add_panel`, `panel_visible`, the `NxModUi` widgets). Ported from that pull request (GPL-3.0, as here)
   with the same interface, so a mod's panel works in both runtimes.
